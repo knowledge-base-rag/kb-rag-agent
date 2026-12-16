@@ -23,7 +23,6 @@ mod tests {
     };
     use crate::paths::{
         IgnoreRules, detect_mime_type, is_allowed_attachment_mime, is_markdown_path, join_rel_path, normalize_rel_path,
-        verify_no_symlink_escape,
     };
     use crate::protocol::{ActiveFileRecord, FileKind, ManifestEntry, plan_sync_diff};
 
@@ -82,6 +81,8 @@ mod tests {
     #[test]
     fn verify_no_symlink_escape_blocks_outside_target() {
         use std::os::unix::fs::symlink;
+
+        use crate::paths::verify_no_symlink_escape;
 
         let base = std::env::temp_dir().join(format!("kb_sync_symlink_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
