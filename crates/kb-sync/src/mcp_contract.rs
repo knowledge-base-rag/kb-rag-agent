@@ -257,7 +257,7 @@ pub const LOCAL_STDIO_TOOLS: &[McpToolMetadata] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
-        description: "Search the user's EXTERNAL personal knowledge vault (Obsidian notes, cross-project specs, research papers, decision logs) using hybrid bilingual BM25, heading/tag/alias matching, and wikilink graph ranking. Use ONLY for out-of-workspace knowledge vaults — NEVER as a replacement for native rg/glob/grep inside the active git repository. Returns compact ranked hits with file_path, title, matched headings/tags, match reasons, and exact start_line..end_line snippet previews ready for vault_read_verified.",
+        description: "Search the user's EXTERNAL personal knowledge vault (Obsidian notes, cross-project specs, research papers, filings, decision logs) using hybrid bilingual BM25, quantized semantic embeddings + RRF, heading/tag/alias matching, and wikilink graph ranking, with optional structured frontmatter metadata partitioning and point-in-time as_of filtering. Use ONLY for out-of-workspace knowledge vaults — NEVER as a replacement for native rg/glob/grep inside the active git repository. Returns compact ranked hits with file_path, title, matched headings/tags, match reasons, and exact start_line..end_line snippet previews ready for vault_read_verified.",
     },
     McpToolMetadata {
         name: TOOL_VAULT_READ_VERIFIED,
@@ -370,6 +370,38 @@ pub fn local_stdio_tool_definitions() -> Value {
                     "tag": {
                         "type": "string",
                         "description": "Optional tag filter (with or without leading '#', case-insensitive)."
+                    },
+                    "frontmatter": {
+                        "type": "array",
+                        "description": "Optional structured YAML frontmatter metadata partition filters applied BEFORE BM25, semantic embeddings, RRF, and PPR (e.g. [{\"key\":\"company\",\"op\":\"eq\",\"value\":\"AAPL\"}]).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": {
+                                    "type": "string",
+                                    "description": "Frontmatter field key (dot-notation supported for nested maps)."
+                                },
+                                "op": {
+                                    "type": "string",
+                                    "enum": ["eq", "ne", "contains", "in", "gt", "gte", "lt", "lte", "exists", "not_exists"],
+                                    "default": "eq",
+                                    "description": "Comparison operator (default 'eq')."
+                                },
+                                "value": {
+                                    "description": "Comparison value (required for all ops except 'exists' and 'not_exists')."
+                                }
+                            },
+                            "required": ["key"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "as_of": {
+                        "type": "string",
+                        "description": "Optional point-in-time cutoff timestamp (YYYY-MM-DD, YYYY-MM, YYYY, or RFC3339). Fail-closed: excludes undated notes, notes with timestamp > as_of, and notes with superseded_at/valid_until <= as_of across BM25, semantic search, outlinks, and PPR."
+                    },
+                    "as_of_field": {
+                        "type": "string",
+                        "description": "Optional frontmatter timestamp key for as_of (requires as_of). Defaults to the first present key among known_at_ts, effective_date, published_at, date, updated, created, or file updated_at."
                     },
                     "limit": {
                         "type": "integer",

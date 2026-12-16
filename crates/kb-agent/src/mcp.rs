@@ -7,12 +7,13 @@ use kb_sync::mcp_contract::{
     MCP_DEFAULT_PROTOCOL_VERSION, MCP_LOCAL_SERVER_INSTRUCTIONS, MCP_SUPPORTED_PROTOCOL_VERSIONS,
     TOOL_VAULT_READ_VERIFIED, TOOL_VAULT_SEARCH, TOOL_VAULT_STATUS, local_stdio_tool_definitions,
 };
+use kb_sync::tunnel::TunnelFrontmatterFilter;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
 
 use crate::client::AGENT_VERSION;
-use crate::local_index::SharedVaultIndex;
+use crate::local_index::{OwnedSearchFilters, SearchFilters, SharedVaultIndex};
 use crate::scanner::ScanError;
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = MCP_DEFAULT_PROTOCOL_VERSION;
@@ -86,7 +87,18 @@ impl McpServer {
     }
 
     async fn call_vault_search_async(&self, args: &Map<String, Value>) -> Value {
-        if let Err(msg) = reject_unknown_args(args, &["query", "path_prefix", "tag", "limit"]) {
+        if let Err(msg) = reject_unknown_args(
+            args,
+            &[
+                "query",
+                "path_prefix",
+                "tag",
+                "frontmatter",
+                "as_of",
+                "as_of_field",
+                "limit",
+            ],
+        ) {
             return tool_error_result("invalid_args", msg);
         }
 
@@ -103,6 +115,18 @@ impl McpServer {
         };
         let tag = match optional_string_arg(args, "tag") {
             Ok(v) => v,
+            Err(msg) => return tool_error_result("invalid_args", msg),
+        };
+        let frontmatter = match optional_frontmatter_filters_arg(args) {
+            Ok(v) => v,
+            Err(msg) => return tool_error_result("invalid_args", msg),
+        };
+        let as_of = match optional_string_arg(args, "as_of") {
+            Ok(v) => v.map(str::to_owned),
+            Err(msg) => return tool_error_result("invalid_args", msg),
+        };
+        let as_of_field = match optional_string_arg(args, "as_of_field") {
+            Ok(v) => v.map(str::to_owned),
             Err(msg) => return tool_error_result("invalid_args", msg),
         };
         let limit = match optional_u32_arg(args, "limit") {
@@ -127,7 +151,16 @@ impl McpServer {
             }
         }
 
-        match self.index.mcp_search_async(query, path_prefix, tag, limit).await {
+        let filters = OwnedSearchFilters {
+            frontmatter,
+            as_of,
+            as_of_field,
+        };
+        match self
+            .index
+            .mcp_search_async_with_filters(query, path_prefix, tag, limit, filters)
+            .await
+        {
             Ok(result) => tool_json_result(&result),
             Err(err) => tool_error_result(&err.code, &err.message),
         }
@@ -325,7 +358,18 @@ impl McpServer {
     }
 
     fn call_vault_search(&self, args: &Map<String, Value>) -> Value {
-        if let Err(msg) = reject_unknown_args(args, &["query", "path_prefix", "tag", "limit"]) {
+        if let Err(msg) = reject_unknown_args(
+            args,
+            &[
+                "query",
+                "path_prefix",
+                "tag",
+                "frontmatter",
+                "as_of",
+                "as_of_field",
+                "limit",
+            ],
+        ) {
             return tool_error_result("invalid_args", msg);
         }
 
@@ -344,6 +388,18 @@ impl McpServer {
             Ok(v) => v,
             Err(msg) => return tool_error_result("invalid_args", msg),
         };
+        let frontmatter = match optional_frontmatter_filters_arg(args) {
+            Ok(v) => v,
+            Err(msg) => return tool_error_result("invalid_args", msg),
+        };
+        let as_of = match optional_string_arg(args, "as_of") {
+            Ok(v) => v,
+            Err(msg) => return tool_error_result("invalid_args", msg),
+        };
+        let as_of_field = match optional_string_arg(args, "as_of_field") {
+            Ok(v) => v,
+            Err(msg) => return tool_error_result("invalid_args", msg),
+        };
         let limit = match optional_u32_arg(args, "limit") {
             Ok(v) => v,
             Err(msg) => return tool_error_result("invalid_args", msg),
@@ -353,7 +409,15 @@ impl McpServer {
             return err_result;
         }
 
-        match self.index.mcp_search(query, path_prefix, tag, limit) {
+        let filters = SearchFilters {
+            frontmatter: &frontmatter,
+            as_of,
+            as_of_field,
+        };
+        match self
+            .index
+            .mcp_search_with_filters(query, path_prefix, tag, limit, filters)
+        {
             Ok(result) => tool_json_result(&result),
             Err(err) => tool_error_result(&err.code, &err.message),
         }
@@ -623,6 +687,32 @@ fn optional_string_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Op
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
         Some(_) => Err(format!("'{key}' must be a string")),
+    }
+}
+
+fn optional_frontmatter_filters_arg(args: &Map<String, Value>) -> Result<Vec<TunnelFrontmatterFilter>, String> {
+    match args.get("frontmatter") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let Some(obj) = item.as_object() else {
+                    return Err(format!("'frontmatter[{idx}]' must be a JSON object"));
+                };
+                for k in obj.keys() {
+                    if !matches!(k.as_str(), "key" | "op" | "value") {
+                        return Err(format!(
+                            "unknown key '{k}' in 'frontmatter[{idx}]'; allowed keys: key, op, value"
+                        ));
+                    }
+                }
+                let filter: TunnelFrontmatterFilter = serde_json::from_value(item.clone())
+                    .map_err(|err| format!("invalid 'frontmatter[{idx}]': {err}"))?;
+                out.push(filter);
+            }
+            Ok(out)
+        }
+        Some(_) => Err("'frontmatter' must be an array of filter objects".to_owned()),
     }
 }
 
@@ -1363,5 +1453,143 @@ mod tests {
         let (is_err, broken_payload) = parse_tool_json(&broken_refresh);
         assert!(is_err, "broken .kb-rag-ignore must return isError=true");
         assert_eq!(broken_payload["error"], "ignore_rules_error");
+    }
+
+    #[tokio::test]
+    async fn mcp_vault_search_supports_frontmatter_partition_and_as_of_filters() {
+        let vault = TempVault::new("mcp_frontmatter_as_of");
+        std::fs::create_dir_all(vault.dir.join("filings")).expect("mkdir filings");
+        std::fs::write(
+            vault.dir.join("filings/aapl_2024.md"),
+            "---\ncompany: AAPL\ndoc_type: 10-K\nknown_at_ts: \"2024-02-15T21:14:00Z\"\nsuperseded_at: \"2025-03-01T16:30:00Z\"\n---\n# AAPL 2024\nGross margin commentary for QuantumChip.\n",
+        )
+        .expect("write aapl 2024");
+        std::fs::write(
+            vault.dir.join("filings/aapl_2025.md"),
+            "---\ncompany: AAPL\ndoc_type: 10-K/A\nknown_at_ts: \"2025-03-01T16:30:00Z\"\n---\n# AAPL 2025 Amendment\nRestated gross margin commentary for QuantumChip.\n",
+        )
+        .expect("write aapl 2025");
+        std::fs::write(
+            vault.dir.join("filings/msft_2024.md"),
+            "---\ncompany: MSFT\ndoc_type: 10-K\nknown_at_ts: \"2024-02-18T12:00:00Z\"\n---\n# MSFT 2024\nGross margin commentary for QuantumChip.\n",
+        )
+        .expect("write msft 2024");
+
+        let index = SharedVaultIndex::load(&vault.dir).expect("load vault");
+        let mut server = McpServer::new(index, Arc::new(AtomicBool::new(true)));
+
+        // 1. tools/list advertises frontmatter, as_of, and as_of_field on vault_search.
+        let list_resp = server
+            .handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
+            .expect("tools/list");
+        let search_props = &list_resp["result"]["tools"][0]["inputSchema"]["properties"];
+        assert!(search_props.get("frontmatter").is_some());
+        assert!(search_props.get("as_of").is_some());
+        assert!(search_props.get("as_of_field").is_some());
+
+        // 2. Sync handle_line with frontmatter + as_of 2024-06-30 returns only aapl_2024.md.
+        let resp_2024 = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_search",
+                        "arguments": {
+                            "query": "QuantumChip gross margin",
+                            "frontmatter": [{"key": "company", "op": "eq", "value": "AAPL"}],
+                            "as_of": "2024-06-30",
+                            "as_of_field": "known_at_ts"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("sync search 2024");
+        let (is_err, body_2024) = parse_tool_json(&resp_2024);
+        assert!(!is_err, "unexpected error: {body_2024}");
+        let paths_2024: Vec<&str> = body_2024["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["file_path"].as_str())
+            .collect();
+        assert_eq!(paths_2024, vec!["filings/aapl_2024.md"]);
+
+        // 3. Async handle_line_async with as_of 2025-03-15 returns only aapl_2025.md.
+        let resp_2025 = server
+            .handle_line_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_search",
+                        "arguments": {
+                            "query": "QuantumChip gross margin",
+                            "frontmatter": [{"key": "company", "op": "eq", "value": "AAPL"}],
+                            "as_of": "2025-03-15",
+                            "as_of_field": "known_at_ts"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .expect("async search 2025");
+        let (is_err, body_2025) = parse_tool_json(&resp_2025);
+        assert!(!is_err, "unexpected error: {body_2025}");
+        let paths_2025: Vec<&str> = body_2025["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["file_path"].as_str())
+            .collect();
+        assert_eq!(paths_2025, vec!["filings/aapl_2025.md"]);
+
+        // 4. Reject unknown keys inside frontmatter filter objects and malformed as_of.
+        let bad_fm = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_search",
+                        "arguments": {
+                            "query": "QuantumChip",
+                            "frontmatter": [{"key": "company", "op": "eq", "value": "AAPL", "extra": 1}]
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("bad fm resp");
+        let (is_err, bad_fm_body) = parse_tool_json(&bad_fm);
+        assert!(is_err);
+        assert_eq!(bad_fm_body["error"], "invalid_args");
+
+        let bad_date = server
+            .handle_line_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_search",
+                        "arguments": {
+                            "query": "QuantumChip",
+                            "as_of": "not-a-timestamp"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .expect("bad as_of resp");
+        let (is_err, bad_date_body) = parse_tool_json(&bad_date);
+        assert!(is_err);
+        assert_eq!(bad_date_body["error"], "invalid_args");
     }
 }

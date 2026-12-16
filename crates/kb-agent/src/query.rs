@@ -140,6 +140,109 @@ pub fn extract_note_date_ts(fm: &Value, updated_at: Option<DateTime<Utc>>, date_
     }
 }
 
+/// Priority frontmatter timestamp keys checked in order by `as_of` when `as_of_field` is omitted.
+pub const DEFAULT_AS_OF_FM_KEYS: &[&str] = &[
+    "known_at_ts",
+    "effective_date",
+    "published_at",
+    "date",
+    "updated",
+    "created",
+];
+
+/// Parses an optional `as_of` cutoff timestamp into an inclusive UTC end-of-period epoch second.
+///
+/// Rejects `as_of_field` when `as_of` is omitted or blank so callers never silently ignore a
+/// requested timestamp column.
+pub fn parse_as_of_cutoff(as_of: Option<&str>, as_of_field: Option<&str>) -> Result<Option<i64>, String> {
+    let as_of_clean = as_of.map(str::trim).filter(|s| !s.is_empty());
+    let field_clean = as_of_field.map(str::trim).filter(|s| !s.is_empty());
+    match as_of_clean {
+        None => {
+            if field_clean.is_some() {
+                return Err("as_of_field requires a non-empty 'as_of' cutoff timestamp".to_string());
+            }
+            Ok(None)
+        }
+        Some(raw) => parse_flexible_timestamp(raw, DateBoundKind::End)
+            .map(Some)
+            .ok_or_else(|| format!("invalid as_of '{raw}'; expected YYYY-MM-DD, YYYY-MM, YYYY, or RFC3339")),
+    }
+}
+
+/// Extracts the note timestamp used for point-in-time `as_of` evaluation.
+///
+/// When `as_of_field` is explicit, uses only that field (or file `updated_at` for `updated_at`/
+/// `modified`/`mtime`). Otherwise checks [`DEFAULT_AS_OF_FM_KEYS`] in priority order before
+/// falling back to file `updated_at`.
+pub fn extract_as_of_note_ts(fm: &Value, updated_at: Option<DateTime<Utc>>, as_of_field: Option<&str>) -> Option<i64> {
+    if let Some(field) = as_of_field.map(str::trim).filter(|s| !s.is_empty()) {
+        return extract_note_date_ts(fm, updated_at, Some(field));
+    }
+    for key in DEFAULT_AS_OF_FM_KEYS {
+        if let Some(ts) = extract_note_date_ts(fm, None, Some(key)) {
+            return Some(ts);
+        }
+    }
+    updated_at.map(|dt| dt.timestamp())
+}
+
+/// Parses a frontmatter timestamp value using the requested day/month/year boundary.
+fn parse_fm_timestamp_value(val: &Value, bound: DateBoundKind) -> Option<i64> {
+    match val {
+        Value::String(s) => parse_flexible_timestamp(s, bound),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if (1000..=9999).contains(&i) {
+                    parse_flexible_timestamp(&i.to_string(), bound)
+                } else {
+                    Some(i)
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Fail-closed point-in-time version-valid predicate for `as_of` retrieval.
+///
+/// Returns `true` iff:
+/// 1. The note has a parseable timestamp `note_ts` (undated notes are excluded to prevent leakage),
+/// 2. `note_ts <= cutoff_ts` (no future look-ahead),
+/// 3. If the note declares `superseded_at`, that timestamp is strictly `> cutoff_ts` (notes already
+///    superseded on or before `as_of` are excluded, while notes superseded *after* `as_of` remain
+///    visible during historical replay), and
+/// 4. If the note declares `valid_until`, that timestamp is `>= cutoff_ts` (inclusive of date-only
+///    `valid_until: "2024-06-30"` on `as_of: "2024-06-30"`, excluded on `2024-07-01`).
+pub fn matches_as_of_filter(
+    fm: &Value,
+    updated_at: Option<DateTime<Utc>>,
+    as_of_field: Option<&str>,
+    cutoff_ts: i64,
+) -> bool {
+    let Some(note_ts) = extract_as_of_note_ts(fm, updated_at, as_of_field) else {
+        return false;
+    };
+    if note_ts > cutoff_ts {
+        return false;
+    }
+    if let Some(val) = lookup_frontmatter_key(fm, "superseded_at")
+        && let Some(sup_ts) = parse_fm_timestamp_value(val, DateBoundKind::Start)
+        && sup_ts <= cutoff_ts
+    {
+        return false;
+    }
+    if let Some(val) = lookup_frontmatter_key(fm, "valid_until")
+        && let Some(valid_until_ts) = parse_fm_timestamp_value(val, DateBoundKind::End)
+        && valid_until_ts < cutoff_ts
+    {
+        return false;
+    }
+    true
+}
+
 /// Checks multi-tag boolean filters (`tags_all` AND, `tags_any` OR, `tags_not` NOT).
 pub fn matches_tag_boolean_filters(
     note_tags: &[String],
@@ -655,5 +758,75 @@ mod tests {
             }
         }
         assert!(vals.last().unwrap().is_none(), "None must sort last");
+    }
+
+    #[test]
+    fn as_of_filter_enforces_point_in_time_and_supersession_semantics() {
+        assert_eq!(parse_as_of_cutoff(None, None).unwrap(), None);
+        assert!(parse_as_of_cutoff(None, Some("known_at_ts")).is_err());
+        assert!(parse_as_of_cutoff(Some("not-a-date"), None).is_err());
+
+        let cutoff_2024_06_30 = parse_as_of_cutoff(Some("2024-06-30"), None).unwrap().unwrap();
+        let cutoff_2025_03_15 = parse_as_of_cutoff(Some("2025-03-15"), None).unwrap().unwrap();
+
+        // 1. Fail-closed on completely undated notes (no frontmatter date, no file mtime).
+        assert!(!matches_as_of_filter(&json!({}), None, None, cutoff_2025_03_15));
+
+        // 2. Default priority prefers known_at_ts over effective_date and file mtime.
+        let filing_v1 = json!({
+            "known_at_ts": "2024-02-15T21:14:00Z",
+            "effective_date": "2023-12-31",
+            "superseded_at": "2025-03-01T16:30:00Z",
+        });
+        let mtime_2026 = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // Visible on 2024-06-30 (before the 2025-03-01 amendment), hidden on 2025-03-15 (after amendment).
+        assert!(matches_as_of_filter(
+            &filing_v1,
+            Some(mtime_2026),
+            None,
+            cutoff_2024_06_30
+        ));
+        assert!(!matches_as_of_filter(
+            &filing_v1,
+            Some(mtime_2026),
+            None,
+            cutoff_2025_03_15
+        ));
+
+        // 3. Future filing (2025-03-01) is hidden on 2024-06-30 and visible on 2025-03-15.
+        let filing_v2 = json!({
+            "known_at_ts": "2025-03-01T16:30:00Z",
+        });
+        assert!(!matches_as_of_filter(
+            &filing_v2,
+            Some(mtime_2026),
+            None,
+            cutoff_2024_06_30
+        ));
+        assert!(matches_as_of_filter(
+            &filing_v2,
+            Some(mtime_2026),
+            None,
+            cutoff_2025_03_15
+        ));
+
+        // 4. Explicit as_of_field is fail-closed when missing on a note even if other dates exist.
+        assert!(!matches_as_of_filter(
+            &json!({"date": "2024-01-01"}),
+            Some(mtime_2026),
+            Some("known_at_ts"),
+            cutoff_2025_03_15
+        ));
+
+        // 5. valid_until is inclusive on its own day and exclusive the day after.
+        let policy = json!({
+            "effective_date": "2024-01-01",
+            "valid_until": "2024-06-30",
+        });
+        let cutoff_2024_07_01 = parse_as_of_cutoff(Some("2024-07-01"), None).unwrap().unwrap();
+        assert!(matches_as_of_filter(&policy, None, None, cutoff_2024_06_30));
+        assert!(!matches_as_of_filter(&policy, None, None, cutoff_2024_07_01));
     }
 }

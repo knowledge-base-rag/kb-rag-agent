@@ -42,7 +42,8 @@ use crate::embeddings::{
 };
 use crate::query::{
     DateBoundKind, compare_optional_fm_sort, extract_note_date_ts, format_compact_frontmatter, lookup_frontmatter_key,
-    matches_frontmatter_filter, matches_tag_boolean_filters, parse_flexible_timestamp, validate_frontmatter_filter,
+    matches_as_of_filter, matches_frontmatter_filter, matches_tag_boolean_filters, parse_as_of_cutoff,
+    parse_flexible_timestamp, validate_frontmatter_filter,
 };
 #[cfg(test)]
 use crate::scanner::scan_vault_for_index;
@@ -1094,6 +1095,61 @@ pub struct LocalVaultIndex {
     pending_index_updates: VecDeque<IndexUpdateSummary>,
     bm25: Bm25Index,
     vector_index: VectorIndex,
+}
+
+/// Borrowed optional structured metadata and point-in-time `as_of` filters for hybrid search.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchFilters<'a> {
+    pub frontmatter: &'a [TunnelFrontmatterFilter],
+    pub as_of: Option<&'a str>,
+    pub as_of_field: Option<&'a str>,
+}
+
+/// Owned version of [`SearchFilters`] for crossing `spawn_blocking` boundaries in async MCP search.
+#[derive(Debug, Clone, Default)]
+pub struct OwnedSearchFilters {
+    pub frontmatter: Vec<TunnelFrontmatterFilter>,
+    pub as_of: Option<String>,
+    pub as_of_field: Option<String>,
+}
+
+impl OwnedSearchFilters {
+    #[must_use]
+    pub fn as_borrowed(&self) -> SearchFilters<'_> {
+        SearchFilters {
+            frontmatter: &self.frontmatter,
+            as_of: self.as_of.as_deref(),
+            as_of_field: self.as_of_field.as_deref(),
+        }
+    }
+}
+
+fn validate_search_filters(filters: &SearchFilters<'_>) -> Result<Option<i64>, TunnelErrorPayload> {
+    for pred in filters.frontmatter {
+        if let Err(msg) = validate_frontmatter_filter(pred) {
+            return Err(TunnelErrorPayload::new("invalid_args", msg));
+        }
+    }
+    parse_as_of_cutoff(filters.as_of, filters.as_of_field).map_err(|msg| TunnelErrorPayload::new("invalid_args", msg))
+}
+
+fn matches_metadata_and_as_of(
+    note: &IndexedNote,
+    frontmatter: &[TunnelFrontmatterFilter],
+    as_of_cutoff: Option<i64>,
+    as_of_field: Option<&str>,
+) -> bool {
+    for pred in frontmatter {
+        if !matches_frontmatter_filter(&note.frontmatter, pred) {
+            return false;
+        }
+    }
+    if let Some(cutoff_ts) = as_of_cutoff
+        && !matches_as_of_filter(&note.frontmatter, note.updated_at, as_of_field, cutoff_ts)
+    {
+        return false;
+    }
+    true
 }
 
 impl LocalVaultIndex {
@@ -2579,6 +2635,7 @@ impl LocalVaultIndex {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rank_notes_for_search<'a, F>(
         &'a self,
         raw_query: &str,
@@ -2586,6 +2643,7 @@ impl LocalVaultIndex {
         scope: &TunnelScope,
         query_embedding: Option<&[f32]>,
         min_cosine: f32,
+        as_of_active: bool,
         matches_filter: F,
     ) -> SearchRanking<'a>
     where
@@ -2605,7 +2663,10 @@ impl LocalVaultIndex {
             stripped_query.as_deref().unwrap_or(&query_norm)
         };
         let weighted_query_tokens = build_weighted_query_tokens(effective_query, &query_tokens, &self.bm25);
-        let asks_for_historical = query_asks_for_draft_or_historical(&query_norm);
+        // Under an explicit point-in-time `as_of` cutoff, do not penalize a note that is only
+        // marked superseded *today* (e.g. superseded after `as_of`) — `matches_as_of_filter`
+        // already excludes notes superseded on or before `as_of`.
+        let asks_for_historical = query_asks_for_draft_or_historical(&query_norm) || as_of_active;
 
         let (bm25_scores, total_query_idf) = self.bm25.score_query_weighted(&weighted_query_tokens);
         // `(doc_idx, score, bm25_matched, idf_coverage, note)`
@@ -2854,7 +2915,7 @@ impl LocalVaultIndex {
                     None => (lexical_window, false, None),
                 };
                 let status_label = extract_status_label(&note.frontmatter);
-                let (outlinks, total_outlinks) = self.search_hit_outlinks(&note.rel_path, scope);
+                let (outlinks, total_outlinks) = self.search_hit_outlinks(&note.rel_path, scope, &matches_filter);
                 ScoredRankedNote {
                     score,
                     bm25_matched,
@@ -2890,7 +2951,15 @@ impl LocalVaultIndex {
         tag: Option<&str>,
         limit: Option<u32>,
     ) -> Result<VaultSearchOutput, TunnelErrorPayload> {
-        self.mcp_search_with_query_embedding(query, path_prefix, tag, limit, None, DEFAULT_EMBEDDINGS_MIN_COSINE)
+        self.mcp_search_with_filters(
+            query,
+            path_prefix,
+            tag,
+            limit,
+            SearchFilters::default(),
+            None,
+            DEFAULT_EMBEDDINGS_MIN_COSINE,
+        )
     }
 
     /// Execute local MCP `vault_search` with an optional pre-computed L2-normalized query embedding
@@ -2904,6 +2973,30 @@ impl LocalVaultIndex {
         query_embedding: Option<&[f32]>,
         min_cosine: f32,
     ) -> Result<VaultSearchOutput, TunnelErrorPayload> {
+        self.mcp_search_with_filters(
+            query,
+            path_prefix,
+            tag,
+            limit,
+            SearchFilters::default(),
+            query_embedding,
+            min_cosine,
+        )
+    }
+
+    /// Execute local MCP `vault_search` with optional structured frontmatter partitioning,
+    /// point-in-time `as_of` filtering, and an optional pre-computed query embedding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mcp_search_with_filters(
+        &self,
+        query: &str,
+        path_prefix: Option<&str>,
+        tag: Option<&str>,
+        limit: Option<u32>,
+        filters: SearchFilters<'_>,
+        query_embedding: Option<&[f32]>,
+        min_cosine: f32,
+    ) -> Result<VaultSearchOutput, TunnelErrorPayload> {
         if let Err(reason) = self.check_mount_live() {
             return Err(TunnelErrorPayload::new("mount_unavailable", reason));
         }
@@ -2912,6 +3005,8 @@ impl LocalVaultIndex {
         if raw_query.is_empty() {
             return Err(TunnelErrorPayload::new("invalid_args", "query must not be empty"));
         }
+
+        let as_of_cutoff = validate_search_filters(&filters)?;
 
         let normalized_prefix = match path_prefix.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw_prefix) => {
@@ -2964,17 +3059,29 @@ impl LocalVaultIndex {
             }
         };
 
-        let ranking = self.rank_notes_for_search(raw_query, limit, &empty_scope, query_embedding, min_cosine, |note| {
-            if !matches_prefix(&note.rel_path) {
-                return false;
-            }
-            if let Some(needle) = arg_tag
-                && !note.tags.iter().any(|t| t.eq_ignore_ascii_case(needle))
-            {
-                return false;
-            }
-            true
-        });
+        let matches_extra = |note: &IndexedNote| -> bool {
+            matches_metadata_and_as_of(note, filters.frontmatter, as_of_cutoff, filters.as_of_field)
+        };
+
+        let ranking = self.rank_notes_for_search(
+            raw_query,
+            limit,
+            &empty_scope,
+            query_embedding,
+            min_cosine,
+            as_of_cutoff.is_some(),
+            |note| {
+                if !matches_prefix(&note.rel_path) {
+                    return false;
+                }
+                if let Some(needle) = arg_tag
+                    && !note.tags.iter().any(|t| t.eq_ignore_ascii_case(needle))
+                {
+                    return false;
+                }
+                matches_extra(note)
+            },
+        );
 
         let mut hits: Vec<VaultSearchHit> = Vec::with_capacity(ranking.hits.len());
         let mut ppr_seeds: Vec<(&IndexedNote, f64)> = Vec::new();
@@ -3111,6 +3218,7 @@ impl LocalVaultIndex {
                 ppr_prefix,
                 arg_tag,
                 ranking.asks_for_historical,
+                &matches_extra,
             )
             .into_iter()
             .filter(|ppr| matches_prefix(&ppr.note.rel_path))
@@ -3430,12 +3538,20 @@ impl LocalVaultIndex {
                 query,
                 prefix,
                 tag,
+                frontmatter,
+                as_of,
+                as_of_field,
                 limit,
                 scope,
             } => self.handle_search_notes(
                 query,
                 prefix.as_deref(),
                 tag.as_deref(),
+                SearchFilters {
+                    frontmatter,
+                    as_of: as_of.as_deref(),
+                    as_of_field: as_of_field.as_deref(),
+                },
                 *limit,
                 scope,
                 query_embedding,
@@ -3937,6 +4053,7 @@ impl LocalVaultIndex {
         query: &str,
         prefix: Option<&str>,
         tag: Option<&str>,
+        filters: SearchFilters<'_>,
         limit: Option<u32>,
         scope: &TunnelScope,
         query_embedding: Option<&[f32]>,
@@ -3946,6 +4063,11 @@ impl LocalVaultIndex {
         if raw_query.is_empty() {
             return TunnelPayload::Error(TunnelErrorPayload::new("invalid_args", "query must not be empty"));
         }
+
+        let as_of_cutoff = match validate_search_filters(&filters) {
+            Ok(ts) => ts,
+            Err(err) => return TunnelPayload::Error(err),
+        };
 
         let limit = limit.unwrap_or(10).clamp(1, MAX_SEARCH_LIMIT) as usize;
 
@@ -3964,31 +4086,34 @@ impl LocalVaultIndex {
         let has_scope_filter =
             scope_prefix.is_some() || arg_prefix.is_some() || scope_tag.is_some() || arg_tag.is_some();
 
+        let matches_extra = |note: &IndexedNote| -> bool {
+            matches_metadata_and_as_of(note, filters.frontmatter, as_of_cutoff, filters.as_of_field)
+        };
+
         let matches_precomputed_scope = |note: &IndexedNote| -> bool {
-            if !has_scope_filter {
-                return true;
+            if has_scope_filter {
+                if let Some(p) = scope_prefix
+                    && !matches_path_prefix(&note.rel_path, p)
+                {
+                    return false;
+                }
+                if let Some(p) = arg_prefix
+                    && !matches_path_prefix(&note.rel_path, p)
+                {
+                    return false;
+                }
+                if let Some(needle) = scope_tag
+                    && !note.tags.iter().any(|t| t.eq_ignore_ascii_case(needle))
+                {
+                    return false;
+                }
+                if let Some(needle) = arg_tag
+                    && !note.tags.iter().any(|t| t.eq_ignore_ascii_case(needle))
+                {
+                    return false;
+                }
             }
-            if let Some(p) = scope_prefix
-                && !matches_path_prefix(&note.rel_path, p)
-            {
-                return false;
-            }
-            if let Some(p) = arg_prefix
-                && !matches_path_prefix(&note.rel_path, p)
-            {
-                return false;
-            }
-            if let Some(needle) = scope_tag
-                && !note.tags.iter().any(|t| t.eq_ignore_ascii_case(needle))
-            {
-                return false;
-            }
-            if let Some(needle) = arg_tag
-                && !note.tags.iter().any(|t| t.eq_ignore_ascii_case(needle))
-            {
-                return false;
-            }
-            true
+            matches_extra(note)
         };
 
         let ranking = self.rank_notes_for_search(
@@ -3997,6 +4122,7 @@ impl LocalVaultIndex {
             scope,
             query_embedding,
             min_cosine,
+            as_of_cutoff.is_some(),
             matches_precomputed_scope,
         );
         let engine = ranking.engine;
@@ -4097,8 +4223,15 @@ impl LocalVaultIndex {
                     }
                 }
             }
-            let ppr_hits =
-                self.compute_wikilink_ppr(&seeds, &exclude_paths, scope, arg_prefix, arg_tag, asks_for_historical);
+            let ppr_hits = self.compute_wikilink_ppr(
+                &seeds,
+                &exclude_paths,
+                scope,
+                arg_prefix,
+                arg_tag,
+                asks_for_historical,
+                &matches_extra,
+            );
             if !ppr_hits.is_empty() {
                 let header = "\n\nRelated multi-hop notes via [[wikilinks]] (PPR):";
                 let mut appended_header = false;
@@ -4589,7 +4722,7 @@ impl LocalVaultIndex {
                 }
 
                 if include_links {
-                    let direct = self.resolved_in_scope_outlinks(&note.rel_path, scope);
+                    let direct = self.resolved_in_scope_outlinks(&note.rel_path, scope, &|_| true);
                     if !direct.is_empty() {
                         let shown: Vec<&str> = direct.iter().copied().take(MAX_PEEK_OUTLINKS).collect();
                         let extra = direct.len().saturating_sub(shown.len());
@@ -4641,7 +4774,10 @@ impl LocalVaultIndex {
         })
     }
 
-    fn ppr_neighbors<'a>(&'a self, rel_path: &str, scope: &TunnelScope) -> Vec<(&'a str, f64)> {
+    fn ppr_neighbors<'a, F>(&'a self, rel_path: &str, scope: &TunnelScope, matches_extra: &F) -> Vec<(&'a str, f64)>
+    where
+        F: Fn(&IndexedNote) -> bool,
+    {
         let mut weights: HashMap<&'a str, f64> = HashMap::new();
 
         if let Some(outlinks) = self.outlinks_by_path.get(rel_path) {
@@ -4656,7 +4792,10 @@ impl LocalVaultIndex {
                     continue;
                 };
                 let dst_note = self.note_at(dst_idx);
-                if self.is_note_ignored(dst_note) || !Self::matches_scope(dst_note, scope, None, None) {
+                if self.is_note_ignored(dst_note)
+                    || !Self::matches_scope(dst_note, scope, None, None)
+                    || !matches_extra(dst_note)
+                {
                     continue;
                 }
                 *weights.entry(dst_note.rel_path.as_str()).or_insert(0.0) += PPR_OUTLINK_WEIGHT;
@@ -4672,7 +4811,10 @@ impl LocalVaultIndex {
                     continue;
                 };
                 let src_note = self.note_at(src_idx);
-                if self.is_note_ignored(src_note) || !Self::matches_scope(src_note, scope, None, None) {
+                if self.is_note_ignored(src_note)
+                    || !Self::matches_scope(src_note, scope, None, None)
+                    || !matches_extra(src_note)
+                {
                     continue;
                 }
                 *weights.entry(src_note.rel_path.as_str()).or_insert(0.0) += PPR_BACKLINK_WEIGHT;
@@ -4690,7 +4832,8 @@ impl LocalVaultIndex {
 
     /// Runs lightweight zero-LLM HippoRAG-style Personalized PageRank over the resolved `[[wikilink]]`
     /// graph seeded from top BM25 hits to surface multi-hop connected notes without GraphRAG LLM indexing.
-    fn compute_wikilink_ppr<'a>(
+    #[allow(clippy::too_many_arguments)]
+    fn compute_wikilink_ppr<'a, F>(
         &'a self,
         seed_notes: &[(&'a IndexedNote, f64)],
         exclude_paths: &HashSet<&str>,
@@ -4698,7 +4841,11 @@ impl LocalVaultIndex {
         arg_prefix: Option<&str>,
         arg_tag: Option<&str>,
         asks_for_historical: bool,
-    ) -> Vec<PprRelatedHit<'a>> {
+        matches_extra: &F,
+    ) -> Vec<PprRelatedHit<'a>>
+    where
+        F: Fn(&IndexedNote) -> bool,
+    {
         if seed_notes.is_empty() || self.total_links == 0 {
             return Vec::new();
         }
@@ -4748,7 +4895,7 @@ impl LocalVaultIndex {
             for (u_path, mass) in active {
                 let neighbors = neighbors_cache
                     .entry(u_path)
-                    .or_insert_with(|| self.ppr_neighbors(u_path, scope));
+                    .or_insert_with(|| self.ppr_neighbors(u_path, scope, matches_extra));
                 if neighbors.is_empty() {
                     continue;
                 }
@@ -4780,7 +4927,10 @@ impl LocalVaultIndex {
                 continue;
             };
             let note = self.note_at(slot);
-            if self.is_note_ignored(note) || !Self::matches_scope(note, scope, arg_prefix, arg_tag) {
+            if self.is_note_ignored(note)
+                || !Self::matches_scope(note, scope, arg_prefix, arg_tag)
+                || !matches_extra(note)
+            {
                 continue;
             }
             let adjusted = if asks_for_historical {
@@ -5029,7 +5179,15 @@ impl LocalVaultIndex {
         })
     }
 
-    fn resolved_in_scope_outlinks<'a>(&'a self, rel_path: &str, scope: &TunnelScope) -> Vec<&'a str> {
+    fn resolved_in_scope_outlinks<'a, F>(
+        &'a self,
+        rel_path: &str,
+        scope: &TunnelScope,
+        matches_extra: &F,
+    ) -> Vec<&'a str>
+    where
+        F: Fn(&IndexedNote) -> bool,
+    {
         let Some(links) = self.outlinks_by_path.get(rel_path) else {
             return Vec::new();
         };
@@ -5049,6 +5207,7 @@ impl LocalVaultIndex {
             if dst_note.rel_path == rel_path
                 || self.is_note_ignored(dst_note)
                 || !Self::matches_scope(dst_note, scope, None, None)
+                || !matches_extra(dst_note)
             {
                 continue;
             }
@@ -5061,8 +5220,11 @@ impl LocalVaultIndex {
     /// Along narrow chains (`out_degree <= MAX_SEARCH_CHAIN_BRANCH_DEGREE`), previews up to
     /// [`MAX_SEARCH_OUTLINK_CHAIN_DEPTH`] hops (`a.md -> b.md -> c.md`) with cycle protection so
     /// multi-hop wikilink chains can be batch-read in parallel without blowing up dense hubs.
-    fn search_hit_outlinks(&self, rel_path: &str, scope: &TunnelScope) -> (Vec<String>, usize) {
-        let direct = self.resolved_in_scope_outlinks(rel_path, scope);
+    fn search_hit_outlinks<F>(&self, rel_path: &str, scope: &TunnelScope, matches_extra: &F) -> (Vec<String>, usize)
+    where
+        F: Fn(&IndexedNote) -> bool,
+    {
+        let direct = self.resolved_in_scope_outlinks(rel_path, scope, matches_extra);
         let total = direct.len();
         if total == 0 {
             return (Vec::new(), 0);
@@ -5077,7 +5239,7 @@ impl LocalVaultIndex {
             let mut chain = String::from(first);
             let mut cur = first;
             for _depth in 1..MAX_SEARCH_OUTLINK_CHAIN_DEPTH {
-                let next_all = self.resolved_in_scope_outlinks(cur, scope);
+                let next_all = self.resolved_in_scope_outlinks(cur, scope, matches_extra);
                 let next_unvisited: Vec<&str> = next_all.into_iter().filter(|p| !visited.contains(p)).collect();
                 if next_unvisited.len() == 1 {
                     let nxt = next_unvisited[0];
@@ -5844,6 +6006,26 @@ impl SharedVaultIndex {
         guard.mcp_search(query, path_prefix, tag, limit)
     }
 
+    pub fn mcp_search_with_filters(
+        &self,
+        query: &str,
+        path_prefix: Option<&str>,
+        tag: Option<&str>,
+        limit: Option<u32>,
+        filters: SearchFilters<'_>,
+    ) -> Result<VaultSearchOutput, TunnelErrorPayload> {
+        let guard = self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.mcp_search_with_filters(
+            query,
+            path_prefix,
+            tag,
+            limit,
+            filters,
+            None,
+            DEFAULT_EMBEDDINGS_MIN_COSINE,
+        )
+    }
+
     /// Execute MCP `vault_search` asynchronously: embeds the query BEFORE acquiring any read lock
     /// on [`LocalVaultIndex`], falling back seamlessly to BM25 when embeddings are disabled/offline.
     pub async fn mcp_search_async(
@@ -5853,6 +6035,22 @@ impl SharedVaultIndex {
         tag: Option<&str>,
         limit: Option<u32>,
     ) -> Result<VaultSearchOutput, TunnelErrorPayload> {
+        self.mcp_search_async_with_filters(query, path_prefix, tag, limit, OwnedSearchFilters::default())
+            .await
+    }
+
+    /// Execute MCP `vault_search` asynchronously with optional structured frontmatter partitioning
+    /// and point-in-time `as_of` filtering.
+    pub async fn mcp_search_async_with_filters(
+        &self,
+        query: &str,
+        path_prefix: Option<&str>,
+        tag: Option<&str>,
+        limit: Option<u32>,
+        filters: OwnedSearchFilters,
+    ) -> Result<VaultSearchOutput, TunnelErrorPayload> {
+        // Validate structured filters & as_of before spending an embedding call.
+        validate_search_filters(&filters.as_borrowed())?;
         let (query_embedding, min_cosine) = self.embed_query_best_effort(query).await;
         let index = self.clone();
         let query_owned = query.to_owned();
@@ -5860,11 +6058,12 @@ impl SharedVaultIndex {
         let tag_owned = tag.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let guard = index.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.mcp_search_with_query_embedding(
+            guard.mcp_search_with_filters(
                 &query_owned,
                 prefix_owned.as_deref(),
                 tag_owned.as_deref(),
                 limit,
+                filters.as_borrowed(),
                 query_embedding.as_deref(),
                 min_cosine,
             )
@@ -6927,6 +7126,9 @@ VFA 要求企业预期向保单持有人支付相当大部分基础项目公允�
             query: "VFA 基础项目公允价值变动收益".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -6976,6 +7178,9 @@ Safe trailing context line.\n",
             query: "comment guard verification".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7065,6 +7270,9 @@ Safe trailing context line.\n",
                     query: (*q).to_owned(),
                     prefix: None,
                     tag: None,
+                    frontmatter: Vec::new(),
+                    as_of: None,
+                    as_of_field: None,
                     limit: Some(10),
                     scope: TunnelScope::default(),
                 };
@@ -7190,6 +7398,9 @@ Safe trailing context line.\n",
                 query: "SHARED_NEW_TOKEN".to_owned(),
                 prefix: None,
                 tag: None,
+                frontmatter: Vec::new(),
+                as_of: None,
+                as_of_field: None,
                 limit: Some(5),
                 scope: TunnelScope::default(),
             },
@@ -7291,6 +7502,9 @@ Safe trailing context line.\n",
                 query: q.to_owned(),
                 prefix: None,
                 tag: None,
+                frontmatter: Vec::new(),
+                as_of: None,
+                as_of_field: None,
                 limit: Some(10),
                 scope: TunnelScope::default(),
             };
@@ -7433,6 +7647,9 @@ Safe trailing context line.\n",
                 query: sentinel.to_owned(),
                 prefix: None,
                 tag: None,
+                frontmatter: Vec::new(),
+                as_of: None,
+                as_of_field: None,
                 limit: Some(10),
                 scope: TunnelScope::default(),
             }) {
@@ -7495,6 +7712,9 @@ Safe trailing context line.\n",
                 query: allowed.to_owned(),
                 prefix: None,
                 tag: None,
+                frontmatter: Vec::new(),
+                as_of: None,
+                as_of_field: None,
                 limit: Some(5),
                 scope: TunnelScope::default(),
             }) {
@@ -7517,6 +7737,9 @@ Safe trailing context line.\n",
             query: "PENDGATE444".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7538,6 +7761,9 @@ Safe trailing context line.\n",
             query: "STGTOK222".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7559,6 +7785,9 @@ Safe trailing context line.\n",
             query: "APPROVEDLIVE999".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7645,6 +7874,9 @@ Safe trailing context line.\n",
                 query: blocked.to_owned(),
                 prefix: None,
                 tag: None,
+                frontmatter: Vec::new(),
+                as_of: None,
+                as_of_field: None,
                 limit: Some(5),
                 scope: TunnelScope::default(),
             }) {
@@ -7694,6 +7926,9 @@ Safe trailing context line.\n",
             query: "GatewayAlpha sa-east-1 tier-sovereign 2026-Q1".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7708,6 +7943,9 @@ Safe trailing context line.\n",
             query: "玄枢网关在ap-south-1的突发限流值是多少？".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7755,6 +7993,9 @@ Safe trailing context line.\n",
             query: "CobaltMesh eu-central-1".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(1),
             scope: TunnelScope::default(),
         }) {
@@ -7842,6 +8083,9 @@ Safe trailing context line.\n",
             query: "OrbisFabric sa-east-1 tier-sovereign 2026-Q1".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7897,6 +8141,9 @@ Safe trailing context line.\n",
             query: "Helios Entry".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7920,6 +8167,9 @@ Safe trailing context line.\n",
             query: "景明朔光 ap-east-1 tier-gold 2025-Q4 突发入口限流值".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7982,6 +8232,9 @@ Safe trailing context line.\n",
             query: "AlphaGuide".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope,
         }) {
@@ -8063,6 +8316,9 @@ Safe trailing context line.\n",
             query: "BudgetCheck us-east-1".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(40),
             scope: TunnelScope::default(),
         }) {
@@ -8312,6 +8568,9 @@ Safe trailing context line.\n",
             query: "quantum_seed_token".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope {
                 path_prefix: Some("graph/".to_owned()),
@@ -8535,6 +8794,9 @@ Safe trailing context line.\n",
             query: "alpha".to_owned(),
             prefix: Some("papers".to_owned()),
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(10),
             scope: TunnelScope::default(),
         }) {
@@ -8835,6 +9097,9 @@ Safe trailing context line.\n",
                 query: "Which character visited Helsinki?".to_owned(),
                 prefix: Some("notes".to_owned()),
                 tag: None,
+                frontmatter: Vec::new(),
+                as_of: None,
+                as_of_field: None,
                 limit: Some(5),
                 scope: TunnelScope::default(),
             },
@@ -9323,6 +9588,173 @@ Actual visible finding on line 5.
             0,
             "switching prefix_mode on same model must evict incompatible in-memory vectors"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn search_notes_enforces_frontmatter_partition_and_as_of_version_valid_filtering_across_bm25_outlinks_and_ppr() {
+        let base = std::env::temp_dir().join(format!(
+            "kb_agent_search_partition_as_of_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("filings")).expect("mkdir filings");
+
+        // Original 2024 10-K for AAPL: marked status: superseded *today* with superseded_at in 2025.
+        // Links to both a 2024 peer memo (valid in 2024) and the 2025 amendment (future in 2024!).
+        std::fs::write(
+            base.join("filings/aapl_2024_10k.md"),
+            "---\ncompany: AAPL\ndoc_type: 10-K\nstatus: superseded\nknown_at_ts: \"2024-02-15T21:14:00Z\"\nsuperseded_at: \"2025-03-01T16:30:00Z\"\n---\n# AAPL FY2023 10-K\nInventory reserve footnote details for WidgetX. See [[aapl_2024_note]] and [[aapl_2025_10ka]] and [[msft_2024_10k]].\n",
+        )
+        .expect("write aapl 2024");
+
+        // Related 2024 AAPL note (connected via wikilink; should surface via PPR/outlinks at 2024-06-30).
+        std::fs::write(
+            base.join("filings/aapl_2024_note.md"),
+            "---\ncompany: AAPL\ndoc_type: memo\nknown_at_ts: \"2024-03-01T10:00:00Z\"\n---\n# AAPL 2024 Supplier Audit\nFollow-up supplier capacity check linked from filing.\n",
+        )
+        .expect("write aapl 2024 note");
+
+        // Restated 2025 10-K/A amendment for AAPL (future on 2024-06-30, authoritative on 2025-03-15).
+        std::fs::write(
+            base.join("filings/aapl_2025_10ka.md"),
+            "---\ncompany: AAPL\ndoc_type: 10-K/A\nstatus: active\nknown_at_ts: \"2025-03-01T16:30:00Z\"\n---\n# AAPL FY2023 10-K/A Amendment\nRestated inventory reserve footnote details for WidgetX after audit adjustment.\n",
+        )
+        .expect("write aapl 2025");
+
+        // Same query terms for MSFT in 2024 (must be excluded when partitioned by company=AAPL, even in PPR!).
+        std::fs::write(
+            base.join("filings/msft_2024_10k.md"),
+            "---\ncompany: MSFT\ndoc_type: 10-K\nknown_at_ts: \"2024-02-20T12:00:00Z\"\n---\n# MSFT FY2023 10-K\nInventory reserve footnote details for WidgetX at Microsoft.\n",
+        )
+        .expect("write msft 2024");
+
+        // Undated note (explicit as_of_field: known_at_ts must fail-closed and exclude it).
+        std::fs::write(
+            base.join("filings/aapl_undated.md"),
+            "---\ncompany: AAPL\ndoc_type: 10-K\n---\n# AAPL Undated Draft\nInventory reserve footnote details for WidgetX without timestamp.\n",
+        )
+        .expect("write undated");
+
+        let index = LocalVaultIndex::load(&base, false).expect("load index");
+        let aapl_filter = vec![TunnelFrontmatterFilter {
+            key: "company".to_owned(),
+            op: "eq".to_owned(),
+            value: Some(json!("AAPL")),
+        }];
+
+        // 1. Historical replay as_of 2024-06-30 with company=AAPL partition:
+        //    - Returns aapl_2024_10k.md (valid on 2024-06-30 even though superseded in 2025)
+        //    - Excludes aapl_2025_10ka.md (future), aapl_undated.md (missing known_at_ts), and msft_2024_10k.md (other company)
+        //    - Neither outlinks nor PPR leak aapl_2025_10ka.md or msft_2024_10k.md!
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "inventory reserve WidgetX".to_owned(),
+            prefix: Some("filings/".to_owned()),
+            tag: None,
+            frontmatter: aapl_filter.clone(),
+            as_of: Some("2024-06-30".to_owned()),
+            as_of_field: Some("known_at_ts".to_owned()),
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                let paths: Vec<&str> = res.metadata["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert_eq!(paths, vec!["filings/aapl_2024_10k.md"]);
+                assert!(
+                    !res.text_for_llm.contains("aapl_2025_10ka.md"),
+                    "future amendment leaked via hits/outlinks/PPR:\n{}",
+                    res.text_for_llm
+                );
+                assert!(
+                    !res.text_for_llm.contains("msft_2024_10k.md"),
+                    "cross-company note leaked via hits/PPR:\n{}",
+                    res.text_for_llm
+                );
+                assert!(
+                    !res.text_for_llm.contains("aapl_undated.md"),
+                    "undated note leaked under explicit as_of_field:\n{}",
+                    res.text_for_llm
+                );
+                // Valid 2024 AAPL linked note remains visible in outlinks.
+                assert!(
+                    res.text_for_llm.contains("aapl_2024_note.md"),
+                    "valid 2024 outlink should remain visible:\n{}",
+                    res.text_for_llm
+                );
+            }
+            other => panic!("expected ToolResult for 2024 replay, got {other:?}"),
+        }
+
+        // 2. Post-amendment replay as_of 2025-03-15 with company=AAPL:
+        //    - Returns aapl_2025_10ka.md and excludes aapl_2024_10k.md (superseded_at <= 2025-03-15)!
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "inventory reserve WidgetX".to_owned(),
+            prefix: Some("filings/".to_owned()),
+            tag: None,
+            frontmatter: aapl_filter.clone(),
+            as_of: Some("2025-03-15".to_owned()),
+            as_of_field: Some("known_at_ts".to_owned()),
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                let paths: Vec<&str> = res.metadata["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert_eq!(paths, vec!["filings/aapl_2025_10ka.md"]);
+                assert!(
+                    !res.text_for_llm.contains("aapl_2024_10k.md"),
+                    "superseded filing should be excluded after superseded_at:\n{}",
+                    res.text_for_llm
+                );
+            }
+            other => panic!("expected ToolResult for 2025 replay, got {other:?}"),
+        }
+
+        // 3. Invalid filter op and as_of_field without as_of return invalid_args errors.
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "WidgetX".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: vec![TunnelFrontmatterFilter {
+                key: "company".to_owned(),
+                op: "bogus_op".to_owned(),
+                value: Some(json!("AAPL")),
+            }],
+            as_of: None,
+            as_of_field: None,
+            limit: Some(5),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::Error(err) => assert_eq!(err.code, "invalid_args"),
+            other => panic!("expected invalid_args for bogus_op, got {other:?}"),
+        }
+
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "WidgetX".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: Some("known_at_ts".to_owned()),
+            limit: Some(5),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::Error(err) => assert_eq!(err.code, "invalid_args"),
+            other => panic!("expected invalid_args for as_of_field without as_of, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
