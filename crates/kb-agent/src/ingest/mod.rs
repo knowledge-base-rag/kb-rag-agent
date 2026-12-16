@@ -760,13 +760,14 @@ pub fn verify_source_freshness(
     }
 
     let candidate = join_rel_path(canonical_vault_root, &norm_source);
-    let safe_abs = verify_no_symlink_escape(canonical_vault_root, &candidate).map_err(|err| {
-        format!("stale_source_needs_reverify: source document '{norm_source}' is missing or unsafe: {err}")
-    })?;
+    let safe_abs = clean_canonical_vault_path(verify_no_symlink_escape(canonical_vault_root, &candidate).map_err(
+        |err| format!("stale_source_needs_reverify: source document '{norm_source}' is missing or unsafe: {err}"),
+    )?);
+    let clean_root = clean_canonical_vault_path(canonical_vault_root.to_path_buf());
 
     // Re-check canonical target relative path against credential rules.
     let target_rel = safe_abs
-        .strip_prefix(canonical_vault_root)
+        .strip_prefix(&clean_root)
         .ok()
         .and_then(|p| p.to_str())
         .and_then(|s| normalize_rel_path(s).ok())
@@ -842,10 +843,12 @@ pub fn discover_ingestable_sources(canonical_root: &Path, ignore_rules: &IgnoreR
 
         // Verify symlink containment and target safety.
         let safe_abs = if entry.path_is_symlink() {
-            let Ok(target) = verify_no_symlink_escape(canonical_root, entry.path()) else {
+            let Ok(raw_target) = verify_no_symlink_escape(canonical_root, entry.path()) else {
                 continue;
             };
-            let Ok(target_rel_os) = target.strip_prefix(canonical_root) else {
+            let target = clean_canonical_vault_path(raw_target);
+            let clean_root = clean_canonical_vault_path(canonical_root.to_path_buf());
+            let Ok(target_rel_os) = target.strip_prefix(&clean_root) else {
                 continue;
             };
             let Some(target_rel_raw) = target_rel_os.to_str() else {
