@@ -41,9 +41,9 @@ use crate::embeddings::{
     quantize_unit_vector,
 };
 use crate::query::{
-    DateBoundKind, compare_optional_fm_sort, extract_note_date_ts, format_compact_frontmatter, lookup_frontmatter_key,
-    matches_as_of_filter, matches_frontmatter_filter, matches_tag_boolean_filters, parse_as_of_cutoff,
-    parse_flexible_timestamp, validate_frontmatter_filter,
+    DateBoundKind, compare_optional_fm_sort, extract_note_date_ts, format_compact_frontmatter,
+    is_superseded_only_after_as_of, lookup_frontmatter_key, matches_as_of_filter, matches_frontmatter_filter,
+    matches_tag_boolean_filters, parse_as_of_cutoff, parse_flexible_timestamp, validate_frontmatter_filter,
 };
 #[cfg(test)]
 use crate::scanner::scan_vault_for_index;
@@ -2643,7 +2643,7 @@ impl LocalVaultIndex {
         scope: &TunnelScope,
         query_embedding: Option<&[f32]>,
         min_cosine: f32,
-        as_of_active: bool,
+        as_of_cutoff: Option<i64>,
         matches_filter: F,
     ) -> SearchRanking<'a>
     where
@@ -2663,10 +2663,7 @@ impl LocalVaultIndex {
             stripped_query.as_deref().unwrap_or(&query_norm)
         };
         let weighted_query_tokens = build_weighted_query_tokens(effective_query, &query_tokens, &self.bm25);
-        // Under an explicit point-in-time `as_of` cutoff, do not penalize a note that is only
-        // marked superseded *today* (e.g. superseded after `as_of`) — `matches_as_of_filter`
-        // already excludes notes superseded on or before `as_of`.
-        let asks_for_historical = query_asks_for_draft_or_historical(&query_norm) || as_of_active;
+        let asks_for_historical = query_asks_for_draft_or_historical(&query_norm);
 
         let (bm25_scores, total_query_idf) = self.bm25.score_query_weighted(&weighted_query_tokens);
         // `(doc_idx, score, bm25_matched, idf_coverage, note)`
@@ -2711,7 +2708,7 @@ impl LocalVaultIndex {
                     score *= 0.40 + 0.95 * coverage * coverage;
                 }
                 if !asks_for_historical {
-                    score *= note.status_multiplier;
+                    score *= effective_status_multiplier(note, as_of_cutoff);
                 }
                 bm25_candidates.push((doc_idx, score, bm25_matched, coverage, note));
             }
@@ -2819,7 +2816,7 @@ impl LocalVaultIndex {
                 .filter_map(|(doc_idx, (mut rrf_score, bm25_matched, coverage, sem_match))| {
                     let note = self.notes.get(doc_idx).and_then(Option::as_ref)?;
                     if !asks_for_historical {
-                        rrf_score *= note.status_multiplier;
+                        rrf_score *= effective_status_multiplier(note, as_of_cutoff);
                     }
                     Some((rrf_score, bm25_matched, coverage, sem_match, note))
                 })
@@ -2841,7 +2838,7 @@ impl LocalVaultIndex {
                 if title_hit || body_hit {
                     let mut score = if title_hit { 6.0 } else { 1.0 };
                     if !asks_for_historical {
-                        score *= note.status_multiplier;
+                        score *= effective_status_multiplier(note, as_of_cutoff);
                     }
                     scored.push((score, false, 0.0, None, note));
                 }
@@ -2914,7 +2911,7 @@ impl LocalVaultIndex {
                     }
                     None => (lexical_window, false, None),
                 };
-                let status_label = extract_status_label(&note.frontmatter);
+                let status_label = effective_status_label(&note.frontmatter, as_of_cutoff);
                 let (outlinks, total_outlinks) = self.search_hit_outlinks(&note.rel_path, scope, &matches_filter);
                 ScoredRankedNote {
                     score,
@@ -3069,7 +3066,7 @@ impl LocalVaultIndex {
             &empty_scope,
             query_embedding,
             min_cosine,
-            as_of_cutoff.is_some(),
+            as_of_cutoff,
             |note| {
                 if !matches_prefix(&note.rel_path) {
                     return false;
@@ -3218,6 +3215,7 @@ impl LocalVaultIndex {
                 ppr_prefix,
                 arg_tag,
                 ranking.asks_for_historical,
+                as_of_cutoff,
                 &matches_extra,
             )
             .into_iter()
@@ -4122,7 +4120,7 @@ impl LocalVaultIndex {
             scope,
             query_embedding,
             min_cosine,
-            as_of_cutoff.is_some(),
+            as_of_cutoff,
             matches_precomputed_scope,
         );
         let engine = ranking.engine;
@@ -4230,6 +4228,7 @@ impl LocalVaultIndex {
                 arg_prefix,
                 arg_tag,
                 asks_for_historical,
+                as_of_cutoff,
                 &matches_extra,
             );
             if !ppr_hits.is_empty() {
@@ -4841,6 +4840,7 @@ impl LocalVaultIndex {
         arg_prefix: Option<&str>,
         arg_tag: Option<&str>,
         asks_for_historical: bool,
+        as_of_cutoff: Option<i64>,
         matches_extra: &F,
     ) -> Vec<PprRelatedHit<'a>>
     where
@@ -4936,7 +4936,7 @@ impl LocalVaultIndex {
             let adjusted = if asks_for_historical {
                 raw_ppr
             } else {
-                raw_ppr * note.status_multiplier
+                raw_ppr * effective_status_multiplier(note, as_of_cutoff)
             };
             if adjusted < PPR_MIN_RESULT_SCORE {
                 continue;
@@ -4955,7 +4955,7 @@ impl LocalVaultIndex {
         scored
             .into_iter()
             .map(|(score, note, via_path)| {
-                let status_label = extract_status_label(&note.frontmatter);
+                let status_label = effective_status_label(&note.frontmatter, as_of_cutoff);
                 PprRelatedHit {
                     score,
                     note,
@@ -6097,10 +6097,41 @@ impl SharedVaultIndex {
         }
     }
 
-    /// Execute one RPC envelope asynchronously: for `SearchNotes`, embeds the query BEFORE
-    /// acquiring the `LocalVaultIndex` read lock so network I/O never contends with readers/reloads.
+    /// Execute one RPC envelope asynchronously: for `SearchNotes`, validates query/filters BEFORE
+    /// embedding the query, and embeds BEFORE acquiring the `LocalVaultIndex` read lock so network
+    /// I/O never contends with readers/reloads.
     pub async fn handle_envelope_async(&self, envelope: TunnelRequestEnvelope) -> TunnelResponse {
         let started = Instant::now();
+        if let TunnelRequest::SearchNotes {
+            query,
+            frontmatter,
+            as_of,
+            as_of_field,
+            ..
+        } = &envelope.request
+        {
+            if query.trim().is_empty() {
+                let agent_local_ms = ((started.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0;
+                return TunnelResponse {
+                    rpc_id: envelope.rpc_id,
+                    agent_local_ms,
+                    payload: TunnelPayload::Error(TunnelErrorPayload::new("invalid_args", "query must not be empty")),
+                };
+            }
+            let filters = SearchFilters {
+                frontmatter,
+                as_of: as_of.as_deref(),
+                as_of_field: as_of_field.as_deref(),
+            };
+            if let Err(err) = validate_search_filters(&filters) {
+                let agent_local_ms = ((started.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0;
+                return TunnelResponse {
+                    rpc_id: envelope.rpc_id,
+                    agent_local_ms,
+                    payload: TunnelPayload::Error(err),
+                };
+            }
+        }
         let (query_embedding, min_cosine) = match &envelope.request {
             TunnelRequest::SearchNotes { query, .. } => self.embed_query_best_effort(query).await,
             _ => (None, DEFAULT_EMBEDDINGS_MIN_COSINE),
@@ -6846,6 +6877,28 @@ fn extract_status_label(frontmatter: &Value) -> Option<String> {
         return None;
     }
     Some(raw.to_owned())
+}
+
+/// Returns the status label visible at `as_of_cutoff`, suppressing future supersession labels
+/// (e.g. `status=superseded` when `superseded_at > as_of_cutoff`) so historical replay does not
+/// leak future supersession state.
+fn effective_status_label(frontmatter: &Value, as_of_cutoff: Option<i64>) -> Option<String> {
+    if as_of_cutoff.is_some_and(|cutoff| is_superseded_only_after_as_of(frontmatter, cutoff)) {
+        return None;
+    }
+    extract_status_label(frontmatter)
+}
+
+/// Returns the ranking status multiplier effective at `as_of_cutoff`.
+///
+/// A note marked `superseded` *today* with `superseded_at > as_of_cutoff` receives a neutral `1.0`
+/// multiplier during historical replay, while `draft` notes remain demoted (`0.72`) and
+/// `approved`/`effective` notes remain boosted (`1.12`).
+fn effective_status_multiplier(note: &IndexedNote, as_of_cutoff: Option<i64>) -> f64 {
+    if as_of_cutoff.is_some_and(|cutoff| is_superseded_only_after_as_of(&note.frontmatter, cutoff)) {
+        return 1.0;
+    }
+    note.status_multiplier
 }
 
 fn compute_status_ranking_multiplier(frontmatter: &Value) -> f64 {
@@ -9690,6 +9743,12 @@ Actual visible finding on line 5.
                     "valid 2024 outlink should remain visible:\n{}",
                     res.text_for_llm
                 );
+                // Historical replay must NOT leak future `status=superseded` on a note superseded only in 2025.
+                assert!(
+                    !res.text_for_llm.contains("status=superseded"),
+                    "historical replay leaked future status=superseded:\n{}",
+                    res.text_for_llm
+                );
             }
             other => panic!("expected ToolResult for 2024 replay, got {other:?}"),
         }
@@ -9723,7 +9782,7 @@ Actual visible finding on line 5.
             other => panic!("expected ToolResult for 2025 replay, got {other:?}"),
         }
 
-        // 3. Invalid filter op and as_of_field without as_of return invalid_args errors.
+        // 3. Invalid filter op, blank as_of/as_of_field, and as_of_field without as_of return invalid_args errors.
         match index.execute(&TunnelRequest::SearchNotes {
             query: "WidgetX".to_owned(),
             prefix: None,
@@ -9754,6 +9813,214 @@ Actual visible finding on line 5.
         }) {
             TunnelPayload::Error(err) => assert_eq!(err.code, "invalid_args"),
             other => panic!("expected invalid_args for as_of_field without as_of, got {other:?}"),
+        }
+
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "WidgetX".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: Some("   ".to_owned()),
+            as_of_field: None,
+            limit: Some(5),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::Error(err) => assert_eq!(err.code, "invalid_args"),
+            other => panic!("expected invalid_args for blank as_of, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn search_filters_cover_semantic_rrf_substring_fallback_2hop_ppr_bridges_and_status_ranking() {
+        let base = std::env::temp_dir().join(format!(
+            "kb_agent_search_full_paths_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("filings")).expect("mkdir filings");
+
+        // 2024 AAPL seed note (approved) + identical-text draft note to confirm draft stays demoted under as_of.
+        std::fs::write(
+            base.join("filings/aapl_2024_approved.md"),
+            "---\ncompany: AAPL\nstatus: approved\nknown_at_ts: \"2024-02-15T21:14:00Z\"\n---\n# AAPL Approved Memo\nMargin covenant review @@! See [[aapl_2024_hop1]] and [[aapl_2025_bridge]].\n",
+        )
+        .expect("write approved");
+        std::fs::write(
+            base.join("filings/aapl_2024_draft.md"),
+            "---\ncompany: AAPL\nstatus: draft\nknown_at_ts: \"2024-02-15T21:14:00Z\"\n---\n# AAPL Draft Memo\nMargin covenant review.\n",
+        )
+        .expect("write draft");
+
+        // Valid 2-hop AAPL 2024 chain: approved -> hop1 -> hop2 (hop2 should surface via PPR).
+        std::fs::write(
+            base.join("filings/aapl_2024_hop1.md"),
+            "---\ncompany: AAPL\nknown_at_ts: \"2024-02-20T10:00:00Z\"\n---\n# AAPL Hop1\nLinked from approved memo; points to [[aapl_2024_hop2]].\n",
+        )
+        .expect("write hop1");
+        std::fs::write(
+            base.join("filings/aapl_2024_hop2.md"),
+            "---\ncompany: AAPL\nknown_at_ts: \"2024-02-21T10:00:00Z\"\n---\n# AAPL Hop2\nDeep 2024 supplier detail reachable via 2024 hop1.\n",
+        )
+        .expect("write hop2");
+
+        // Future 2025 bridge note linking to an otherwise-valid 2024 AAPL note (`aapl_2024_behind_future`):
+        // at as_of=2024-06-30, PPR MUST NOT traverse through aapl_2025_bridge to reach aapl_2024_behind_future!
+        std::fs::write(
+            base.join("filings/aapl_2025_bridge.md"),
+            "---\ncompany: AAPL\nknown_at_ts: \"2025-02-01T10:00:00Z\"\n---\n# AAPL 2025 Future Bridge\nFuture note @@! linking to [[aapl_2024_behind_future]] and back to [[aapl_2024_approved]].\n",
+        )
+        .expect("write future bridge");
+        std::fs::write(
+            base.join("filings/aapl_2024_behind_future.md"),
+            "---\ncompany: AAPL\nknown_at_ts: \"2024-02-22T10:00:00Z\"\n---\n# AAPL Hidden Behind Future Bridge\nOnly linked from the 2025 bridge note.\n",
+        )
+        .expect("write behind future");
+
+        // Future backlinker pointing into aapl_2024_approved (must not surface via backlink PPR).
+        std::fs::write(
+            base.join("filings/aapl_2025_backlinker.md"),
+            "---\ncompany: AAPL\nknown_at_ts: \"2025-03-01T10:00:00Z\"\n---\n# AAPL 2025 Backlinker\nRetrospective commentary on [[aapl_2024_approved]].\n",
+        )
+        .expect("write backlinker");
+
+        // Cross-company 2024 MSFT note with identical substring token `@@!`.
+        std::fs::write(
+            base.join("filings/msft_2024.md"),
+            "---\ncompany: MSFT\nknown_at_ts: \"2024-02-15T21:14:00Z\"\n---\n# MSFT 2024\nCross-company covenant note @@! referencing [[aapl_2024_approved]].\n",
+        )
+        .expect("write msft");
+
+        let mut index = LocalVaultIndex::load(&base, false).expect("load index");
+        let aapl_filter = vec![TunnelFrontmatterFilter {
+            key: "company".to_owned(),
+            op: "eq".to_owned(),
+            value: Some(json!("AAPL")),
+        }];
+
+        // A. Status ranking + 2-hop/backlink PPR isolation under as_of=2024-06-30:
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "Margin covenant review".to_owned(),
+            prefix: Some("filings/".to_owned()),
+            tag: None,
+            frontmatter: aapl_filter.clone(),
+            as_of: Some("2024-06-30".to_owned()),
+            as_of_field: Some("known_at_ts".to_owned()),
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                let paths: Vec<&str> = res.metadata["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert_eq!(
+                    paths,
+                    vec!["filings/aapl_2024_approved.md", "filings/aapl_2024_draft.md"],
+                    "approved note must outrank draft note under as_of replay"
+                );
+                assert!(
+                    res.text_for_llm.contains("aapl_2024_hop2.md"),
+                    "valid 2-hop 2024 PPR neighbor should surface:\n{}",
+                    res.text_for_llm
+                );
+                assert!(
+                    !res.text_for_llm.contains("aapl_2025_bridge.md")
+                        && !res.text_for_llm.contains("aapl_2025_backlinker.md")
+                        && !res.text_for_llm.contains("aapl_2024_behind_future.md")
+                        && !res.text_for_llm.contains("msft_2024.md"),
+                    "future bridge, future backlinker, 2-hop node behind future bridge, and MSFT note must NOT leak:\n{}",
+                    res.text_for_llm
+                );
+            }
+            other => panic!("expected ToolResult for 2-hop PPR/status test, got {other:?}"),
+        }
+
+        // B. Substring fallback (`@@!` produces zero BM25 tokens, forcing `local_substring_fallback`):
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "@@!".to_owned(),
+            prefix: Some("filings/".to_owned()),
+            tag: None,
+            frontmatter: aapl_filter.clone(),
+            as_of: Some("2024-06-30".to_owned()),
+            as_of_field: Some("known_at_ts".to_owned()),
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert_eq!(res.metadata["engine"], json!("local_substring_fallback"));
+                let paths: Vec<&str> = res.metadata["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert_eq!(paths, vec!["filings/aapl_2024_approved.md"]);
+            }
+            other => panic!("expected ToolResult for substring fallback test, got {other:?}"),
+        }
+
+        // C. Pre-filtered semantic embeddings + RRF (`local_hybrid_bm25_vec`):
+        // Give future `aapl_2025_bridge.md` and out-of-partition `msft_2024.md` cosine 1.0 with the
+        // query vector `[1.0, 0.0]`, and `aapl_2024_approved.md` cosine ~0.89; assert ONLY the valid
+        // 2024 AAPL note is returned and engine is `local_hybrid_bm25_vec`.
+        index.vector_index.model_id = "test-emb".to_owned();
+        index.vector_index.dims = 2;
+        for (rel_path, raw_vec) in [
+            ("filings/aapl_2025_bridge.md", [1.0_f32, 0.0_f32]),
+            ("filings/msft_2024.md", [1.0_f32, 0.0_f32]),
+            ("filings/aapl_2024_approved.md", [0.894_427_2_f32, 0.447_213_6_f32]),
+        ] {
+            let FileRef::Note(slot) = index.path_to_ref[rel_path] else {
+                panic!("missing slot for {rel_path}");
+            };
+            let qv = quantize_unit_vector(&raw_vec);
+            index.vector_index.entries.push(VectorChunkEntry {
+                note_slot: slot,
+                chunk_blake3: [0u8; 32],
+                start_line: 1,
+                end_line: 2,
+                heading_path: None,
+                scale: qv.scale,
+            });
+            index.vector_index.vectors.extend_from_slice(&qv.values);
+        }
+        let query_vec = [1.0_f32, 0.0_f32];
+        match index.execute_with_query_embedding(
+            &TunnelRequest::SearchNotes {
+                query: "semantic query without lexical overlap".to_owned(),
+                prefix: Some("filings/".to_owned()),
+                tag: None,
+                frontmatter: aapl_filter,
+                as_of: Some("2024-06-30".to_owned()),
+                as_of_field: Some("known_at_ts".to_owned()),
+                limit: Some(10),
+                scope: TunnelScope::default(),
+            },
+            Some(&query_vec),
+            0.5,
+        ) {
+            TunnelPayload::ToolResult(res) => {
+                assert_eq!(res.metadata["engine"], json!("local_hybrid_bm25_vec"));
+                let paths: Vec<&str> = res.metadata["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert_eq!(
+                    paths,
+                    vec!["filings/aapl_2024_approved.md"],
+                    "semantic vector index must pre-filter future and out-of-partition chunks before top-K/RRF"
+                );
+            }
+            other => panic!("expected ToolResult for semantic RRF filter test, got {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&base);

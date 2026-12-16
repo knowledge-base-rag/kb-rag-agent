@@ -397,7 +397,7 @@ pub fn local_stdio_tool_definitions() -> Value {
                     },
                     "as_of": {
                         "type": "string",
-                        "description": "Optional point-in-time cutoff timestamp (YYYY-MM-DD, YYYY-MM, YYYY, or RFC3339). Fail-closed: excludes undated notes, notes with timestamp > as_of, and notes with superseded_at/valid_until <= as_of across BM25, semantic search, outlinks, and PPR."
+                        "description": "Optional point-in-time cutoff timestamp (YYYY-MM-DD, YYYY-MM, YYYY, or RFC3339). Fail-closed: excludes undated notes, notes with timestamp > as_of (coarse note dates expand to end-of-period), notes with superseded_at <= as_of, and notes with valid_until < as_of (inclusive of valid_until) across BM25, semantic search, outlinks, and PPR."
                     },
                     "as_of_field": {
                         "type": "string",

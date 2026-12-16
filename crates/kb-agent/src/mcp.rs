@@ -87,52 +87,17 @@ impl McpServer {
     }
 
     async fn call_vault_search_async(&self, args: &Map<String, Value>) -> Value {
-        if let Err(msg) = reject_unknown_args(
-            args,
-            &[
-                "query",
-                "path_prefix",
-                "tag",
-                "frontmatter",
-                "as_of",
-                "as_of_field",
-                "limit",
-            ],
-        ) {
-            return tool_error_result("invalid_args", msg);
-        }
-
-        let query = match args.get("query").and_then(Value::as_str) {
-            Some(q) if !q.trim().is_empty() => q,
-            _ => {
-                return tool_error_result("invalid_args", "required string argument 'query' must not be empty");
-            }
-        };
-
-        let path_prefix = match optional_string_arg(args, "path_prefix") {
+        let parsed = match parse_vault_search_args(args) {
             Ok(v) => v,
             Err(msg) => return tool_error_result("invalid_args", msg),
         };
-        let tag = match optional_string_arg(args, "tag") {
-            Ok(v) => v,
-            Err(msg) => return tool_error_result("invalid_args", msg),
-        };
-        let frontmatter = match optional_frontmatter_filters_arg(args) {
-            Ok(v) => v,
-            Err(msg) => return tool_error_result("invalid_args", msg),
-        };
-        let as_of = match optional_string_arg(args, "as_of") {
-            Ok(v) => v.map(str::to_owned),
-            Err(msg) => return tool_error_result("invalid_args", msg),
-        };
-        let as_of_field = match optional_string_arg(args, "as_of_field") {
-            Ok(v) => v.map(str::to_owned),
-            Err(msg) => return tool_error_result("invalid_args", msg),
-        };
-        let limit = match optional_u32_arg(args, "limit") {
-            Ok(v) => v,
-            Err(msg) => return tool_error_result("invalid_args", msg),
-        };
+        let query = parsed.query;
+        let path_prefix = parsed.path_prefix;
+        let tag = parsed.tag;
+        let frontmatter = parsed.frontmatter;
+        let as_of = parsed.as_of.map(str::to_owned);
+        let as_of_field = parsed.as_of_field.map(str::to_owned);
+        let limit = parsed.limit;
 
         if !self.watcher_active.load(Ordering::Relaxed) || self.index.has_mount_error() {
             let idx = self.index.clone();
@@ -358,49 +323,7 @@ impl McpServer {
     }
 
     fn call_vault_search(&self, args: &Map<String, Value>) -> Value {
-        if let Err(msg) = reject_unknown_args(
-            args,
-            &[
-                "query",
-                "path_prefix",
-                "tag",
-                "frontmatter",
-                "as_of",
-                "as_of_field",
-                "limit",
-            ],
-        ) {
-            return tool_error_result("invalid_args", msg);
-        }
-
-        let query = match args.get("query").and_then(Value::as_str) {
-            Some(q) if !q.trim().is_empty() => q,
-            _ => {
-                return tool_error_result("invalid_args", "required string argument 'query' must not be empty");
-            }
-        };
-
-        let path_prefix = match optional_string_arg(args, "path_prefix") {
-            Ok(v) => v,
-            Err(msg) => return tool_error_result("invalid_args", msg),
-        };
-        let tag = match optional_string_arg(args, "tag") {
-            Ok(v) => v,
-            Err(msg) => return tool_error_result("invalid_args", msg),
-        };
-        let frontmatter = match optional_frontmatter_filters_arg(args) {
-            Ok(v) => v,
-            Err(msg) => return tool_error_result("invalid_args", msg),
-        };
-        let as_of = match optional_string_arg(args, "as_of") {
-            Ok(v) => v,
-            Err(msg) => return tool_error_result("invalid_args", msg),
-        };
-        let as_of_field = match optional_string_arg(args, "as_of_field") {
-            Ok(v) => v,
-            Err(msg) => return tool_error_result("invalid_args", msg),
-        };
-        let limit = match optional_u32_arg(args, "limit") {
+        let parsed = match parse_vault_search_args(args) {
             Ok(v) => v,
             Err(msg) => return tool_error_result("invalid_args", msg),
         };
@@ -410,13 +333,13 @@ impl McpServer {
         }
 
         let filters = SearchFilters {
-            frontmatter: &frontmatter,
-            as_of,
-            as_of_field,
+            frontmatter: &parsed.frontmatter,
+            as_of: parsed.as_of,
+            as_of_field: parsed.as_of_field,
         };
         match self
             .index
-            .mcp_search_with_filters(query, path_prefix, tag, limit, filters)
+            .mcp_search_with_filters(parsed.query, parsed.path_prefix, parsed.tag, parsed.limit, filters)
         {
             Ok(result) => tool_json_result(&result),
             Err(err) => tool_error_result(&err.code, &err.message),
@@ -688,6 +611,53 @@ fn optional_string_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Op
         Some(Value::String(s)) => Ok(Some(s.as_str())),
         Some(_) => Err(format!("'{key}' must be a string")),
     }
+}
+
+struct ParsedVaultSearchArgs<'a> {
+    query: &'a str,
+    path_prefix: Option<&'a str>,
+    tag: Option<&'a str>,
+    frontmatter: Vec<TunnelFrontmatterFilter>,
+    as_of: Option<&'a str>,
+    as_of_field: Option<&'a str>,
+    limit: Option<u32>,
+}
+
+fn parse_vault_search_args(args: &Map<String, Value>) -> Result<ParsedVaultSearchArgs<'_>, String> {
+    reject_unknown_args(
+        args,
+        &[
+            "query",
+            "path_prefix",
+            "tag",
+            "frontmatter",
+            "as_of",
+            "as_of_field",
+            "limit",
+        ],
+    )?;
+
+    let query = match args.get("query").and_then(Value::as_str) {
+        Some(q) if !q.trim().is_empty() => q,
+        _ => return Err("required string argument 'query' must not be empty".to_owned()),
+    };
+
+    let path_prefix = optional_string_arg(args, "path_prefix")?;
+    let tag = optional_string_arg(args, "tag")?;
+    let frontmatter = optional_frontmatter_filters_arg(args)?;
+    let as_of = optional_string_arg(args, "as_of")?;
+    let as_of_field = optional_string_arg(args, "as_of_field")?;
+    let limit = optional_u32_arg(args, "limit")?;
+
+    Ok(ParsedVaultSearchArgs {
+        query,
+        path_prefix,
+        tag,
+        frontmatter,
+        as_of,
+        as_of_field,
+        limit,
+    })
 }
 
 fn optional_frontmatter_filters_arg(args: &Map<String, Value>) -> Result<Vec<TunnelFrontmatterFilter>, String> {
