@@ -43,7 +43,7 @@ review_status: pending and never modify live vault notes.";
 /// Extensible tagged evidence locator shared across local stdio MCP, remote `/mcp`, REST `/api/v1/*`,
 /// and verified `[E#]` citations.
 ///
-/// Additional additive variants (`DocumentPage`, `Slide`, `MediaTimestamp`, `BlockRef`) can be added
+/// Additional additive variants (`Slide`, `MediaTimestamp`, `BlockRef`) can be added
 /// without breaking existing clients that inspect `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -52,6 +52,28 @@ pub enum SourceLocator {
         path: String,
         start_line: u32,
         end_line: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snippet_sha256: Option<String>,
+    },
+    DocumentPage {
+        path: String,
+        page: u32,
+        start_line: u32,
+        end_line: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_blake3: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snippet_sha256: Option<String>,
+    },
+    DocumentSection {
+        path: String,
+        section_index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heading: Option<String>,
+        start_line: u32,
+        end_line: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_blake3: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snippet_sha256: Option<String>,
     },
@@ -74,15 +96,103 @@ impl SourceLocator {
         }
     }
 
+    /// Construct a page-anchored locator for an ingested PDF document.
+    #[must_use]
+    pub fn document_page(
+        path: impl Into<String>,
+        page: u32,
+        start_line: u32,
+        end_line: u32,
+        source_blake3: Option<String>,
+        snippet_sha256: Option<String>,
+    ) -> Self {
+        Self::DocumentPage {
+            path: path.into(),
+            page,
+            start_line,
+            end_line,
+            source_blake3,
+            snippet_sha256,
+        }
+    }
+
+    /// Construct a section-anchored locator for an ingested DOCX document.
+    #[must_use]
+    pub fn document_section(
+        path: impl Into<String>,
+        section_index: u32,
+        heading: Option<String>,
+        start_line: u32,
+        end_line: u32,
+        source_blake3: Option<String>,
+        snippet_sha256: Option<String>,
+    ) -> Self {
+        Self::DocumentSection {
+            path: path.into(),
+            section_index,
+            heading,
+            start_line,
+            end_line,
+            source_blake3,
+            snippet_sha256,
+        }
+    }
+
     /// Returns the vault-relative path referenced by this locator.
     #[must_use]
     pub fn path(&self) -> &str {
         match self {
-            Self::MarkdownLines { path, .. } => path.as_str(),
+            Self::MarkdownLines { path, .. } | Self::DocumentPage { path, .. } | Self::DocumentSection { path, .. } => {
+                path.as_str()
+            }
         }
     }
 
-    /// Formats the compact human- and LLM-readable locator string (e.g. `notes/spec.md:10-25`).
+    /// Returns the 1-based inclusive start line referenced by this locator.
+    #[must_use]
+    pub const fn start_line(&self) -> u32 {
+        match self {
+            Self::MarkdownLines { start_line, .. }
+            | Self::DocumentPage { start_line, .. }
+            | Self::DocumentSection { start_line, .. } => *start_line,
+        }
+    }
+
+    /// Returns the 1-based inclusive end line referenced by this locator.
+    #[must_use]
+    pub const fn end_line(&self) -> u32 {
+        match self {
+            Self::MarkdownLines { end_line, .. }
+            | Self::DocumentPage { end_line, .. }
+            | Self::DocumentSection { end_line, .. } => *end_line,
+        }
+    }
+
+    /// Returns the optional cryptographic BLAKE3 hash of the underlying binary source document.
+    #[must_use]
+    pub fn source_blake3(&self) -> Option<&str> {
+        match self {
+            Self::MarkdownLines { .. } => None,
+            Self::DocumentPage { source_blake3, .. } | Self::DocumentSection { source_blake3, .. } => {
+                source_blake3.as_deref()
+            }
+        }
+    }
+
+    /// Returns the optional SHA-256 digest of the verbatim snippet.
+    #[must_use]
+    pub fn snippet_sha256(&self) -> Option<&str> {
+        match self {
+            Self::MarkdownLines { snippet_sha256, .. }
+            | Self::DocumentPage { snippet_sha256, .. }
+            | Self::DocumentSection { snippet_sha256, .. } => snippet_sha256.as_deref(),
+        }
+    }
+
+    /// Formats the compact human- and LLM-readable locator string:
+    /// - `MarkdownLines`: `<path>:<start_line>-<end_line>`
+    /// - `DocumentPage`: `<path>#page=<page>:<start_line>-<end_line>`
+    /// - `DocumentSection`: `<path>#section=<section_index>:<start_line>-<end_line>`
     #[must_use]
     pub fn format_compact(&self) -> String {
         match self {
@@ -92,6 +202,20 @@ impl SourceLocator {
                 end_line,
                 ..
             } => format!("{path}:{start_line}-{end_line}"),
+            Self::DocumentPage {
+                path,
+                page,
+                start_line,
+                end_line,
+                ..
+            } => format!("{path}#page={page}:{start_line}-{end_line}"),
+            Self::DocumentSection {
+                path,
+                section_index,
+                start_line,
+                end_line,
+                ..
+            } => format!("{path}#section={section_index}:{start_line}-{end_line}"),
         }
     }
 
@@ -588,6 +712,65 @@ mod tests {
         assert_eq!(loc.format_citation("[E3]"), "[E3] specs/auth.md:12-24");
         assert_eq!(loc.format_citation("[E4"), "[E4] specs/auth.md:12-24");
         assert_eq!(loc.format_citation("E5]"), "[E5] specs/auth.md:12-24");
+
+        let page_loc = SourceLocator::document_page(
+            "papers/attention.pdf",
+            4,
+            18,
+            32,
+            Some("b3hash".to_owned()),
+            Some("sha256hex".to_owned()),
+        );
+        let page_encoded = serde_json::to_value(&page_loc).expect("serialize DocumentPage");
+        assert_eq!(
+            page_encoded,
+            json!({
+                "kind": "document_page",
+                "path": "papers/attention.pdf",
+                "page": 4,
+                "start_line": 18,
+                "end_line": 32,
+                "source_blake3": "b3hash",
+                "snippet_sha256": "sha256hex"
+            })
+        );
+        let page_decoded: SourceLocator = serde_json::from_value(page_encoded).expect("deserialize DocumentPage");
+        assert_eq!(page_decoded, page_loc);
+        assert_eq!(page_loc.path(), "papers/attention.pdf");
+        assert_eq!(page_loc.start_line(), 18);
+        assert_eq!(page_loc.end_line(), 32);
+        assert_eq!(page_loc.source_blake3(), Some("b3hash"));
+        assert_eq!(page_loc.snippet_sha256(), Some("sha256hex"));
+        assert_eq!(page_loc.format_compact(), "papers/attention.pdf#page=4:18-32");
+        assert_eq!(page_loc.format_citation("E1"), "[E1] papers/attention.pdf#page=4:18-32");
+
+        let sec_loc = SourceLocator::document_section(
+            "contracts/msa.docx",
+            3,
+            Some("Limitation of Liability".to_owned()),
+            40,
+            55,
+            Some("docxhash".to_owned()),
+            None,
+        );
+        let sec_encoded = serde_json::to_value(&sec_loc).expect("serialize DocumentSection");
+        assert_eq!(
+            sec_encoded,
+            json!({
+                "kind": "document_section",
+                "path": "contracts/msa.docx",
+                "section_index": 3,
+                "heading": "Limitation of Liability",
+                "start_line": 40,
+                "end_line": 55,
+                "source_blake3": "docxhash"
+            })
+        );
+        let sec_decoded: SourceLocator = serde_json::from_value(sec_encoded).expect("deserialize DocumentSection");
+        assert_eq!(sec_decoded, sec_loc);
+        assert_eq!(sec_loc.path(), "contracts/msa.docx");
+        assert_eq!(sec_loc.format_compact(), "contracts/msa.docx#section=3:40-55");
+        assert_eq!(sec_loc.format_citation("E3"), "[E3] contracts/msa.docx#section=3:40-55");
     }
 
     #[test]

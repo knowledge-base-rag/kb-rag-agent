@@ -2336,6 +2336,7 @@ mod tests {
                 llm: Some(persisted_llm.clone()),
                 embeddings: None,
                 auto_update: Some(true),
+                ingest_mode: None,
             },
         )
         .expect("save initial config");
@@ -2689,6 +2690,7 @@ mod tests {
                 llm: Some(llm_cfg.clone()),
                 embeddings: None,
                 auto_update: None,
+                ingest_mode: None,
             },
         )
         .expect("save initial config");
@@ -2790,6 +2792,7 @@ mod tests {
                 llm: Some(codex_llm.clone()),
                 embeddings: None,
                 auto_update: Some(false),
+                ingest_mode: None,
             },
         )
         .expect("save codex config");
@@ -2871,6 +2874,7 @@ mod tests {
                 llm: Some(ds_llm.clone()),
                 embeddings: None,
                 auto_update: Some(true),
+                ingest_mode: None,
             },
         )
         .expect("save deepseek config");

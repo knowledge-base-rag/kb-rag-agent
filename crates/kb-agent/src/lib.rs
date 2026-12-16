@@ -2,6 +2,7 @@ pub mod client;
 pub mod codex_oauth;
 pub mod config;
 pub mod embeddings;
+pub mod ingest;
 pub mod llm_relay;
 pub mod local_index;
 pub mod mcp;

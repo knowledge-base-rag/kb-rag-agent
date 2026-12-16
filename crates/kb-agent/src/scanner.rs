@@ -10,6 +10,8 @@ use kb_sync::paths::{IgnoreRules, detect_mime_type, is_allowed_attachment_mime, 
 use kb_sync::protocol::{FileKind, ManifestEntry};
 use walkdir::WalkDir;
 
+use crate::ingest::audit::MAX_BINARY_DOC_BYTES;
+use crate::ingest::is_ingestable_doc_path;
 use crate::staging::{CONVERSION_PROMPT_FILE_NAME, STAGING_DIR_NAME};
 
 /// Coarse racy-stat guard when filesystem mtime has whole-second granularity (`subsec_nanos == 0`).
@@ -275,6 +277,7 @@ where
         previously_synced,
         prev_scan_started_at,
         prev_cache,
+        false,
         on_updated_markdown,
     )
 }
@@ -291,7 +294,8 @@ pub(crate) fn scan_mount_for_index<F>(
     previously_synced: bool,
     prev_scan_started_at: Option<SystemTime>,
     prev_cache: &HashMap<String, CachedScanMeta>,
-    mut on_updated_markdown: F,
+    auto_ingest_binary_docs: bool,
+    mut on_updated_file: F,
 ) -> Result<IndexScanResult, ScanError>
 where
     F: FnMut(&ManifestEntry, &Path, &[u8]),
@@ -448,8 +452,11 @@ where
             FileKind::Attachment
         };
 
+        let is_auto_ingestable_doc =
+            auto_ingest_binary_docs && file_kind == FileKind::Attachment && is_ingestable_doc_path(&local_rel_path);
         let size_cap = match file_kind {
             FileKind::Markdown => MAX_MARKDOWN_BYTES as u64,
+            FileKind::Attachment if is_auto_ingestable_doc => MAX_BINARY_DOC_BYTES as u64,
             FileKind::Attachment => MAX_ATTACHMENT_BYTES as u64,
         };
         if size_bytes > size_cap {
@@ -530,8 +537,8 @@ where
         let status = if hash_matched {
             ScannedFileStatus::HashMatched
         } else {
-            if file_kind == FileKind::Markdown {
-                on_updated_markdown(&entry, &safe_abs_path, &raw_bytes);
+            if file_kind == FileKind::Markdown || is_auto_ingestable_doc {
+                on_updated_file(&entry, &safe_abs_path, &raw_bytes);
             }
             ScannedFileStatus::Updated
         };
@@ -546,9 +553,11 @@ where
 
     files.sort_by(|a, b| a.entry.rel_path.cmp(&b.entry.rel_path));
 
-    let has_non_empty_md = files
-        .iter()
-        .any(|f| f.entry.file_kind == FileKind::Markdown && f.entry.size_bytes > 0);
+    let has_non_empty_md = files.iter().any(|f| {
+        f.entry.size_bytes > 0
+            && (f.entry.file_kind == FileKind::Markdown
+                || (auto_ingest_binary_docs && is_ingestable_doc_path(&f.entry.rel_path)))
+    });
 
     if !has_obsidian && !has_kb_sentinel && !has_non_empty_md {
         let reason = if previously_synced {

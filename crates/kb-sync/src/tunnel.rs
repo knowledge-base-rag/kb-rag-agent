@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::mcp_contract::SourceLocator;
 use crate::protocol::FileKind;
 
 /// Protocol version announced on tunnel connection handshakes.
@@ -439,6 +440,10 @@ pub struct TunnelReadNoteResult {
     pub outlinks: Vec<TunnelReadNoteOutlink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headings: Vec<TunnelReadNoteHeading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_locator: Option<SourceLocator>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extraction_warnings: Vec<String>,
 }
 
 /// Single tool call returned from [`TunnelRequest::LlmComplete`].

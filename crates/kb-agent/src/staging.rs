@@ -506,7 +506,7 @@ fn sanitize_staging_subpath(raw_filename: &str, ignore_rules: &IgnoreRules) -> R
     Ok(subpath)
 }
 
-fn contains_secret_material(text: &str) -> bool {
+pub fn contains_secret_material(text: &str) -> bool {
     if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
         return true;
     }
@@ -559,7 +559,7 @@ fn derive_title_from_subpath(subpath: &str) -> String {
     }
 }
 
-fn yaml_double_quoted(raw: &str) -> String {
+pub(crate) fn yaml_double_quoted(raw: &str) -> String {
     let single_line: String = raw
         .chars()
         .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
@@ -681,7 +681,7 @@ fn enforce_pending_frontmatter(raw_markdown: &str, title: &str) -> Result<String
     Ok(out)
 }
 
-fn ensure_local_subdir(canonical_root: &Path, dir: &Path, name: &str) -> Result<bool> {
+pub(crate) fn ensure_local_subdir(canonical_root: &Path, dir: &Path, name: &str) -> Result<bool> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
