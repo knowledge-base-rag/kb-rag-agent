@@ -3182,9 +3182,7 @@ mod tests {
     use kb_sync::protocol::FileKind;
     use kb_sync::tunnel::{TunnelPayload, TunnelRequest, TunnelScope};
 
-    use kb_agent::config::{
-        AgentConfig, default_config_path_from_env, load_config, save_config, strip_windows_verbatim_prefix_str,
-    };
+    use kb_agent::config::{AgentConfig, default_config_path_from_env, save_config, strip_windows_verbatim_prefix_str};
     use kb_agent::local_index::LocalVaultIndex;
     use kb_agent::scanner::{ScanError, detect_case_collisions, normalize_line_endings, scan_local_vault};
 
@@ -3523,6 +3521,8 @@ mod tests {
     #[test]
     fn save_config_sets_0600_permissions() {
         use std::os::unix::fs::PermissionsExt;
+
+        use kb_agent::config::load_config;
 
         let dir = make_temp_dir("config_perms");
         let cfg_path = dir.join("config.json");
