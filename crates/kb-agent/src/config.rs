@@ -981,6 +981,42 @@ pub fn resolve_vault_mount_specs(specs: &[String]) -> Result<Vec<VaultMount>> {
     Ok(validated)
 }
 
+/// Controls how local binary documents (`.pdf`, `.docx`) are ingested into the vault.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestMode {
+    /// Strict Quarantine Default: extracted drafts are written strictly to `_staging/` with
+    /// per-page/section audit flags; nothing enters live search/Q&A/MCP until explicit
+    /// `kb-rag-agent ingest approve`.
+    #[default]
+    Quarantine,
+    /// Opt-in Auto-Verified-Only: serves strictly `Verified` pages/sections directly via the
+    /// BLAKE3-keyed local ingest cache while still emitting honest abstention stubs and
+    /// warnings for every `NeedsReview`/`Rejected` page.
+    AutoVerifiedOnly,
+}
+
+impl fmt::Display for IngestMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Quarantine => f.write_str("quarantine"),
+            Self::AutoVerifiedOnly => f.write_str("auto-verified-only"),
+        }
+    }
+}
+
+impl std::str::FromStr for IngestMode {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quarantine" => Ok(Self::Quarantine),
+            "auto-verified-only" | "auto_verified_only" => Ok(Self::AutoVerifiedOnly),
+            other => bail!("invalid ingest mode '{other}': expected 'quarantine' or 'auto-verified-only'"),
+        }
+    }
+}
+
 /// Persisted configuration for `kb-rag-agent` stored at `~/.config/kb-rag-agent/config.json`
 /// (or `%APPDATA%\kb-rag-agent\config.json` on Windows).
 #[derive(Clone, Serialize, Deserialize)]
@@ -1000,6 +1036,9 @@ pub struct AgentConfig {
     /// Automatic background self-updates (defaults to `true` when omitted; auto-disabled in Docker).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
+    /// Local binary document (`.pdf`, `.docx`) ingestion mode (defaults to `Quarantine`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest_mode: Option<IngestMode>,
 }
 
 impl fmt::Debug for AgentConfig {
@@ -1013,6 +1052,7 @@ impl fmt::Debug for AgentConfig {
             .field("llm", &self.llm)
             .field("embeddings", &self.embeddings)
             .field("auto_update", &self.auto_update)
+            .field("ingest_mode", &self.ingest_mode)
             .finish()
     }
 }
@@ -1068,6 +1108,12 @@ impl AgentConfig {
     #[must_use]
     pub fn auto_update_enabled(&self) -> bool {
         self.auto_update.unwrap_or(true)
+    }
+
+    /// Returns the effective local document ingestion mode (defaults to [`IngestMode::Quarantine`]).
+    #[must_use]
+    pub fn effective_ingest_mode(&self) -> IngestMode {
+        self.ingest_mode.unwrap_or_default()
     }
 }
 
@@ -1164,6 +1210,55 @@ pub fn default_vector_cache_dir_from_env(
         .join(".cache")
         .join("kb-rag-agent")
         .join("vectors"))
+}
+
+/// Resolve the default local BLAKE3-keyed document ingest cache directory:
+/// - `$XDG_CACHE_HOME/kb-rag-agent/ingest` when `XDG_CACHE_HOME` is set and non-empty
+/// - `%LOCALAPPDATA%\kb-rag-agent\cache\ingest` on Windows when `LOCALAPPDATA` is set and non-empty
+/// - `$HOME/.cache/kb-rag-agent/ingest` (or `%USERPROFILE%\.cache\kb-rag-agent\ingest`)
+pub fn default_ingest_cache_dir() -> Result<PathBuf> {
+    default_ingest_cache_dir_from_env(
+        cfg!(windows),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+/// Pure helper backing [`default_ingest_cache_dir`] for deterministic cross-platform testing.
+pub fn default_ingest_cache_dir_from_env(
+    is_windows: bool,
+    xdg_cache_home: Option<OsString>,
+    local_app_data: Option<OsString>,
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+) -> Result<PathBuf> {
+    if let Some(xdg) = xdg_cache_home
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("kb-rag-agent").join("ingest"));
+    }
+
+    if is_windows
+        && let Some(local_data) = local_app_data
+        && !local_data.is_empty()
+    {
+        return Ok(PathBuf::from(local_data)
+            .join("kb-rag-agent")
+            .join("cache")
+            .join("ingest"));
+    }
+
+    let base_home = home
+        .filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
+        .context("could not determine cache home directory (XDG_CACHE_HOME/LOCALAPPDATA/HOME/USERPROFILE unset)")?;
+
+    Ok(PathBuf::from(base_home)
+        .join(".cache")
+        .join("kb-rag-agent")
+        .join("ingest"))
 }
 
 /// Strip Windows extended-length verbatim path prefixes (`\\?\` and `\\?\UNC\`) for clean config

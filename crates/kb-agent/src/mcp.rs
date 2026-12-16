@@ -444,6 +444,11 @@ impl McpServer {
         {
             obj.insert("mounts".to_owned(), json!(snap.mounts));
         }
+        if !snap.extraction_warnings.is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("extraction_warnings".to_owned(), json!(snap.extraction_warnings));
+        }
         tool_json_result(&payload)
     }
 }

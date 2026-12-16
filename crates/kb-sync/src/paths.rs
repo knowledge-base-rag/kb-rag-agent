@@ -145,6 +145,9 @@ pub fn detect_mime_type(rel_path: &str, bytes: &[u8]) -> String {
     if bytes.starts_with(b"%PDF-") {
         return "application/pdf".to_owned();
     }
+    if bytes.starts_with(&[0x50, 0x4B, 0x03, 0x04]) && has_ext(rel_path, &["docx"]) {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_owned();
+    }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         return "audio/wav".to_owned();
     }
@@ -192,6 +195,7 @@ pub fn detect_mime_type(rel_path: &str, bytes: &[u8]) -> String {
         Some("avif") => "image/avif".to_owned(),
         Some("svg") => "image/svg+xml".to_owned(),
         Some("pdf") => "application/pdf".to_owned(),
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_owned(),
         Some("txt") => "text/plain; charset=utf-8".to_owned(),
         Some("csv") => "text/csv; charset=utf-8".to_owned(),
         Some("json" | "canvas" | "excalidraw") => "application/json".to_owned(),
@@ -232,6 +236,7 @@ pub fn is_allowed_attachment_mime(mime: &str) -> bool {
             | "image/avif"
             | "image/svg+xml"
             | "application/pdf"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             | "text/plain"
             | "text/csv"
             | "application/json"
