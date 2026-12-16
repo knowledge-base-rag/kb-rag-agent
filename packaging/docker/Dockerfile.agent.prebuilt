@@ -1,0 +1,35 @@
+# Fast CI multi-arch runtime image packaging precompiled static musl binaries
+# produced by .github/workflows/release.yml (identical runtime layer to Dockerfile.agent).
+
+FROM alpine:3.21
+
+ARG TARGETARCH
+
+RUN apk add --no-cache ca-certificates \
+    && addgroup -g 10001 -S kbrag \
+    && adduser -u 10001 -S -G kbrag -h /home/kbrag kbrag \
+    && mkdir -p /vault /home/kbrag/.config/kb-rag-agent \
+    && chown -R kbrag:kbrag /home/kbrag
+
+COPY prebuilt/linux-${TARGETARCH}/kb-rag-agent /usr/local/bin/kb-rag-agent
+RUN chmod 0755 /usr/local/bin/kb-rag-agent
+
+ENV HOME=/home/kbrag \
+    KB_RAG_VAULT_PATH=/vault \
+    KB_RAG_IN_DOCKER=1 \
+    RUST_LOG=info
+
+LABEL org.opencontainers.image.title="kb-rag-agent" \
+      org.opencontainers.image.description="Zero-retention outbound Live On-Demand Tunnel agent for Obsidian vaults" \
+      org.opencontainers.image.source="https://github.com/knowledge-base-rag/kb-rag-agent"
+
+USER kbrag:kbrag
+WORKDIR /home/kbrag
+
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD pgrep -x kb-rag-agent >/dev/null && test -d "${KB_RAG_VAULT_PATH:-/vault}"
+
+ENTRYPOINT ["/usr/local/bin/kb-rag-agent"]
+CMD ["run"]

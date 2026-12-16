@@ -1,0 +1,666 @@
+﻿<#
+.SYNOPSIS
+    Zero-friction Windows installer & launcher for kb-rag-agent.
+.DESCRIPTION
+    Links a local or NAS-mapped Obsidian vault to a KB-RAG server, saves configuration
+    under %APPDATA%\kb-rag-agent\config.json, optionally registers a per-user AtLogOn
+    Scheduled Task (zero UAC/Admin prompt required), and starts kb-rag-agent in the background.
+.EXAMPLE
+    .\install-windows.ps1
+.EXAMPLE
+    .\install-windows.ps1 -Token 'kbr_live_...' -VaultPath 'Z:\ObsidianVault' -InstallAutoStart -RunNow
+.EXAMPLE
+    .\install-windows.ps1 -Server 'http://127.0.0.1:8000' -Token 'kbr_live_...' -VaultPath 'C:\Users\You\ObsidianVault' -InstallAutoStart -RunNow
+#>
+[CmdletBinding()]
+param(
+    [Parameter()]
+    [string]$Server = 'https://kb-rag.syzroy.com',
+
+    [Parameter()]
+    [switch]$AskServer,
+
+    [Parameter()]
+    [string]$Token = '',
+
+    [Parameter()]
+    [string]$VaultPath = '',
+
+    [Parameter()]
+    [string]$LlmProvider = '',
+
+    [Parameter()]
+    [string]$LlmBaseUrl = '',
+
+    [Parameter()]
+    [string]$LlmModel = '',
+
+    [Parameter()]
+    [string]$LlmReasoningEffort = '',
+
+    [Parameter()]
+    [string]$LlmApiKey = '',
+
+    [Parameter()]
+    [switch]$ManualOAuth,
+
+    [Parameter()]
+    [switch]$SkipLlm,
+
+    [Parameter()]
+    [switch]$InstallAutoStart,
+
+    [Parameter()]
+    [switch]$RunNow,
+
+    [Parameter()]
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'kb-rag-agent'),
+
+    [Parameter()]
+    [string]$ConfigPath = (Join-Path $env:APPDATA 'kb-rag-agent\config.json')
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$DefaultServer = 'https://kb-rag.syzroy.com'
+$TaskName = 'KB-RAG-Agent'
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$SourceExe = Join-Path $ScriptDir 'kb-rag-agent.exe'
+$InstalledExe = Join-Path $InstallDir 'kb-rag-agent.exe'
+$RunnerScript = Join-Path $InstallDir 'run-agent-hidden.ps1'
+$LogDir = Join-Path $InstallDir 'logs'
+$LogFile = Join-Path $LogDir 'agent.log'
+$IsInteractive = $AskServer.IsPresent -or [string]::IsNullOrWhiteSpace($Token) -or [string]::IsNullOrWhiteSpace($VaultPath)
+
+function Write-Header {
+    Write-Host ''
+    Write-Host '============================================================' -ForegroundColor Cyan
+    Write-Host '  KB-RAG Live Tunnel Agent - Windows Setup' -ForegroundColor Cyan
+    Write-Host '  Zero-retention: your notes stay on your PC / NAS' -ForegroundColor DarkCyan
+    Write-Host '============================================================' -ForegroundColor Cyan
+    Write-Host ''
+}
+
+function Test-ValidServerUrl {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    $uri = $null
+    if (-not [System.Uri]::TryCreate($Url.Trim(), [System.UriKind]::Absolute, [ref]$uri)) {
+        return $false
+    }
+    return ($uri.Scheme -eq 'https' -or $uri.Scheme -eq 'http') -and (-not [string]::IsNullOrWhiteSpace($uri.Host))
+}
+
+function Test-ValidAgentToken {
+    param([string]$Candidate)
+    if ([string]::IsNullOrWhiteSpace($Candidate)) { return $false }
+    $trimmed = $Candidate.Trim()
+    return $trimmed.StartsWith('kbr_live_') -and $trimmed.Length -ge 16 -and ($trimmed -notmatch '\s')
+}
+
+function Select-VaultFolderDialog {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dialog.Description = 'Select your Obsidian Vault folder (local drive or mapped NAS share)'
+        $dialog.ShowNewFolderButton = $false
+        if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            return $dialog.SelectedPath
+        }
+    } catch {
+        # Headless or non-interactive session: fall back cleanly to console prompt.
+    }
+    return ''
+}
+
+function Protect-ConfigDirAcl {
+    param([string]$DirPath)
+    try {
+        if (-not (Test-Path -LiteralPath $DirPath -PathType Container)) {
+            return
+        }
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $acl = Get-Acl -LiteralPath $DirPath
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($existingRule in @($acl.Access)) {
+            [void]$acl.RemoveAccessRule($existingRule)
+        }
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $currentUser,
+            'FullControl',
+            'ContainerInherit,ObjectInherit',
+            'None',
+            'Allow'
+        )
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $DirPath -AclObject $acl
+    } catch {
+        Write-Warning "Could not tighten NTFS permissions on config directory: $($_.Exception.Message)"
+    }
+}
+
+function Protect-ConfigFileAcl {
+    param([string]$Path)
+    try {
+        $parentDir = Split-Path -Parent $Path
+        if (-not [string]::IsNullOrWhiteSpace($parentDir)) {
+            Protect-ConfigDirAcl -DirPath $parentDir
+        }
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $acl = Get-Acl -LiteralPath $Path
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($existingRule in @($acl.Access)) {
+            [void]$acl.RemoveAccessRule($existingRule)
+        }
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $currentUser,
+            'FullControl',
+            'None',
+            'None',
+            'Allow'
+        )
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    } catch {
+        Write-Warning "Could not tighten NTFS permissions on config file: $($_.Exception.Message)"
+    }
+}
+
+function Stop-ExistingSupervisorAndAgent {
+    try {
+        $supervisors = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and $_.CommandLine -like '*run-agent-hidden.ps1*' }
+        foreach ($sup in @($supervisors)) {
+            Stop-Process -Id $sup.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        # Best-effort supervisor cleanup when CIM is unavailable.
+    }
+    $running = Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue
+    if ($running) {
+        Write-Host 'Stopping existing kb-rag-agent instance...' -ForegroundColor DarkGray
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 400
+    }
+}
+
+function Write-HiddenRunnerScript {
+    param(
+        [string]$ExePath,
+        [string]$CfgPath,
+        [string]$LogPath
+    )
+    $escapedExe = $ExePath.Replace("'", "''")
+    $escapedCfg = $CfgPath.Replace("'", "''")
+    $escapedLog = $LogPath.Replace("'", "''")
+
+    $content = @"
+`$ErrorActionPreference = 'SilentlyContinue'
+`$exe = '$escapedExe'
+`$oldExe = "`$exe.old"
+`$failedExe = "`$exe.failed"
+`$targetMarker = "`$exe.last-update-target"
+`$failedVersionsFile = "`$exe.failed-versions"
+`$cfg = '$escapedCfg'
+`$log = '$escapedLog'
+`$logDir = Split-Path -Parent `$log
+if (-not (Test-Path -LiteralPath `$logDir)) {
+    New-Item -ItemType Directory -Path `$logDir -Force | Out-Null
+}
+`$existing = Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue
+if (`$existing) {
+    exit 0
+}
+`$env:RUST_LOG = 'info'
+`$env:KB_RAG_SUPERVISOR = '1'
+`$backoffSecs = 5
+
+while (`$true) {
+    if ((Test-Path -LiteralPath `$log) -and ((Get-Item -LiteralPath `$log).Length -gt 5MB)) {
+        Move-Item -LiteralPath `$log -Destination ("`$log.old") -Force
+    }
+
+    `$startedAt = Get-Date
+    `$global:LASTEXITCODE = 1
+    `$exitCode = 1
+    try {
+        & `$exe --config `$cfg run *>> `$log
+        if (`$null -ne `$LASTEXITCODE) {
+            `$exitCode = [int]`$LASTEXITCODE
+        }
+    } catch {
+        `$exitCode = 1
+    }
+    `$elapsedSecs = ((Get-Date) - `$startedAt).TotalSeconds
+    `$ts = (Get-Date).ToString('o')
+    `$rounded = [math]::Round(`$elapsedSecs, 1)
+
+    if (`$exitCode -eq 42) {
+        "[`$ts] supervisor: kb-rag-agent exited with code 42 (self-update applied); relaunching immediately" | Out-File -LiteralPath `$log -Append -Encoding UTF8
+        `$backoffSecs = 5
+        Start-Sleep -Milliseconds 300
+        continue
+    }
+
+    if (`$exitCode -eq 0) {
+        exit 0
+    }
+
+    if ((`$elapsedSecs -lt 15) -and (Test-Path -LiteralPath `$oldExe)) {
+        "[`$ts] supervisor: kb-rag-agent crashed with exit code `$exitCode after `${rounded}s following update; rolling back to previous binary" | Out-File -LiteralPath `$log -Append -Encoding UTF8
+        if (Test-Path -LiteralPath `$targetMarker) {
+            `$failedVer = (Get-Content -LiteralPath `$targetMarker -Raw -ErrorAction SilentlyContinue)
+            if (-not [string]::IsNullOrWhiteSpace(`$failedVer)) {
+                `$failedVer.Trim() | Out-File -LiteralPath `$failedVersionsFile -Append -Encoding UTF8
+            }
+            Remove-Item -LiteralPath `$targetMarker -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath `$exe) {
+            Move-Item -LiteralPath `$exe -Destination `$failedExe -Force
+        }
+        Move-Item -LiteralPath `$oldExe -Destination `$exe -Force
+        `$backoffSecs = 5
+        Start-Sleep -Seconds 2
+        continue
+    }
+
+    if (`$elapsedSecs -ge 60) {
+        `$backoffSecs = 5
+    }
+    "[`$ts] supervisor: kb-rag-agent exited with code `$exitCode after `${rounded}s; restarting in `${backoffSecs}s" | Out-File -LiteralPath `$log -Append -Encoding UTF8
+    Start-Sleep -Seconds `$backoffSecs
+    `$backoffSecs = [math]::Min(`$backoffSecs * 2, 60)
+}
+"@
+    Set-Content -LiteralPath $RunnerScript -Value $content -Encoding UTF8
+}
+
+Write-Header
+
+# 1. Locate kb-rag-agent.exe
+if (-not (Test-Path -LiteralPath $SourceExe -PathType Leaf)) {
+    if (Test-Path -LiteralPath $InstalledExe -PathType Leaf) {
+        $SourceExe = $InstalledExe
+    } else {
+        throw "Could not find kb-rag-agent.exe next to install-windows.ps1 ('$SourceExe'). Please unzip the full Windows release archive first."
+    }
+}
+
+# 2. Resolve & validate Server URL (defaults to https://kb-rag.syzroy.com unless -Server or -AskServer is given)
+if ($AskServer) {
+    $promptDefault = if (Test-ValidServerUrl $Server) { $Server.Trim().TrimEnd('/') } else { $DefaultServer }
+    $enteredServer = (Read-Host "KB-RAG Server URL [Press Enter for $promptDefault]").Trim()
+    $Server = if ([string]::IsNullOrWhiteSpace($enteredServer)) { $promptDefault } else { $enteredServer }
+}
+while (-not (Test-ValidServerUrl $Server)) {
+    if (-not [string]::IsNullOrWhiteSpace($Server)) {
+        Write-Host 'Invalid Server URL. Expected https://kb-rag.syzroy.com (or http://127.0.0.1:8000 for local testing).' -ForegroundColor Yellow
+    }
+    if (-not $IsInteractive) {
+        throw 'Invalid -Server parameter. Must be an absolute http:// or https:// URL.'
+    }
+    $enteredServer = (Read-Host "KB-RAG Server URL [Press Enter for $DefaultServer]").Trim()
+    $Server = if ([string]::IsNullOrWhiteSpace($enteredServer)) { $DefaultServer } else { $enteredServer }
+}
+$Server = $Server.Trim().TrimEnd('/')
+if (-not $AskServer -and $IsInteractive) {
+    Write-Host "  Server: $Server (auto-configured; override with -Server '...' or -AskServer)" -ForegroundColor DarkGray
+    Write-Host ''
+}
+
+# 3. Collect & validate Agent Token (never printed to stdout/logs)
+while (-not (Test-ValidAgentToken $Token)) {
+    if (-not [string]::IsNullOrWhiteSpace($Token)) {
+        Write-Host 'Invalid token. Copy the full one-time token starting with kbr_live_ from the KB-RAG web UI.' -ForegroundColor Yellow
+    }
+    if (-not $IsInteractive) {
+        throw 'Invalid -Token parameter. Expected a non-empty kbr_live_... token.'
+    }
+    $secureToken = Read-Host 'Step 1/3 - Paste Agent Token (kbr_live_..., input hidden)' -AsSecureString
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
+    try {
+        $Token = ([System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)).Trim()
+    } finally {
+        if ($bstr -ne [IntPtr]::Zero) {
+            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
+    }
+}
+$Token = $Token.Trim()
+
+# 4. Collect & validate Vault Folder (folder picker dialog + console input for mapped/UNC NAS paths)
+while ([string]::IsNullOrWhiteSpace($VaultPath) -or -not (Test-Path -LiteralPath $VaultPath -PathType Container)) {
+    if (-not [string]::IsNullOrWhiteSpace($VaultPath)) {
+        Write-Host "Folder not found: '$VaultPath'. Check drive letter or UNC share (e.g. Z:\ObsidianVault or \\nas\obsidian)." -ForegroundColor Yellow
+    }
+    if (-not $IsInteractive) {
+        throw "Invalid -VaultPath '$VaultPath'. Directory does not exist or is not accessible."
+    }
+    Write-Host 'Step 2/3 - Choose your Obsidian Vault folder...' -ForegroundColor White
+    $picked = Select-VaultFolderDialog
+    if (-not [string]::IsNullOrWhiteSpace($picked)) {
+        $VaultPath = $picked.Trim()
+        Write-Host "  Selected: $VaultPath" -ForegroundColor Green
+    } else {
+        $VaultPath = (Read-Host '  Enter Vault folder path (local, mapped Z:\..., or UNC \\nas\share)').Trim().Trim('"')
+    }
+}
+
+# 4b. Optional Step 3/3: Configure local Agent LLM Relay (stored ONLY in ACL-protected config.json on this PC)
+$LlmPresets = @{
+    '1' = @{ id = 'openai-codex'; label = 'ChatGPT (Codex OAuth)'; url = 'https://chatgpt.com/backend-api/codex';                    model = 'gpt-6.3-astra';          reasoningEffort = 'medium'; requiresKey = $false; usesOAuth = $true }
+    '2' = @{ id = 'deepseek';     label = 'DeepSeek';              url = 'https://api.deepseek.com/v1';                              model = 'deepseek-flash';         reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '3' = @{ id = 'qwen';         label = 'Qwen (DashScope)';      url = 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1';   model = 'qwen-flash';             reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '4' = @{ id = 'glm';          label = 'Zhipu GLM';             url = 'https://open.bigmodel.cn/api/paas/v4';                     model = 'glm-4.7-flash';          reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '5' = @{ id = 'openrouter';   label = 'OpenRouter';            url = 'https://openrouter.ai/api/v1';                             model = 'deepseek/deepseek-chat'; reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '6' = @{ id = 'openai';       label = 'OpenAI (API Key)';      url = 'https://api.openai.com/v1';                                model = 'gpt-4o-mini';            reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '7' = @{ id = 'ollama';       label = 'Ollama (Local PC)';     url = 'http://127.0.0.1:11434/v1';                                model = 'qwen2.5:14b';            reasoningEffort = '';       requiresKey = $false; usesOAuth = $false }
+    '8' = @{ id = 'custom';       label = 'Custom OpenAI URL';     url = '';                                                         model = '';                       reasoningEffort = '';       requiresKey = $false; usesOAuth = $false }
+}
+$UseCodexOAuth = $false
+$LlmSummaryLabel = ''
+if (-not [string]::IsNullOrWhiteSpace($LlmProvider)) {
+    $normalizedLlmProv = $LlmProvider.Trim().ToLowerInvariant()
+    if ($normalizedLlmProv -in @('openai-codex', 'codex', 'chatgpt', 'chatgpt-codex')) {
+        $LlmProvider = 'openai-codex'
+        $UseCodexOAuth = $true
+        $LlmSummaryLabel = 'ChatGPT (Codex OAuth)'
+        if ([string]::IsNullOrWhiteSpace($LlmModel)) {
+            $LlmModel = 'gpt-6.3-astra'
+        }
+        if ([string]::IsNullOrWhiteSpace($LlmReasoningEffort)) {
+            $LlmReasoningEffort = 'medium'
+        }
+    }
+}
+$ConfigureLlm = (-not $SkipLlm) -and (
+    $UseCodexOAuth -or
+    (-not [string]::IsNullOrWhiteSpace($LlmProvider)) -or
+    (-not [string]::IsNullOrWhiteSpace($LlmBaseUrl)) -or
+    (-not [string]::IsNullOrWhiteSpace($LlmApiKey))
+)
+
+if ($IsInteractive -and (-not $SkipLlm) -and (-not $ConfigureLlm)) {
+    Write-Host ''
+    Write-Host 'Step 3/3 (Optional) - Cross-Device Zero-Knowledge LLM Relay:' -ForegroundColor White
+    Write-Host '  Sign in with ChatGPT (Codex OAuth — no API key needed) or enter an LLM API key once here' -ForegroundColor DarkGray
+    Write-Host '  so your phone, iPad & all browsers chat automatically. Credentials stay strictly on this PC.' -ForegroundColor DarkGray
+    Write-Host '  [1] Sign in with ChatGPT (Codex OAuth — browser login, zero API key)' -ForegroundColor Green
+    Write-Host '  [2] DeepSeek  [3] Qwen  [4] Zhipu GLM  [5] OpenRouter  [6] OpenAI (API Key)  [7] Local Ollama  [8] Custom  [Enter] Skip' -ForegroundColor DarkCyan
+    $llmChoice = (Read-Host '  Choose LLM provider [Enter to skip for browser-only BYOK]').Trim()
+    if (-not [string]::IsNullOrWhiteSpace($llmChoice)) {
+        $chosenPreset = $null
+        $choiceLower = $llmChoice.ToLowerInvariant()
+        if ($LlmPresets.ContainsKey($llmChoice)) {
+            $chosenPreset = $LlmPresets[$llmChoice]
+        } elseif ($choiceLower -in @('openai-codex', 'codex', 'chatgpt', 'chatgpt-codex')) {
+            $chosenPreset = $LlmPresets['1']
+        } else {
+            foreach ($entry in $LlmPresets.Values) {
+                if ($entry.id -eq $choiceLower) {
+                    $chosenPreset = $entry
+                    break
+                }
+            }
+        }
+        if ($null -eq $chosenPreset) {
+            $chosenPreset = $LlmPresets['8']
+        }
+
+        $LlmProvider = $chosenPreset.id
+        $LlmSummaryLabel = $chosenPreset.label
+
+        if ($chosenPreset.usesOAuth) {
+            $UseCodexOAuth = $true
+            $enteredModel = (Read-Host "  Codex Model ID [Enter for $($chosenPreset.model), or e.g. gpt-5.4]").Trim()
+            $LlmModel = if ([string]::IsNullOrWhiteSpace($enteredModel)) { $chosenPreset.model } else { $enteredModel }
+            $enteredEffort = (Read-Host "  Reasoning Effort [low/medium/high/xhigh, Enter for $($chosenPreset.reasoningEffort)]").Trim().ToLowerInvariant()
+            $LlmReasoningEffort = if ([string]::IsNullOrWhiteSpace($enteredEffort)) { $chosenPreset.reasoningEffort } else { $enteredEffort }
+            $ConfigureLlm = $true
+        } else {
+            if ([string]::IsNullOrWhiteSpace($chosenPreset.url)) {
+                $LlmBaseUrl = (Read-Host '  OpenAI-compatible Base URL (e.g. https://api.deepseek.com/v1 or http://127.0.0.1:11434/v1)').Trim()
+            } else {
+                $enteredUrl = (Read-Host "  Base URL [Enter for $($chosenPreset.url)]").Trim()
+                $LlmBaseUrl = if ([string]::IsNullOrWhiteSpace($enteredUrl)) { $chosenPreset.url } else { $enteredUrl }
+            }
+
+            if ([string]::IsNullOrWhiteSpace($chosenPreset.model)) {
+                $LlmModel = (Read-Host '  Model ID (e.g. deepseek-flash, qwen2.5:14b)').Trim()
+            } else {
+                $enteredModel = (Read-Host "  Model ID [Enter for $($chosenPreset.model)]").Trim()
+                $LlmModel = if ([string]::IsNullOrWhiteSpace($enteredModel)) { $chosenPreset.model } else { $enteredModel }
+            }
+
+            $keyPrompt = if ($chosenPreset.requiresKey) {
+                "  Paste $($chosenPreset.label) API Key (input hidden)"
+            } else {
+                "  API Key (input hidden; press Enter if local endpoint needs no key)"
+            }
+            $secureLlmKey = Read-Host $keyPrompt -AsSecureString
+            $llmBstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureLlmKey)
+            try {
+                $LlmApiKey = ([System.Runtime.InteropServices.Marshal]::PtrToStringAuto($llmBstr)).Trim()
+            } finally {
+                if ($llmBstr -ne [IntPtr]::Zero) {
+                    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($llmBstr)
+                }
+            }
+
+            if ((-not [string]::IsNullOrWhiteSpace($LlmBaseUrl)) -and (-not [string]::IsNullOrWhiteSpace($LlmModel))) {
+                if ($chosenPreset.requiresKey -and [string]::IsNullOrWhiteSpace($LlmApiKey)) {
+                    Write-Host '  No API key entered — skipping Agent LLM Relay (you can run kb-rag-agent configure-llm later).' -ForegroundColor Yellow
+                    $ConfigureLlm = $false
+                } else {
+                    $ConfigureLlm = $true
+                }
+            } else {
+                Write-Host '  Incomplete LLM settings — skipping Agent LLM Relay (you can run kb-rag-agent configure-llm later).' -ForegroundColor Yellow
+                $ConfigureLlm = $false
+            }
+        }
+    }
+}
+
+# 5. Ask interactive preferences for auto-start and immediate start
+if ($IsInteractive) {
+    if (-not $PSBoundParameters.ContainsKey('InstallAutoStart')) {
+        $autoReply = (Read-Host 'Auto-start kb-rag-agent automatically when you sign in to Windows? [Y/n]').Trim()
+        if ([string]::IsNullOrWhiteSpace($autoReply) -or $autoReply -match '^(y|yes)$') {
+            $InstallAutoStart = $true
+        }
+    }
+    if (-not $PSBoundParameters.ContainsKey('RunNow')) {
+        $runReply = (Read-Host 'Start kb-rag-agent now in the background? [Y/n]').Trim()
+        if ([string]::IsNullOrWhiteSpace($runReply) -or $runReply -match '^(y|yes)$') {
+            $RunNow = $true
+        }
+    }
+}
+
+# 6. Stop any currently running supervisor and kb-rag-agent before updating binary/config
+Stop-ExistingSupervisorAndAgent
+
+# 7. Install binary and helper scripts into per-user LocalAppData folder
+New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+
+if ((Resolve-Path -LiteralPath $SourceExe).Path -ne (Join-Path (Resolve-Path -LiteralPath $InstallDir).Path 'kb-rag-agent.exe')) {
+    Copy-Item -LiteralPath $SourceExe -Destination $InstalledExe -Force
+}
+$uninstallSrc = Join-Path $ScriptDir 'uninstall-windows.ps1'
+if ((Test-Path -LiteralPath $uninstallSrc -PathType Leaf) -and ((Split-Path -Parent $uninstallSrc) -ne $InstallDir)) {
+    Copy-Item -LiteralPath $uninstallSrc -Destination (Join-Path $InstallDir 'uninstall-windows.ps1') -Force
+}
+
+# 8. Link vault via kb-rag-agent.exe using environment variable so token never appears in CLI args/logs
+Write-Host ''
+Write-Host 'Linking vault configuration...' -ForegroundColor White
+$prevEnvToken = $env:KB_RAG_TOKEN
+try {
+    $env:KB_RAG_TOKEN = $Token
+    & $InstalledExe --config $ConfigPath link --server $Server --path $VaultPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "kb-rag-agent link failed with exit code $LASTEXITCODE."
+    }
+} finally {
+    if ($null -eq $prevEnvToken) {
+        Remove-Item Env:KB_RAG_TOKEN -ErrorAction SilentlyContinue
+    } else {
+        $env:KB_RAG_TOKEN = $prevEnvToken
+    }
+    $Token = ''
+}
+
+if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+    Protect-ConfigFileAcl -Path $ConfigPath
+}
+
+# 8b. Optionally sign in with ChatGPT (Codex OAuth) or save local Agent LLM Relay config
+if ($ConfigureLlm) {
+    if ($UseCodexOAuth) {
+        Write-Host 'Signing in with ChatGPT (Codex OAuth — tokens stay strictly on this PC)...' -ForegroundColor White
+        $oauthArgs = @('--config', $ConfigPath, 'login-openai')
+        if (-not [string]::IsNullOrWhiteSpace($LlmModel)) {
+            $oauthArgs += @('--model', $LlmModel.Trim())
+        }
+        if (-not [string]::IsNullOrWhiteSpace($LlmReasoningEffort)) {
+            $oauthArgs += @('--reasoning-effort', $LlmReasoningEffort.Trim())
+        }
+        if (-not [string]::IsNullOrWhiteSpace($LlmBaseUrl)) {
+            $oauthArgs += @('--base-url', $LlmBaseUrl.Trim())
+        }
+        if ($ManualOAuth) {
+            $oauthArgs += '--manual'
+        }
+        & $InstalledExe @oauthArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "kb-rag-agent login-openai failed with exit code $LASTEXITCODE. If port 1455 is busy, re-run with -ManualOAuth or run 'kb-rag-agent.exe login-openai --manual' later."
+        }
+    } else {
+        Write-Host 'Saving local Agent LLM Relay configuration (key stays strictly on this PC)...' -ForegroundColor White
+        $prevEnvLlmKey = $env:KB_RAG_AGENT_LLM_API_KEY
+        try {
+            $llmArgs = @('--config', $ConfigPath, 'configure-llm')
+            if (-not [string]::IsNullOrWhiteSpace($LlmProvider)) {
+                $llmArgs += @('--provider', $LlmProvider.Trim())
+            }
+            if (-not [string]::IsNullOrWhiteSpace($LlmBaseUrl)) {
+                $llmArgs += @('--base-url', $LlmBaseUrl.Trim())
+            }
+            if (-not [string]::IsNullOrWhiteSpace($LlmModel)) {
+                $llmArgs += @('--model', $LlmModel.Trim())
+            }
+            if (-not [string]::IsNullOrWhiteSpace($LlmApiKey)) {
+                $env:KB_RAG_AGENT_LLM_API_KEY = $LlmApiKey.Trim()
+            } else {
+                Remove-Item Env:KB_RAG_AGENT_LLM_API_KEY -ErrorAction SilentlyContinue
+            }
+            & $InstalledExe @llmArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "kb-rag-agent configure-llm failed with exit code $LASTEXITCODE."
+            }
+        } finally {
+            if ($null -eq $prevEnvLlmKey) {
+                Remove-Item Env:KB_RAG_AGENT_LLM_API_KEY -ErrorAction SilentlyContinue
+            } else {
+                $env:KB_RAG_AGENT_LLM_API_KEY = $prevEnvLlmKey
+            }
+            $LlmApiKey = ''
+        }
+    }
+
+    if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+        Protect-ConfigFileAcl -Path $ConfigPath
+    }
+}
+
+Write-HiddenRunnerScript -ExePath $InstalledExe -CfgPath $ConfigPath -LogPath $LogFile
+
+# 9. Optionally register per-user logon auto-start (no Admin/UAC required)
+$autoStartMethod = ''
+if ($InstallAutoStart) {
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $actionArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$RunnerScript`""
+    Write-Host "Registering per-user logon startup '$TaskName' for $currentUser (no Administrator prompt required)..." -ForegroundColor White
+
+    try {
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $actionArgs -WorkingDirectory $InstallDir
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet `
+            -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit ([TimeSpan]::Zero) `
+            -RestartCount 3 `
+            -RestartInterval (New-TimeSpan -Minutes 1) `
+            -MultipleInstances IgnoreNew
+
+        $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($existingTask) {
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        }
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'KB-RAG Zero-Retention Live Tunnel Agent' -ErrorAction Stop | Out-Null
+        $autoStartMethod = 'ScheduledTask'
+        Write-Host "  Scheduled task '$TaskName' registered for $currentUser." -ForegroundColor Green
+    } catch {
+        # Standard non-elevated Windows accounts may be denied TASK_TRIGGER_LOGON (0x80070005).
+        # Fall back cleanly to the standard per-user HKCU Run key (zero UAC required).
+        Write-Host "  Task Scheduler logon trigger unavailable without elevation ($($_.Exception.Message)); falling back to HKCU Run key..." -ForegroundColor DarkYellow
+        $runKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        if (-not (Test-Path -LiteralPath $runKeyPath)) {
+            New-Item -Path $runKeyPath -Force | Out-Null
+        }
+        $runCommand = "powershell.exe $actionArgs"
+        Set-ItemProperty -Path $runKeyPath -Name $TaskName -Value $runCommand
+        $autoStartMethod = 'HKCURun'
+        Write-Host "  Registered per-user HKCU Run startup entry '$TaskName'." -ForegroundColor Green
+    }
+}
+
+# 10. Optionally start agent now in background
+if ($RunNow) {
+    Write-Host 'Starting kb-rag-agent in the background...' -ForegroundColor White
+    if ($autoStartMethod -eq 'ScheduledTask') {
+        Start-ScheduledTask -TaskName $TaskName
+    } else {
+        Start-Process -FilePath 'powershell.exe' `
+            -ArgumentList @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $RunnerScript) `
+            -WorkingDirectory $InstallDir `
+            -WindowStyle Hidden
+    }
+    Start-Sleep -Seconds 2
+    $proc = Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($proc) {
+        Write-Host "  kb-rag-agent is running (PID $($proc.Id))." -ForegroundColor Green
+    } else {
+        Write-Host "  kb-rag-agent is starting. Check logs if it does not appear online shortly." -ForegroundColor Yellow
+    }
+}
+
+Write-Host ''
+Write-Host '============================================================' -ForegroundColor Green
+Write-Host '  Setup Complete!' -ForegroundColor Green
+Write-Host '============================================================' -ForegroundColor Green
+Write-Host "  Server:   $Server"
+Write-Host "  Vault:    $VaultPath"
+Write-Host "  Binary:   $InstalledExe"
+Write-Host "  Config:   $ConfigPath"
+Write-Host "  Logs:     $LogFile"
+if ($ConfigureLlm) {
+    $displayLlm = if ([string]::IsNullOrWhiteSpace($LlmSummaryLabel)) { $LlmProvider } else { $LlmSummaryLabel }
+    $effortNote = if ($UseCodexOAuth -and (-not [string]::IsNullOrWhiteSpace($LlmReasoningEffort))) { ", reasoning: $($LlmReasoningEffort.Trim())" } else { '' }
+    Write-Host "  LLM Relay: $displayLlm ($LlmModel$effortNote) — active across phone, iPad & all browsers" -ForegroundColor Green
+} else {
+    Write-Host '  LLM Relay: Not configured (use browser Model Settings or run configure-llm later)' -ForegroundColor DarkGray
+}
+if ($autoStartMethod -eq 'ScheduledTask') {
+    Write-Host "  Startup:  Windows Scheduled Task '$TaskName' (AtLogOn, current user)"
+} elseif ($autoStartMethod -eq 'HKCURun') {
+    Write-Host "  Startup:  Per-user Windows Run key (HKCU\...\Run\$TaskName)"
+}
+Write-Host ''
+Write-Host "Return to your KB-RAG web workspace — your vault will show 'Online' within a few seconds." -ForegroundColor Cyan
+Write-Host "To uninstall later, run: powershell -ExecutionPolicy Bypass -File `"$InstallDir\uninstall-windows.ps1`"" -ForegroundColor DarkGray
+Write-Host ''

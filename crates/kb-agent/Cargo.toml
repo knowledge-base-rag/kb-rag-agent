@@ -1,0 +1,40 @@
+[package]
+name = "kb-agent"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-retention local Markdown/Obsidian tunnel agent and standalone MCP server with hybrid semantic search"
+
+[[bin]]
+name = "kb-rag-agent"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+futures-util = "0.3"
+hex = "0.4"
+kb-sync = { path = "../kb-sync" }
+kb-vault = { path = "../kb-vault" }
+notify = "8"
+notify-debouncer-full = "0.5"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "stream"] }
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+walkdir = "2"
+
+[dev-dependencies]
+proptest = { workspace = true }

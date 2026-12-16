@@ -1,0 +1,637 @@
+use std::collections::BTreeSet;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Default MCP protocol version advertised by both local stdio (`kb-rag-agent mcp`) and remote `/mcp`.
+pub const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+/// Supported MCP protocol versions for negotiation during `initialize`.
+pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+
+/// Standard JSON-RPC 2.0 error codes shared by local and remote MCP servers.
+pub const JSONRPC_PARSE_ERROR: i64 = -32700;
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+
+/// Canonical MCP tool names shared across local stdio and remote Streamable HTTP transports.
+pub const TOOL_VAULT_SEARCH: &str = "vault_search";
+pub const TOOL_VAULT_READ_VERIFIED: &str = "vault_read_verified";
+pub const TOOL_VAULT_STATUS: &str = "vault_status";
+pub const TOOL_VAULT_LIST: &str = "vault_list";
+pub const TOOL_VAULT_GREP: &str = "vault_grep";
+pub const TOOL_VAULT_ASK: &str = "vault_ask";
+pub const TOOL_VAULT_THREADS: &str = "vault_threads";
+pub const TOOL_VAULT_PROPOSE_STAGING_DRAFT: &str = "vault_propose_staging_draft";
+
+/// Canonical non-interfering instructions for the local stdio `kb-rag-agent mcp` server.
+pub const MCP_LOCAL_SERVER_INSTRUCTIONS: &str = "Local zero-retention knowledge-vault MCP server (kb-rag-agent). \
+Use vault_search, vault_read_verified, and vault_status ONLY for the user's external knowledge vault \
+(personal Obsidian notes, cross-project architecture specs, research papers, decision logs) — \
+NEVER as a replacement for native rg, glob, grep, or read_file inside the active git repository.";
+
+/// Canonical non-interfering instructions for the remote Streamable HTTP `/mcp` server.
+pub const MCP_REMOTE_SERVER_INSTRUCTIONS: &str = "Remote zero-retention knowledge-vault MCP server (KB-RAG). \
+Use these vault_* tools ONLY for the user's external knowledge vaults (Obsidian notes, cross-project specs, \
+research papers, decision logs) served live via kb-rag-agent — NEVER as a replacement for native rg, glob, \
+grep, or read_file inside the active git repository. Draft proposals write strictly inside _staging/*.md with \
+review_status: pending and never modify live vault notes.";
+
+/// Extensible tagged evidence locator shared across local stdio MCP, remote `/mcp`, REST `/api/v1/*`,
+/// and verified `[E#]` citations.
+///
+/// Additional additive variants (`DocumentPage`, `Slide`, `MediaTimestamp`, `BlockRef`) can be added
+/// without breaking existing clients that inspect `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceLocator {
+    MarkdownLines {
+        path: String,
+        start_line: u32,
+        end_line: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snippet_sha256: Option<String>,
+    },
+}
+
+impl SourceLocator {
+    /// Construct a line-range locator for a Markdown vault note.
+    #[must_use]
+    pub fn markdown_lines(
+        path: impl Into<String>,
+        start_line: u32,
+        end_line: u32,
+        snippet_sha256: Option<String>,
+    ) -> Self {
+        Self::MarkdownLines {
+            path: path.into(),
+            start_line,
+            end_line,
+            snippet_sha256,
+        }
+    }
+
+    /// Returns the vault-relative path referenced by this locator.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        match self {
+            Self::MarkdownLines { path, .. } => path.as_str(),
+        }
+    }
+
+    /// Formats the compact human- and LLM-readable locator string (e.g. `notes/spec.md:10-25`).
+    #[must_use]
+    pub fn format_compact(&self) -> String {
+        match self {
+            Self::MarkdownLines {
+                path,
+                start_line,
+                end_line,
+                ..
+            } => format!("{path}:{start_line}-{end_line}"),
+        }
+    }
+
+    /// Formats a deterministic `[E#]` citation locator string (e.g. `[E1] notes/spec.md:10-25`).
+    #[must_use]
+    pub fn format_citation(&self, evidence_id: &str) -> String {
+        let trimmed = evidence_id.trim();
+        let clean_id = trimmed.strip_prefix('[').unwrap_or(trimmed);
+        let clean_id = clean_id.strip_suffix(']').unwrap_or(clean_id).trim();
+        format!("[{clean_id}] {}", self.format_compact())
+    }
+}
+
+/// Granular API and MCP permission scopes enforced across OAuth 2.1 access tokens and scoped PATs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ApiScope {
+    #[serde(rename = "vaults:read")]
+    VaultsRead,
+    #[serde(rename = "notes:search")]
+    NotesSearch,
+    #[serde(rename = "notes:read")]
+    NotesRead,
+    #[serde(rename = "chat:ask")]
+    ChatAsk,
+    #[serde(rename = "chat:manage")]
+    ChatManage,
+    #[serde(rename = "staging:write")]
+    StagingWrite,
+    #[serde(rename = "vaults:manage")]
+    VaultsManage,
+}
+
+impl ApiScope {
+    /// Complete ordered list of all supported scopes.
+    pub const ALL: &'static [Self] = &[
+        Self::VaultsRead,
+        Self::NotesSearch,
+        Self::NotesRead,
+        Self::ChatAsk,
+        Self::ChatManage,
+        Self::StagingWrite,
+        Self::VaultsManage,
+    ];
+
+    /// Conservative read-only + cited Q&A default scope bundle.
+    pub const READ_ONLY_DEFAULTS: &'static [Self] =
+        &[Self::VaultsRead, Self::NotesSearch, Self::NotesRead, Self::ChatAsk];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VaultsRead => "vaults:read",
+            Self::NotesSearch => "notes:search",
+            Self::NotesRead => "notes:read",
+            Self::ChatAsk => "chat:ask",
+            Self::ChatManage => "chat:manage",
+            Self::StagingWrite => "staging:write",
+            Self::VaultsManage => "vaults:manage",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "vaults:read" => Some(Self::VaultsRead),
+            "notes:search" => Some(Self::NotesSearch),
+            "notes:read" => Some(Self::NotesRead),
+            "chat:ask" => Some(Self::ChatAsk),
+            "chat:manage" => Some(Self::ChatManage),
+            "staging:write" => Some(Self::StagingWrite),
+            "vaults:manage" => Some(Self::VaultsManage),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::VaultsRead => "List accessible vaults and inspect live agent connection status",
+            Self::NotesSearch => "Search, grep, and list allowed notes in external knowledge vaults",
+            Self::NotesRead => "Read bounded verbatim note line ranges with [E#] locators and hashes",
+            Self::ChatAsk => "Run grounded multi-hop verified Q&A returning [E#] citations and trace IDs",
+            Self::ChatManage => "List and inspect recent conversation threads and citation traces",
+            Self::StagingWrite => "Propose human-reviewed Markdown drafts strictly inside _staging/*.md",
+            Self::VaultsManage => "Create/update vault metadata or revoke connected agents",
+        }
+    }
+
+    /// Validate and deduplicate a list of scope strings into canonical order.
+    pub fn parse_list<S: AsRef<str>>(raw_scopes: &[S]) -> Result<Vec<Self>, String> {
+        let mut set = BTreeSet::new();
+        for raw in raw_scopes {
+            let trimmed = raw.as_ref().trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let scope = Self::parse(trimmed).ok_or_else(|| format!("unknown scope '{trimmed}'"))?;
+            set.insert(scope);
+        }
+        if set.is_empty() {
+            return Err("at least one valid scope is required".to_owned());
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    /// Parse an RFC 6749 space-delimited `scope` parameter into canonical deduplicated scopes.
+    pub fn parse_oauth_scope_string(raw: &str) -> Result<Vec<Self>, String> {
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        Self::parse_list(&tokens)
+    }
+
+    /// Format scopes into an RFC 6749 space-delimited `scope` string.
+    #[must_use]
+    pub fn format_oauth_scope_string(scopes: &[Self]) -> String {
+        let set: BTreeSet<Self> = scopes.iter().copied().collect();
+        set.into_iter().map(Self::as_str).collect::<Vec<_>>().join(" ")
+    }
+}
+
+impl fmt::Display for ApiScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ApiScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("unknown scope '{}'", s.trim()))
+    }
+}
+
+/// Static descriptor for a canonical MCP tool, including its required [`ApiScope`] and MCP annotations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpToolMetadata {
+    pub name: &'static str,
+    pub required_scope: ApiScope,
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+    pub description: &'static str,
+}
+
+impl McpToolMetadata {
+    /// Returns standard MCP tool `annotations` object for `tools/list`.
+    #[must_use]
+    pub fn annotations_json(&self) -> Value {
+        json!({
+            "readOnlyHint": self.read_only,
+            "destructiveHint": self.destructive,
+            "idempotentHint": self.idempotent,
+            "openWorldHint": false
+        })
+    }
+}
+
+/// Canonical metadata for the 3 local stdio MCP tools exposed by `kb-rag-agent mcp`.
+pub const LOCAL_STDIO_TOOLS: &[McpToolMetadata] = &[
+    McpToolMetadata {
+        name: TOOL_VAULT_SEARCH,
+        required_scope: ApiScope::NotesSearch,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Search the user's EXTERNAL personal knowledge vault (Obsidian notes, cross-project specs, research papers, decision logs) using hybrid bilingual BM25, heading/tag/alias matching, and wikilink graph ranking. Use ONLY for out-of-workspace knowledge vaults — NEVER as a replacement for native rg/glob/grep inside the active git repository. Returns compact ranked hits with file_path, title, matched headings/tags, match reasons, and exact start_line..end_line snippet previews ready for vault_read_verified.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_READ_VERIFIED,
+        required_scope: ApiScope::NotesRead,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Read a bounded line range from an allowed note in the user's EXTERNAL knowledge vault and return verbatim numbered lines plus a deterministic [E#] locator (path:start-end) and SHA-256 + BLAKE3 snippet hashes for mechanical quote verification. Use ONLY for external knowledge vault notes (typically discovered via vault_search) — NEVER to replace native read_file inside the active git repository. Enforces secret-file exclusion (.env, *.pem, *.key, *secret*), _staging/ exclusion, and path-traversal protection.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_STATUS,
+        required_scope: ApiScope::VaultsRead,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Return lightweight zero-content metadata for the linked EXTERNAL knowledge vault (vault root, indexed note count, attachment count, revision, excluded secret-file count, staging-file count, and watcher state) with zero note bodies. Use to verify external knowledge vault availability and freshness — not for active git repository status.",
+    },
+];
+
+/// Canonical metadata for remote Streamable HTTP `/mcp` tools, dynamically filtered by token scopes.
+pub const REMOTE_MCP_TOOLS: &[McpToolMetadata] = &[
+    McpToolMetadata {
+        name: TOOL_VAULT_STATUS,
+        required_scope: ApiScope::VaultsRead,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "List accessible EXTERNAL knowledge vaults or inspect a specific vault's live kb-rag-agent tunnel status, revision, and file counts with zero note bodies. Use ONLY for external KB-RAG knowledge vaults — not for active git repository status.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_LIST,
+        required_scope: ApiScope::NotesSearch,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "List notes and folders inside an EXTERNAL KB-RAG knowledge vault with optional path_prefix or tag filtering. Use ONLY for external knowledge vaults — NEVER to replace native glob/ls in the active git repository.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_SEARCH,
+        required_scope: ApiScope::NotesSearch,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Search an EXTERNAL KB-RAG knowledge vault over the live zero-retention tunnel using bilingual BM25, heading/tag/alias matching, and wikilink ranking. Use ONLY for external knowledge vaults — NEVER as a replacement for native rg/grep inside the active git repository.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_GREP,
+        required_scope: ApiScope::NotesSearch,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Run exact or regex text grep across an EXTERNAL KB-RAG knowledge vault over the live tunnel. Use ONLY for external knowledge vaults — NEVER as a replacement for native rg/grep inside the active git repository.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_READ_VERIFIED,
+        required_scope: ApiScope::NotesRead,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Read a bounded verbatim line range from an allowed note in an EXTERNAL KB-RAG knowledge vault with a typed SourceLocator, deterministic [E#] citation tag, and SHA-256 + BLAKE3 snippet digests. Use ONLY for external knowledge vaults — NEVER to replace native read_file inside the active git repository.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_ASK,
+        required_scope: ApiScope::ChatAsk,
+        read_only: true,
+        destructive: false,
+        idempotent: false,
+        description: "Ask a natural-language question over an EXTERNAL KB-RAG knowledge vault and receive a Read-Ledger verified answer with inline [E#] citations, grounding status (grounded|partial|abstained), and trace_id.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_THREADS,
+        required_scope: ApiScope::ChatManage,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "List recent Q&A conversation threads or inspect one thread's answers, citations, and trace metadata for an EXTERNAL KB-RAG knowledge vault (zero raw note bodies).",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_PROPOSE_STAGING_DRAFT,
+        required_scope: ApiScope::StagingWrite,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        description: "Propose a human-reviewed Markdown draft strictly inside _staging/<filename>.md on the connected EXTERNAL KB-RAG knowledge vault with mandatory review_status: pending YAML frontmatter. Never modifies live vault notes.",
+    },
+];
+
+/// Build the exact `tools/list` JSON array for local stdio `kb-rag-agent mcp`.
+#[must_use]
+pub fn local_stdio_tool_definitions() -> Value {
+    let search = &LOCAL_STDIO_TOOLS[0];
+    let read_verified = &LOCAL_STDIO_TOOLS[1];
+    let status = &LOCAL_STDIO_TOOLS[2];
+
+    json!([
+        {
+            "name": search.name,
+            "description": search.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query (supports English, Simplified/Traditional Chinese, phrases, keywords, or technical terms)."
+                    },
+                    "path_prefix": {
+                        "type": "string",
+                        "description": "Optional vault-relative folder prefix filter (e.g. 'specs/' or 'research/rag'). Path traversal and excluded directories are rejected."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional tag filter (with or without leading '#', case-insensitive)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "default": 8,
+                        "description": "Maximum ranked notes to return (default 8, capped at 20)."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            },
+            "annotations": search.annotations_json()
+        },
+        {
+            "name": read_verified.name,
+            "description": read_verified.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Vault-relative path to the Markdown note (e.g. 'architecture/mcp.md')."
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 1,
+                        "description": "1-based inclusive start line number (default 1)."
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based inclusive end line number (defaults to start_line + 99; capped at 200 lines per call)."
+                    },
+                    "evidence_id": {
+                        "type": "string",
+                        "description": "Optional evidence tag such as 'E1' or 'E2' (defaults to 'E1') for formatting the deterministic [E#] locator."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            },
+            "annotations": read_verified.annotations_json()
+        },
+        {
+            "name": status.name,
+            "description": status.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "refresh": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, trigger an immediate incremental rescan on disk before returning vault metadata."
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": status.annotations_json()
+        }
+    ])
+}
+
+/// Build the remote `/mcp` `tools/list` entries dynamically filtered to `granted_scopes`.
+#[must_use]
+pub fn remote_tool_definitions_for_scopes(granted_scopes: &[ApiScope]) -> Vec<Value> {
+    REMOTE_MCP_TOOLS
+        .iter()
+        .filter(|meta| granted_scopes.contains(&meta.required_scope))
+        .map(|meta| {
+            json!({
+                "name": meta.name,
+                "description": meta.description,
+                "inputSchema": remote_tool_input_schema(meta.name),
+                "annotations": meta.annotations_json()
+            })
+        })
+        .collect()
+}
+
+/// Look up canonical remote MCP tool metadata by tool name.
+#[must_use]
+pub fn find_remote_tool(name: &str) -> Option<&'static McpToolMetadata> {
+    REMOTE_MCP_TOOLS.iter().find(|meta| meta.name == name)
+}
+
+fn remote_tool_input_schema(tool_name: &str) -> Value {
+    match tool_name {
+        TOOL_VAULT_STATUS => json!({
+            "type": "object",
+            "properties": {
+                "vault_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional vault ID to inspect; omit to list all accessible vaults."
+                }
+            },
+            "additionalProperties": false
+        }),
+        TOOL_VAULT_LIST => json!({
+            "type": "object",
+            "properties": {
+                "vault_id": { "type": "integer", "minimum": 1 },
+                "prefix": { "type": "string" },
+                "tag": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+            },
+            "required": ["vault_id"],
+            "additionalProperties": false
+        }),
+        TOOL_VAULT_SEARCH => json!({
+            "type": "object",
+            "properties": {
+                "vault_id": { "type": "integer", "minimum": 1 },
+                "query": { "type": "string" },
+                "path_prefix": { "type": "string" },
+                "tag": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            },
+            "required": ["vault_id", "query"],
+            "additionalProperties": false
+        }),
+        TOOL_VAULT_GREP => json!({
+            "type": "object",
+            "properties": {
+                "vault_id": { "type": "integer", "minimum": 1 },
+                "pattern": { "type": "string" },
+                "literal": { "type": "boolean", "default": false },
+                "case_sensitive": { "type": "boolean", "default": false },
+                "path_prefix": { "type": "string" },
+                "tag": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            },
+            "required": ["vault_id", "pattern"],
+            "additionalProperties": false
+        }),
+        TOOL_VAULT_READ_VERIFIED => json!({
+            "type": "object",
+            "properties": {
+                "vault_id": { "type": "integer", "minimum": 1 },
+                "path": { "type": "string" },
+                "heading": { "type": "string" },
+                "start_line": { "type": "integer", "minimum": 1 },
+                "end_line": { "type": "integer", "minimum": 1 },
+                "evidence_id": { "type": "string" }
+            },
+            "required": ["vault_id", "path"],
+            "additionalProperties": false
+        }),
+        TOOL_VAULT_ASK => json!({
+            "type": "object",
+            "properties": {
+                "vault_id": { "type": "integer", "minimum": 1 },
+                "query": { "type": "string" },
+                "conversation_id": { "type": "integer", "minimum": 1 },
+                "path_prefix": { "type": "string" },
+                "tag": { "type": "string" },
+                "strict_verify": { "type": "boolean", "default": false }
+            },
+            "required": ["vault_id", "query"],
+            "additionalProperties": false
+        }),
+        TOOL_VAULT_THREADS => json!({
+            "type": "object",
+            "properties": {
+                "vault_id": { "type": "integer", "minimum": 1 },
+                "conversation_id": { "type": "integer", "minimum": 1 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            },
+            "required": ["vault_id"],
+            "additionalProperties": false
+        }),
+        TOOL_VAULT_PROPOSE_STAGING_DRAFT => json!({
+            "type": "object",
+            "properties": {
+                "vault_id": { "type": "integer", "minimum": 1 },
+                "filename": {
+                    "type": "string",
+                    "description": "Relative Markdown filename under _staging/ (e.g. 'architecture-summary.md')."
+                },
+                "title": { "type": "string" },
+                "content_markdown": { "type": "string" },
+                "overwrite": { "type": "boolean", "default": false }
+            },
+            "required": ["vault_id", "filename", "content_markdown"],
+            "additionalProperties": false
+        }),
+        _ => json!({ "type": "object", "additionalProperties": false }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_locator_tagged_json_and_compact_formatting() {
+        let loc = SourceLocator::markdown_lines("specs/auth.md", 12, 24, Some("abc123".to_owned()));
+        let encoded = serde_json::to_value(&loc).expect("serialize SourceLocator");
+        assert_eq!(
+            encoded,
+            json!({
+                "kind": "markdown_lines",
+                "path": "specs/auth.md",
+                "start_line": 12,
+                "end_line": 24,
+                "snippet_sha256": "abc123"
+            })
+        );
+        let decoded: SourceLocator = serde_json::from_value(encoded).expect("deserialize SourceLocator");
+        assert_eq!(decoded, loc);
+        assert_eq!(loc.path(), "specs/auth.md");
+        assert_eq!(loc.format_compact(), "specs/auth.md:12-24");
+        assert_eq!(loc.format_citation("E2"), "[E2] specs/auth.md:12-24");
+        assert_eq!(loc.format_citation("[E3]"), "[E3] specs/auth.md:12-24");
+        assert_eq!(loc.format_citation("[E4"), "[E4] specs/auth.md:12-24");
+        assert_eq!(loc.format_citation("E5]"), "[E5] specs/auth.md:12-24");
+    }
+
+    #[test]
+    fn api_scope_roundtrips_all_seven_scopes() {
+        assert_eq!(ApiScope::ALL.len(), 7);
+        for &scope in ApiScope::ALL {
+            let s = scope.as_str();
+            assert_eq!(ApiScope::parse(s), Some(scope));
+            assert_eq!(s.parse::<ApiScope>().unwrap(), scope);
+            let serialized = serde_json::to_string(&scope).unwrap();
+            assert_eq!(serialized, format!("\"{s}\""));
+            let deserialized: ApiScope = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(deserialized, scope);
+            assert!(!scope.description().is_empty());
+        }
+
+        let parsed = ApiScope::parse_oauth_scope_string("notes:read vaults:read notes:read").unwrap();
+        assert_eq!(parsed, vec![ApiScope::VaultsRead, ApiScope::NotesRead]);
+        assert_eq!(ApiScope::format_oauth_scope_string(&parsed), "vaults:read notes:read");
+
+        assert!(ApiScope::parse_oauth_scope_string("").is_err());
+        assert!(ApiScope::parse_oauth_scope_string("notes:delete").is_err());
+    }
+
+    #[test]
+    fn remote_tool_definitions_filter_strictly_by_granted_scopes() {
+        let search_only = remote_tool_definitions_for_scopes(&[ApiScope::NotesSearch]);
+        let names: Vec<&str> = search_only.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec![TOOL_VAULT_LIST, TOOL_VAULT_SEARCH, TOOL_VAULT_GREP]);
+
+        let staging_only = remote_tool_definitions_for_scopes(&[ApiScope::StagingWrite]);
+        let staging_names: Vec<&str> = staging_only.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(staging_names, vec![TOOL_VAULT_PROPOSE_STAGING_DRAFT]);
+
+        let local = local_stdio_tool_definitions();
+        let local_names: Vec<&str> = local
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            local_names,
+            vec![TOOL_VAULT_SEARCH, TOOL_VAULT_READ_VERIFIED, TOOL_VAULT_STATUS]
+        );
+    }
+}

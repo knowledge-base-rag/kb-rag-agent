@@ -1,0 +1,659 @@
+use std::cmp::Ordering;
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use kb_sync::tunnel::TunnelFrontmatterFilter;
+use kb_vault::normalize_t2s;
+use serde_json::Value;
+
+/// Priority frontmatter keys automatically surfaced in compact `query_notes` rows when `include_fields` is omitted.
+const DEFAULT_SURFACED_FM_KEYS: &[&str] = &[
+    "status",
+    "effective_date",
+    "date",
+    "updated",
+    "created",
+    "owner",
+    "author",
+    "company",
+    "document",
+    "category",
+    "region",
+    "tier",
+    "version",
+    "superseded_by",
+    "priority",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateBoundKind {
+    Start,
+    End,
+}
+
+/// Parses an ISO/Obsidian date or timestamp string into UTC epoch seconds.
+///
+/// Accepts RFC3339 (`2025-03-14T10:30:00Z`), `YYYY-MM-DD`, `YYYY/MM/DD`, `YYYY-MM`, and `YYYY`.
+/// When `bound` is [`DateBoundKind::End`], date-only precision expands to the inclusive end of that
+/// day/month/year so `date_before: "2025-03-14"` matches timestamps anywhere on `2025-03-14`.
+pub fn parse_flexible_timestamp(raw: &str, bound: DateBoundKind) -> Option<i64> {
+    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc).timestamp());
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S"))
+        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M"))
+    {
+        return Some(Utc.from_utc_datetime(&ndt).timestamp());
+    }
+
+    let normalized = trimmed.replace('/', "-");
+    if let Ok(d) = NaiveDate::parse_from_str(&normalized, "%Y-%m-%d") {
+        let dt = match bound {
+            DateBoundKind::Start => d.and_hms_opt(0, 0, 0)?,
+            DateBoundKind::End => d.and_hms_opt(23, 59, 59)?,
+        };
+        return Some(Utc.from_utc_datetime(&dt).timestamp());
+    }
+
+    // YYYY-MM
+    let parts: Vec<&str> = normalized.split('-').collect();
+    if parts.len() == 2
+        && parts[0].len() == 4
+        && parts[1].len() == 2
+        && let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u32>())
+    {
+        let start = NaiveDate::from_ymd_opt(y, m, 1)?;
+        let dt = match bound {
+            DateBoundKind::Start => start.and_hms_opt(0, 0, 0)?,
+            DateBoundKind::End => {
+                let next_month = if m == 12 {
+                    NaiveDate::from_ymd_opt(y + 1, 1, 1)?
+                } else {
+                    NaiveDate::from_ymd_opt(y, m + 1, 1)?
+                };
+                let last_day = next_month.pred_opt()?;
+                last_day.and_hms_opt(23, 59, 59)?
+            }
+        };
+        return Some(Utc.from_utc_datetime(&dt).timestamp());
+    }
+
+    // YYYY
+    if normalized.len() == 4
+        && normalized.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(y) = normalized.parse::<i32>()
+    {
+        let dt = match bound {
+            DateBoundKind::Start => NaiveDate::from_ymd_opt(y, 1, 1)?.and_hms_opt(0, 0, 0)?,
+            DateBoundKind::End => NaiveDate::from_ymd_opt(y, 12, 31)?.and_hms_opt(23, 59, 59)?,
+        };
+        return Some(Utc.from_utc_datetime(&dt).timestamp());
+    }
+
+    None
+}
+
+/// Resolves a dotted frontmatter key path (e.g. `"status"` or `"review.owner"`) with case-insensitive fallback.
+pub fn lookup_frontmatter_key<'a>(fm: &'a Value, key_path: &str) -> Option<&'a Value> {
+    let mut current = fm;
+    for segment in key_path.split('.').map(str::trim).filter(|s| !s.is_empty()) {
+        let obj = current.as_object()?;
+        if let Some(exact) = obj.get(segment) {
+            current = exact;
+        } else if let Some((_, val)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(segment)) {
+            current = val;
+        } else {
+            return None;
+        }
+    }
+    Some(current)
+}
+
+/// Extracts a UTC epoch timestamp from either `updated_at` (when `date_field` is `None` or `"updated_at"`)
+/// or a YAML frontmatter key.
+pub fn extract_note_date_ts(fm: &Value, updated_at: Option<DateTime<Utc>>, date_field: Option<&str>) -> Option<i64> {
+    match date_field.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("updated_at") | Some("modified") | Some("mtime") => updated_at.map(|dt| dt.timestamp()),
+        Some(field) => {
+            let val = lookup_frontmatter_key(fm, field)?;
+            match val {
+                Value::String(s) => parse_flexible_timestamp(s, DateBoundKind::Start),
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        if (1000..=9999).contains(&i) {
+                            parse_flexible_timestamp(&i.to_string(), DateBoundKind::Start)
+                        } else {
+                            Some(i)
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Checks multi-tag boolean filters (`tags_all` AND, `tags_any` OR, `tags_not` NOT).
+pub fn matches_tag_boolean_filters(
+    note_tags: &[String],
+    tags_all: &[String],
+    tags_any: &[String],
+    tags_not: &[String],
+) -> bool {
+    let has_tag = |needle_raw: &str| -> bool {
+        let needle = needle_raw.trim().trim_start_matches('#');
+        if needle.is_empty() {
+            return true;
+        }
+        note_tags.iter().any(|t| t.eq_ignore_ascii_case(needle))
+    };
+
+    for req in tags_all {
+        let cleaned = req.trim().trim_start_matches('#');
+        if !cleaned.is_empty() && !has_tag(cleaned) {
+            return false;
+        }
+    }
+
+    let active_any: Vec<&str> = tags_any
+        .iter()
+        .map(|s| s.trim().trim_start_matches('#'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !active_any.is_empty() && !active_any.iter().any(|t| has_tag(t)) {
+        return false;
+    }
+
+    for excl in tags_not {
+        let cleaned = excl.trim().trim_start_matches('#');
+        if !cleaned.is_empty() && has_tag(cleaned) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Validates a [`TunnelFrontmatterFilter`] before running against all notes.
+pub fn validate_frontmatter_filter(filter: &TunnelFrontmatterFilter) -> Result<(), String> {
+    if filter.key.trim().is_empty() {
+        return Err("frontmatter filter 'key' must not be empty".to_string());
+    }
+    let op = filter.op.trim().to_ascii_lowercase();
+    match op.as_str() {
+        "exists" | "not_exists" => Ok(()),
+        "eq" | "ne" | "contains" | "in" | "gt" | "gte" | "lt" | "lte" => {
+            if filter.value.is_none() {
+                return Err(format!(
+                    "frontmatter filter on '{}' with op '{}' requires 'value'",
+                    filter.key, op
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unsupported frontmatter filter op '{other}'; allowed: eq, ne, contains, in, gt, gte, lt, lte, exists, not_exists"
+        )),
+    }
+}
+
+/// Evaluates a single structured frontmatter predicate against a note's parsed YAML JSON.
+pub fn matches_frontmatter_filter(fm: &Value, filter: &TunnelFrontmatterFilter) -> bool {
+    let op = filter.op.trim().to_ascii_lowercase();
+    let found = lookup_frontmatter_key(fm, filter.key.trim());
+
+    match op.as_str() {
+        "exists" => found.is_some_and(is_present_value),
+        "not_exists" => !found.is_some_and(is_present_value),
+        "eq" => {
+            let Some(actual) = found else {
+                return false;
+            };
+            let Some(expected) = filter.value.as_ref() else {
+                return false;
+            };
+            value_matches_eq(actual, expected)
+        }
+        "ne" => {
+            let Some(expected) = filter.value.as_ref() else {
+                return false;
+            };
+            match found {
+                Some(actual) => !value_matches_eq(actual, expected),
+                None => true,
+            }
+        }
+        "contains" => {
+            let Some(actual) = found else {
+                return false;
+            };
+            let Some(expected) = filter.value.as_ref() else {
+                return false;
+            };
+            let needle = normalize_t2s(&value_to_plain_string(expected)).to_lowercase();
+            if needle.is_empty() {
+                return false;
+            }
+            match actual {
+                Value::Array(items) => items.iter().any(|item| {
+                    normalize_t2s(&value_to_plain_string(item))
+                        .to_lowercase()
+                        .contains(&needle)
+                }),
+                _ => normalize_t2s(&value_to_plain_string(actual))
+                    .to_lowercase()
+                    .contains(&needle),
+            }
+        }
+        "in" => {
+            let Some(actual) = found else {
+                return false;
+            };
+            let Some(expected) = filter.value.as_ref() else {
+                return false;
+            };
+            match expected {
+                Value::Array(items) => items.iter().any(|item| value_matches_eq(actual, item)),
+                Value::String(csv) => csv
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .any(|item| value_matches_eq(actual, &Value::String(item.to_string()))),
+                other => value_matches_eq(actual, other),
+            }
+        }
+        "gt" | "gte" | "lt" | "lte" => {
+            let Some(actual) = found else {
+                return false;
+            };
+            let Some(expected) = filter.value.as_ref() else {
+                return false;
+            };
+            let Some(ord) = compare_frontmatter_values(actual, expected, op.as_str()) else {
+                return false;
+            };
+            match op.as_str() {
+                "gt" => ord == Ordering::Greater,
+                "gte" => ord != Ordering::Less,
+                "lt" => ord == Ordering::Less,
+                "lte" => ord != Ordering::Greater,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_present_value(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    }
+}
+
+fn value_matches_eq(actual: &Value, expected: &Value) -> bool {
+    if let Value::Array(items) = actual {
+        return items.iter().any(|item| value_matches_eq(item, expected));
+    }
+    if let (Some(a), Some(b)) = (value_as_f64(actual), value_as_f64(expected)) {
+        return (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0);
+    }
+    if let (Some(a), Some(b)) = (value_as_bool(actual), value_as_bool(expected)) {
+        return a == b;
+    }
+    let a_str = normalize_t2s(value_to_plain_string(actual).trim()).to_lowercase();
+    let b_str = normalize_t2s(value_to_plain_string(expected).trim()).to_lowercase();
+    !a_str.is_empty() && a_str == b_str
+}
+
+/// Compares two YAML frontmatter values (numbers -> dates -> case-insensitive strings).
+pub fn compare_frontmatter_values(actual: &Value, expected: &Value, op_hint: &str) -> Option<Ordering> {
+    // Prefer date comparison when strings look like ISO dates (e.g. "2025-01-15") before bare number parsing.
+    let bound = match op_hint {
+        "lte" | "gt" => DateBoundKind::End,
+        _ => DateBoundKind::Start,
+    };
+    if let (Value::String(a_s), Value::String(b_s)) = (actual, expected)
+        && let (Some(a_ts), Some(b_ts)) = (
+            parse_flexible_timestamp(a_s, DateBoundKind::Start),
+            parse_flexible_timestamp(b_s, bound),
+        )
+    {
+        return Some(a_ts.cmp(&b_ts));
+    }
+    if let (Some(a), Some(b)) = (value_as_f64(actual), value_as_f64(expected)) {
+        return a.partial_cmp(&b);
+    }
+    if let (Some(a_ts), Some(b_ts)) = (
+        parse_flexible_timestamp(&value_to_plain_string(actual), DateBoundKind::Start),
+        parse_flexible_timestamp(&value_to_plain_string(expected), bound),
+    ) {
+        return Some(a_ts.cmp(&b_ts));
+    }
+    let a_str = normalize_t2s(value_to_plain_string(actual).trim()).to_lowercase();
+    let b_str = normalize_t2s(value_to_plain_string(expected).trim()).to_lowercase();
+    if a_str.is_empty() && b_str.is_empty() {
+        return None;
+    }
+    Some(a_str.cmp(&b_str))
+}
+
+#[derive(Debug, Clone)]
+enum FmSortKey {
+    Date(i64),
+    Number(f64),
+    Bool(bool),
+    Text(String),
+}
+
+impl FmSortKey {
+    fn from_value(v: &Value) -> Self {
+        match v {
+            Value::String(s) => {
+                if let Some(ts) = parse_flexible_timestamp(s, DateBoundKind::Start) {
+                    return Self::Date(ts);
+                }
+                if let Ok(n) = s.trim().parse::<f64>()
+                    && n.is_finite()
+                {
+                    return Self::Number(n);
+                }
+                Self::Text(normalize_t2s(s.trim()).to_lowercase())
+            }
+            Value::Number(n) => match n.as_f64().filter(|f| f.is_finite()) {
+                Some(f) => Self::Number(f),
+                None => Self::Text(n.to_string()),
+            },
+            Value::Bool(b) => Self::Bool(*b),
+            other => Self::Text(normalize_t2s(value_to_plain_string(other).trim()).to_lowercase()),
+        }
+    }
+
+    const fn discriminant_rank(&self) -> u8 {
+        match self {
+            Self::Date(_) => 0,
+            Self::Number(_) => 1,
+            Self::Bool(_) => 2,
+            Self::Text(_) => 3,
+        }
+    }
+
+    fn cmp_total(&self, other: &Self) -> Ordering {
+        self.discriminant_rank()
+            .cmp(&other.discriminant_rank())
+            .then_with(|| match (self, other) {
+                (Self::Date(a), Self::Date(b)) => a.cmp(b),
+                (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+                (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+                (Self::Text(a), Self::Text(b)) => a.cmp(b),
+                _ => Ordering::Equal,
+            })
+    }
+}
+
+/// Compares optional frontmatter values using a mathematically total order (`None` always sorts last).
+pub fn compare_optional_fm_sort(a: Option<&Value>, b: Option<&Value>, desc: bool) -> Ordering {
+    match (a, b) {
+        (Some(va), Some(vb)) => {
+            let ord = FmSortKey::from_value(va).cmp_total(&FmSortKey::from_value(vb));
+            if desc { ord.reverse() } else { ord }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn value_as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
+fn value_as_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn value_to_plain_string(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(value_to_plain_string)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(_) => v.to_string(),
+    }
+}
+
+/// Formats a compact, bounded inline frontmatter summary for `query_notes` or `peek_notes`.
+pub fn format_compact_frontmatter(
+    fm: &Value,
+    requested_fields: &[String],
+    max_fields: usize,
+    max_val_chars: usize,
+) -> Vec<(String, String)> {
+    let Some(obj) = fm.as_object() else {
+        return Vec::new();
+    };
+    if obj.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut seen_keys = Vec::new();
+
+    if !requested_fields.is_empty() {
+        for key in requested_fields {
+            let trimmed = key.trim();
+            if trimmed.is_empty() || seen_keys.iter().any(|k: &String| k.eq_ignore_ascii_case(trimmed)) {
+                continue;
+            }
+            if let Some(val) = lookup_frontmatter_key(fm, trimmed)
+                && is_present_value(val)
+            {
+                out.push((
+                    trimmed.to_string(),
+                    truncate_compact(&value_to_plain_string(val), max_val_chars),
+                ));
+                seen_keys.push(trimmed.to_string());
+                if out.len() >= max_fields {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    for &priority in DEFAULT_SURFACED_FM_KEYS {
+        if let Some((actual_k, val)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(priority))
+            && is_present_value(val)
+        {
+            out.push((
+                actual_k.clone(),
+                truncate_compact(&value_to_plain_string(val), max_val_chars),
+            ));
+            seen_keys.push(actual_k.clone());
+            if out.len() >= max_fields {
+                return out;
+            }
+        }
+    }
+
+    // Include remaining scalar/short keys (excluding `tags`/`aliases` already shown separately).
+    let mut extra_keys: Vec<&String> = obj.keys().collect();
+    extra_keys.sort();
+    for k in extra_keys {
+        if k.eq_ignore_ascii_case("tags")
+            || k.eq_ignore_ascii_case("aliases")
+            || seen_keys.iter().any(|s| s.eq_ignore_ascii_case(k))
+        {
+            continue;
+        }
+        if let Some(val) = obj.get(k)
+            && is_present_value(val)
+        {
+            out.push((k.clone(), truncate_compact(&value_to_plain_string(val), max_val_chars)));
+            if out.len() >= max_fields {
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+fn truncate_compact(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn parses_flexible_iso_dates_and_bounds() {
+        let start = parse_flexible_timestamp("2025-03-14", DateBoundKind::Start).expect("start date");
+        let end = parse_flexible_timestamp("2025-03-14", DateBoundKind::End).expect("end date");
+        assert_eq!(end - start, 86_399);
+
+        let month_end = parse_flexible_timestamp("2024-02", DateBoundKind::End).expect("leap feb end");
+        let feb29_end = parse_flexible_timestamp("2024-02-29", DateBoundKind::End).expect("feb 29 end");
+        assert_eq!(month_end, feb29_end);
+
+        let year_start = parse_flexible_timestamp("2026", DateBoundKind::Start).expect("year start");
+        let jan1 = parse_flexible_timestamp("2026-01-01", DateBoundKind::Start).expect("jan1");
+        assert_eq!(year_start, jan1);
+    }
+
+    #[test]
+    fn evaluates_frontmatter_predicates_and_boolean_tags() {
+        let fm = json!({
+            "status": "Active",
+            "effective_date": "2025-06-01",
+            "page": 57,
+            "owners": ["Alice", "Bob"],
+            "review": { "tier": "gold" }
+        });
+
+        assert!(matches_frontmatter_filter(
+            &fm,
+            &TunnelFrontmatterFilter {
+                key: "status".into(),
+                op: "eq".into(),
+                value: Some(json!("active")),
+            }
+        ));
+        assert!(matches_frontmatter_filter(
+            &fm,
+            &TunnelFrontmatterFilter {
+                key: "owners".into(),
+                op: "eq".into(),
+                value: Some(json!("bob")),
+            }
+        ));
+        assert!(matches_frontmatter_filter(
+            &fm,
+            &TunnelFrontmatterFilter {
+                key: "review.tier".into(),
+                op: "in".into(),
+                value: Some(json!(["silver", "gold"])),
+            }
+        ));
+        assert!(matches_frontmatter_filter(
+            &fm,
+            &TunnelFrontmatterFilter {
+                key: "page".into(),
+                op: "gte".into(),
+                value: Some(json!(50)),
+            }
+        ));
+        assert!(matches_frontmatter_filter(
+            &fm,
+            &TunnelFrontmatterFilter {
+                key: "effective_date".into(),
+                op: "gt".into(),
+                value: Some(json!("2025-01-01")),
+            }
+        ));
+        assert!(matches_frontmatter_filter(
+            &fm,
+            &TunnelFrontmatterFilter {
+                key: "superseded_by".into(),
+                op: "not_exists".into(),
+                value: None,
+            }
+        ));
+
+        let tags = vec!["finance".into(), "sec-filing".into(), "active".into()];
+        assert!(matches_tag_boolean_filters(
+            &tags,
+            &["finance".into(), "#active".into()],
+            &["sec-filing".into(), "other".into()],
+            &["draft".into()],
+        ));
+        assert!(!matches_tag_boolean_filters(
+            &tags,
+            &["finance".into()],
+            &[],
+            &["sec-filing".into()],
+        ));
+    }
+
+    #[test]
+    fn compare_optional_fm_sort_is_total_order_across_mixed_types() {
+        let mut vals = [
+            Some(json!("2")),
+            Some(json!("10")),
+            Some(json!("1a")),
+            Some(json!("2025-01-01")),
+            Some(json!(true)),
+            None,
+            Some(json!(3.5)),
+            Some(json!("2024-12-31")),
+        ];
+        vals.sort_by(|a, b| compare_optional_fm_sort(a.as_ref(), b.as_ref(), false));
+        // Verify transitivity across every triple (no driftsort cycle possible).
+        for i in 0..vals.len() {
+            for j in i..vals.len() {
+                assert_ne!(
+                    compare_optional_fm_sort(vals[i].as_ref(), vals[j].as_ref(), false),
+                    Ordering::Greater
+                );
+            }
+        }
+        assert!(vals.last().unwrap().is_none(), "None must sort last");
+    }
+}

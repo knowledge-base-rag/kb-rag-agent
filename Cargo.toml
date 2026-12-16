@@ -1,0 +1,24 @@
+[workspace]
+members = [
+    "crates/kb-sync",
+    "crates/kb-vault",
+    "crates/kb-agent",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/knowledge-base-rag/kb-rag-agent"
+homepage = "https://kb-rag.syzroy.com"
+
+[workspace.dependencies]
+proptest = "1"
+
+# Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

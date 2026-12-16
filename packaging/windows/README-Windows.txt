@@ -1,0 +1,147 @@
+======================================================================
+  KB-RAG Live Tunnel Agent — Windows PC Quickstart (Primary Setup)
+  KB-RAG 本地隧道客户端 — Windows PC 快速上手指南（簡/繁體中文）
+======================================================================
+
+FIRST-RUN SMARTSCREEN TIP / 首次运行 Windows SmartScreen 提示:
+  EN: If Windows shows "Windows protected your PC" on this unsigned
+      beta, click "More info" -> "Run anyway".
+  中文: 若弹出「Windows 已保护你的电脑 / Windows 已保護您的電腦」，
+        请点击「更多信息 -> 仍要运行」（繁體：「其他資訊 -> 仍要執行」）。
+
+[ENGLISH] 3-Step Setup (No Admin / No Developer Tools Required)
+----------------------------------------------------------------------
+1. Unzip this folder anywhere on your PC (e.g. Downloads\kb-rag-agent).
+2. Double-click:  Start-KB-RAG-Agent.cmd
+   - First-run SmartScreen tip: Click "More info" -> "Run anyway".
+   - Connects automatically to https://kb-rag.syzroy.com (no Server URL
+     prompt). For a self-hosted server, run `Start-KB-RAG-Agent.cmd -AskServer`
+     or paste the pre-filled install-windows.ps1 command from the KB-RAG
+     Connect modal inside this folder.
+3. Follow the 3 interactive steps in install-windows.ps1:
+   - Step 1/3 — Agent Token (kbr_live_... generated once in KB-RAG, input hidden)
+   - Step 2/3 — Obsidian Vault Folder (folder picker, local path, mapped NAS
+                drive Z:\..., or UNC share \\nas\share)
+   - Step 3/3 (Optional) — Cross-Device Zero-Knowledge Agent LLM Relay:
+                Choose [1] "Sign in with ChatGPT (Codex OAuth)" to sign in
+                via your browser with your ChatGPT Plus/Pro/Business/Enterprise
+                subscription (zero API key needed; defaults to `gpt-6.3-astra`
+                with `medium` reasoning effort), OR enter an OpenAI-compatible
+                API key once (DeepSeek, Qwen, Zhipu GLM, OpenRouter, OpenAI,
+                local Ollama, or Custom) so your phone, iPad, and all browsers
+                chat automatically while your OAuth tokens / API key stay
+                strictly on this PC (never sent to the KB-RAG server). Once
+                connected, you can switch models or Codex reasoning effort live
+                directly from the KB-RAG web Model Settings modal (zero restart),
+                or run anytime in terminal:
+                  `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe login-openai`
+                  (add `--model gpt-6.3-astra --reasoning-effort medium`, or
+                   `--manual` if port 1455 is busy or on headless/SSH)
+                  `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe configure-llm`
+                  (set, update, or `--clear`; restart the background agent or
+                   re-run Start-KB-RAG-Agent.cmd to apply provider/key changes).
+
+   The installer copies kb-rag-agent.exe to %LOCALAPPDATA%\kb-rag-agent,
+   saves ACL-protected config to %APPDATA%\kb-rag-agent\config.json,
+   optionally adds a per-user logon startup task (no UAC prompt), and
+   connects automatically.
+
+Optional Local Staging & Human Review (_inbox/ & _staging/):
+- Run `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe init-staging` to create
+  `_inbox/`, `_staging/`, and `_staging\CONVERSION_PROMPT.md` in your vault.
+- Drop raw PDF/Word/PPTX files in `_inbox/` and AI-converted Markdown drafts
+  in `_staging/` (or add `review_status: pending` in YAML frontmatter) — all
+  unreviewed drafts stay excluded from Q&A until you set
+  `review_status: approved` (or remove the field) and move the note out of
+  `_staging/` into a normal vault folder.
+
+Zero-Retention Privacy Summary:
+- 0 bytes stored on server: your notes and attachments stay on your PC/NAS
+  and stream on demand only when you browse or ask a question.
+- Zero stored API keys or OAuth tokens: your Agent LLM Relay API key or
+  ChatGPT (Codex) OAuth tokens stay strictly in your PC's ACL-protected
+  config.json (never sent to the KB-RAG server), or use per-browser BYOK
+  in Model Settings.
+- Read-only tunnel runtime: `kb-rag-agent run` never modifies or deletes your
+  notes (optional `init-staging` only creates `_inbox/` & `_staging/` if run).
+- Built-in credential guard: .env, *.key, *.pem, id_rsa*, *secret*, and
+  *credentials* files are blocked automatically.
+- Outbound-only HTTPS (port 443): zero open router/firewall ports required.
+
+Logs, Updates & Uninstall:
+- Auto-Update: Enabled by default when idle (SHA-256 verified, zero MOTW
+               SmartScreen re-prompts, automatic crash rollback). You can also
+               click "Update Agent Now" in Vault Health, run
+               `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe update --check`,
+               or disable with `"auto_update": false` in config.json.
+- Logs:      %LOCALAPPDATA%\kb-rag-agent\logs\agent.log
+- Releases:  https://github.com/knowledge-base-rag/kb-rag-agent/releases
+- Issues:    https://github.com/knowledge-base-rag/kb-rag-agent/issues
+             (never paste confidential notes, tokens, or API keys)
+- Uninstall: Run uninstall-windows.ps1 (stops the agent and removes auto-start;
+             never touches your Obsidian vault folder).
+
+
+======================================================================
+[简体中文 / 繁體中文] 3 步快速连接（无需管理员权限 / 无需开发工具）
+----------------------------------------------------------------------
+1. 将此压缩包解压到任意文件夹（例如 下载\kb-rag-agent）。
+   將此壓縮檔解壓縮至任意資料夾（例如 下載\kb-rag-agent）。
+2. 双击运行：Start-KB-RAG-Agent.cmd
+   - 首次运行 SmartScreen 提示：点击「更多信息 -> 仍要运行」
+     （繁體：「其他資訊 -> 仍要執行」）。
+   - 默认自动连接 https://kb-rag.syzroy.com（无需手动填写服务器地址）。
+     如需连接自建服务器，请运行 `Start-KB-RAG-Agent.cmd -AskServer`，或在
+     解压目录中直接粘贴 KB-RAG 连接弹窗里的 install-windows.ps1 命令。
+3. 按 install-windows.ps1 向导完成 3 步配置：
+   - 第 1/3 步 — 客户端令牌 / 客戶端權杖（网页中生成的 kbr_live_... 一次性令牌，输入隐藏）
+   - 第 2/3 步 — Obsidian 知识库文件夹 / 知識庫資料夾（支持弹窗选择、本机路径、
+                 映射磁盘 Z:\... 或 UNC 网络共享 \\nas\share）
+   - 第 3/3 步（可选）— 跨设备零知识本地 Agent LLM 中继：
+                 选择 [1]「Sign in with ChatGPT (Codex OAuth)」直接通过浏览器
+                 登录您的 ChatGPT Plus/Pro/Business/Enterprise 订阅（无需 API Key，
+                 默认模型 `gpt-6.3-astra`，推理强度 `medium`），或在此输入一次
+                 OpenAI 兼容模型 API Key（支持 DeepSeek、Qwen、智谱 GLM、
+                 OpenRouter、OpenAI、本机 Ollama 或自定义地址），手机、iPad 与所有
+                 浏览器即可零粘贴直接问答；OAuth 令牌与密钥仅保存在本机（绝不发送
+                 到 KB-RAG 服务器）。连接后可直接从网页「模型设置」弹窗实时切换模型
+                 与 Codex 推理强度（无需重启代理），也可随时在终端运行：
+                   `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe login-openai`
+                   （可指定 `--model gpt-6.3-astra --reasoning-effort medium`；
+                    若 1455 端口被占用或在无浏览器环境，可加 `--manual` 手动粘贴回调地址）
+                   `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe configure-llm`
+                   （配置、修改或 `--clear` 清除；更换服务商或密钥后请重启后台代理或
+                    重新运行 Start-KB-RAG-Agent.cmd 使其生效）。
+
+   安装程序会将 kb-rag-agent.exe 复制到 %LOCALAPPDATA%\kb-rag-agent，将受
+   ACL 保护的配置保存到 %APPDATA%\kb-rag-agent\config.json，可选配置当前用户
+   开机自启（无需 UAC 管理员弹窗），并立即在后台连接。
+
+可选本地暂存与人工审阅工作流（_inbox/ 与 _staging/）：
+- 运行 `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe init-staging` 一键在知识库中
+  生成 `_inbox/`、`_staging/` 及中英双语提示词模板 `_staging\CONVERSION_PROMPT.md`。
+- 将原始 PDF/Word/PPTX 放入 `_inbox/`，AI 转换草稿存入 `_staging/`（或在笔记
+  YAML Frontmatter 中标记 `review_status: pending`），未审阅草稿默认不参与问答；
+  人工核对无误后，将 `review_status: pending` 改为 `review_status: approved`
+  （或删除该字段）并移出 `_staging/` 到常规目录，约 65ms 内即可实时生效。
+
+零留存隐私保障 / 零留存隱私保障：
+- 服务器零存储：您的笔记与附件始终保存在本机或 NAS，仅在查询时按需流式读取。
+- 服务端零密钥/零令牌：本地 Agent LLM 中继 API Key 与 ChatGPT (Codex) OAuth
+  令牌仅存于本机受 ACL 保护的 config.json，绝不上传或经过服务器；也可选择在
+  浏览器模型设置中单独配置 BYOK。
+- 运行期只读访问：`kb-rag-agent run` 绝不修改或删除您的任何笔记文件
+  （仅在您主动运行 `init-staging` 时才创建 `_inbox/` 与 `_staging/`）。
+- 内置敏感文件防护：自动屏蔽 .env、*.key、*.pem、id_rsa* 等凭据文件。
+- 纯出站 HTTPS (443)：无需配置路由器端口映射或公网 IP。
+
+日志、更新与卸载 / 日誌、更新與解除安裝：
+- 自动更新：默认在空闲时自动更新（SHA-256 校验、无 SmartScreen 重复提示、
+            启动异常自动回滚）；也可在网页 Vault Health 一键更新，或运行
+            `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe update --check`
+            （可在 config.json 中设置 `"auto_update": false` 关闭）。
+- 运行日志：%LOCALAPPDATA%\kb-rag-agent\logs\agent.log
+- 版本下载：https://github.com/knowledge-base-rag/kb-rag-agent/releases
+- 问题反馈：https://github.com/knowledge-base-rag/kb-rag-agent/issues
+           （切勿粘贴机密笔记、令牌或 API Key）
+- 卸载方式：运行 uninstall-windows.ps1（仅停止服务并移除自启任务，绝不触碰您的知识库文件）。

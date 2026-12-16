@@ -1,0 +1,485 @@
+name: Release kb-rag-agent
+
+on:
+    workflow_dispatch:
+        inputs:
+            version:
+                description: 'Release tag (e.g. v0.9.0, v0.9.0-rc.1, or agent-v0.9.0)'
+                required: true
+                default: 'v0.9.0'
+                type: string
+            prerelease:
+                description: 'Mark GitHub Release as prerelease'
+                required: false
+                default: true
+                type: boolean
+            publish_docker:
+                description: 'Build and push multi-arch NAS Docker image (linux/amd64, linux/arm64) to GHCR'
+                required: false
+                default: false
+                type: boolean
+    push:
+        tags:
+            - 'v*'
+            - 'agent-v*'
+
+permissions:
+    contents: read
+
+concurrency:
+    group: release-agent-${{ github.event.inputs.version || github.ref_name }}
+    cancel-in-progress: false
+
+env:
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: 0
+
+jobs:
+    prepare:
+        name: Validate release metadata
+        runs-on: ubuntu-latest
+        outputs:
+            tag: ${{ steps.meta.outputs.tag }}
+            docker_version: ${{ steps.meta.outputs.docker_version }}
+            is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+            publish_docker: ${{ steps.meta.outputs.publish_docker }}
+        steps:
+            - id: meta
+              name: Resolve version, prerelease, and Docker flags
+              env:
+                  EVENT_NAME: ${{ github.event_name }}
+                  INPUT_VERSION: ${{ github.event.inputs.version }}
+                  INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
+                  INPUT_PUBLISH_DOCKER: ${{ github.event.inputs.publish_docker }}
+                  REF_NAME: ${{ github.ref_name }}
+              run: |
+                  set -euo pipefail
+
+                  if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+                      TAG="$INPUT_VERSION"
+                      IS_PRERELEASE="$INPUT_PRERELEASE"
+                      PUBLISH_DOCKER="$INPUT_PUBLISH_DOCKER"
+                  else
+                      TAG="$REF_NAME"
+                      PUBLISH_DOCKER="true"
+                  fi
+
+                  if ! echo "$TAG" | grep -Eq '^(agent-)?v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
+                      echo "::error::Invalid version tag '$TAG'. Expected format like v0.9.0, v0.9.0-rc.1, or agent-v0.9.0."
+                      exit 1
+                  fi
+
+                  DOCKER_VERSION="${TAG#agent-v}"
+                  DOCKER_VERSION="${DOCKER_VERSION#v}"
+
+                  if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+                      if echo "$DOCKER_VERSION" | grep -q '-'; then
+                          IS_PRERELEASE="true"
+                      else
+                          IS_PRERELEASE="false"
+                      fi
+                  fi
+
+                  {
+                      echo "tag=${TAG}"
+                      echo "docker_version=${DOCKER_VERSION}"
+                      echo "is_prerelease=${IS_PRERELEASE}"
+                      echo "publish_docker=${PUBLISH_DOCKER}"
+                  } >> "$GITHUB_OUTPUT"
+
+                  echo "Resolved release: tag=${TAG}, docker_version=${DOCKER_VERSION}, prerelease=${IS_PRERELEASE}, publish_docker=${PUBLISH_DOCKER}"
+
+    build-binaries:
+        name: Build ${{ matrix.label }}
+        needs: prepare
+        runs-on: ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - label: windows-x86_64
+                      os: windows-latest
+                      target: x86_64-pc-windows-msvc
+                      archive_name: kb-rag-agent-windows-x86_64.zip
+                      raw_gz_name: kb-rag-agent-windows-x86_64.exe.gz
+                      archive_type: zip
+                      binary_name: kb-rag-agent.exe
+                      docker_arch: ''
+                    - label: macos-aarch64
+                      os: macos-15
+                      target: aarch64-apple-darwin
+                      archive_name: kb-rag-agent-macos-aarch64.tar.gz
+                      raw_gz_name: kb-rag-agent-macos-aarch64.gz
+                      archive_type: tar.gz
+                      binary_name: kb-rag-agent
+                      docker_arch: ''
+                    - label: macos-x86_64
+                      os: macos-15
+                      target: x86_64-apple-darwin
+                      archive_name: kb-rag-agent-macos-x86_64.tar.gz
+                      raw_gz_name: kb-rag-agent-macos-x86_64.gz
+                      archive_type: tar.gz
+                      binary_name: kb-rag-agent
+                      docker_arch: ''
+                    - label: linux-x86_64
+                      os: ubuntu-latest
+                      target: x86_64-unknown-linux-musl
+                      archive_name: kb-rag-agent-linux-x86_64.tar.gz
+                      raw_gz_name: kb-rag-agent-linux-x86_64.gz
+                      archive_type: tar.gz
+                      binary_name: kb-rag-agent
+                      docker_arch: amd64
+                    - label: linux-aarch64
+                      os: ubuntu-latest
+                      target: aarch64-unknown-linux-musl
+                      archive_name: kb-rag-agent-linux-aarch64.tar.gz
+                      raw_gz_name: kb-rag-agent-linux-aarch64.gz
+                      archive_type: tar.gz
+                      binary_name: kb-rag-agent
+                      docker_arch: arm64
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  targets: ${{ matrix.target }}
+
+            - name: Install Linux x86_64 musl tools
+              if: matrix.target == 'x86_64-unknown-linux-musl'
+              run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+            - name: Setup Linux aarch64 musl cross-toolchain
+              if: matrix.target == 'aarch64-unknown-linux-musl'
+              uses: taiki-e/setup-cross-toolchain-action@v1
+              with:
+                  target: aarch64-unknown-linux-musl
+
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  prefix-key: agent-${{ matrix.label }}
+                  cache-on-failure: true
+
+            - name: Validate Windows scripts & run Windows unit tests
+              if: matrix.os == 'windows-latest'
+              shell: pwsh
+              run: |
+                  $ErrorActionPreference = 'Stop'
+                  foreach ($script in @('packaging/windows/install-windows.ps1', 'packaging/windows/uninstall-windows.ps1')) {
+                      $tokens = $null
+                      $errors = $null
+                      [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errors)
+                      if ($errors -and $errors.Count -gt 0) {
+                          $errors | ForEach-Object { Write-Error "$script`: $_" }
+                          exit 1
+                      }
+                      Write-Host "PowerShell syntax OK: $script"
+                  }
+                  cargo test --locked -p kb-sync -p kb-vault -p kb-agent
+
+            - name: Validate Unix installer & run native Unix tests
+              if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin'
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  bash -n packaging/unix/install.sh
+                  cargo test --locked -p kb-sync -p kb-vault -p kb-agent
+
+            - name: Build release binary (${{ matrix.target }})
+              env:
+                  KB_RAG_AGENT_RELEASE_VERSION: ${{ needs.prepare.outputs.docker_version }}
+              run: cargo build --release --locked --target ${{ matrix.target }} -p kb-agent --bin kb-rag-agent
+
+            - name: Package Windows client bundle
+              if: matrix.archive_type == 'zip'
+              shell: pwsh
+              env:
+                  EXPECTED_VERSION: ${{ needs.prepare.outputs.docker_version }}
+              run: |
+                  $ErrorActionPreference = 'Stop'
+                  $binPath = "target/${{ matrix.target }}/release/${{ matrix.binary_name }}"
+                  $versionOut = (& $binPath --version | Out-String).Trim()
+                  Write-Host "Built binary version: $versionOut"
+                  if ($versionOut -notmatch [regex]::Escape($env:EXPECTED_VERSION)) {
+                      throw "Expected binary version '$($env:EXPECTED_VERSION)', got '$versionOut'"
+                  }
+
+                  $stageDir = "dist/windows-stage"
+                  New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+                  Copy-Item $binPath -Destination "$stageDir/kb-rag-agent.exe"
+                  Copy-Item "packaging/windows/Start-KB-RAG-Agent.cmd" -Destination "$stageDir/"
+                  Copy-Item "packaging/windows/install-windows.ps1" -Destination "$stageDir/"
+                  Copy-Item "packaging/windows/uninstall-windows.ps1" -Destination "$stageDir/"
+                  Copy-Item "packaging/windows/README-Windows.txt" -Destination "$stageDir/"
+
+                  New-Item -ItemType Directory -Path "dist/release" -Force | Out-Null
+                  Compress-Archive -Path "$stageDir/*" -DestinationPath "dist/release/${{ matrix.archive_name }}" -Force
+
+                  $resolvedBin = (Resolve-Path $binPath).Path
+                  $resolvedGz = Join-Path (Resolve-Path 'dist/release').Path '${{ matrix.raw_gz_name }}'
+                  $inStream = [System.IO.File]::OpenRead($resolvedBin)
+                  try {
+                      $outStream = [System.IO.File]::Create($resolvedGz)
+                      try {
+                          $gzStream = New-Object System.IO.Compression.GZipStream($outStream, [System.IO.Compression.CompressionLevel]::Optimal)
+                          try {
+                              $inStream.CopyTo($gzStream)
+                          } finally {
+                              $gzStream.Dispose()
+                          }
+                      } finally {
+                          $outStream.Dispose()
+                      }
+                  } finally {
+                      $inStream.Dispose()
+                  }
+
+            - name: Strip and package Unix archive
+              if: matrix.archive_type == 'tar.gz'
+              shell: bash
+              env:
+                  EXPECTED_VERSION: ${{ needs.prepare.outputs.docker_version }}
+              run: |
+                  set -euo pipefail
+                  BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.binary_name }}"
+
+                  if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+                      strip "$BIN_PATH"
+                      VERSION_OUT=$("$BIN_PATH" --version)
+                      echo "Built binary version: $VERSION_OUT"
+                      if ! echo "$VERSION_OUT" | grep -Fq "$EXPECTED_VERSION"; then
+                          echo "::error::Expected binary version '$EXPECTED_VERSION', got '$VERSION_OUT'"
+                          exit 1
+                      fi
+                  elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+                      if command -v aarch64-linux-musl-strip >/dev/null 2>&1; then
+                          aarch64-linux-musl-strip "$BIN_PATH"
+                      fi
+                  elif [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+                      strip -x "$BIN_PATH"
+                      VERSION_OUT=$("$BIN_PATH" --version)
+                      echo "Built binary version: $VERSION_OUT"
+                      if ! echo "$VERSION_OUT" | grep -Fq "$EXPECTED_VERSION"; then
+                          echo "::error::Expected binary version '$EXPECTED_VERSION', got '$VERSION_OUT'"
+                          exit 1
+                      fi
+                  elif [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+                      strip -x "$BIN_PATH"
+                  fi
+
+                  mkdir -p dist/stage dist/release
+                  cp "$BIN_PATH" dist/stage/kb-rag-agent
+                  chmod 0755 dist/stage/kb-rag-agent
+                  cp packaging/unix/install.sh dist/stage/install.sh
+                  chmod 0755 dist/stage/install.sh
+                  cp packaging/unix/README-Unix.txt dist/stage/README-Unix.txt
+                  COPYFILE_DISABLE=1 tar -C dist/stage -czf "dist/release/${{ matrix.archive_name }}" kb-rag-agent install.sh README-Unix.txt
+                  gzip -n -9 -c dist/stage/kb-rag-agent > "dist/release/${{ matrix.raw_gz_name }}"
+
+                  if [ -n "${{ matrix.docker_arch }}" ]; then
+                      mkdir -p "dist/docker/linux-${{ matrix.docker_arch }}"
+                      cp "$BIN_PATH" "dist/docker/linux-${{ matrix.docker_arch }}/kb-rag-agent"
+                      chmod 0755 "dist/docker/linux-${{ matrix.docker_arch }}/kb-rag-agent"
+                  fi
+
+            - name: Upload release archive artifact
+              uses: actions/upload-artifact@v4
+              with:
+                  name: archive-${{ matrix.label }}
+                  path: dist/release/*
+                  if-no-files-found: error
+
+            - name: Upload Linux binary for multi-arch Docker build
+              if: matrix.docker_arch != ''
+              uses: actions/upload-artifact@v4
+              with:
+                  name: docker-bin-${{ matrix.docker_arch }}
+                  path: dist/docker/linux-${{ matrix.docker_arch }}/kb-rag-agent
+                  if-no-files-found: error
+
+    publish-docker:
+        name: Build & Push Multi-Arch NAS Docker Image
+        needs: [prepare, build-binaries]
+        if: needs.prepare.outputs.publish_docker == 'true'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            packages: write
+        outputs:
+            image_tags: ${{ steps.tags.outputs.tags_markdown }}
+            image_digest: ${{ steps.push.outputs.digest }}
+        steps:
+            - uses: actions/checkout@v7
+
+            - name: Download prebuilt Linux amd64 binary
+              uses: actions/download-artifact@v4
+              with:
+                  name: docker-bin-amd64
+                  path: prebuilt/linux-amd64
+
+            - name: Download prebuilt Linux arm64 binary
+              uses: actions/download-artifact@v4
+              with:
+                  name: docker-bin-arm64
+                  path: prebuilt/linux-arm64
+
+            - name: Ensure executable permissions on prebuilt binaries
+              run: chmod +x prebuilt/linux-amd64/kb-rag-agent prebuilt/linux-arm64/kb-rag-agent
+
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@v3
+
+            - name: Log in to GitHub Container Registry
+              uses: docker/login-action@v3
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - id: tags
+              name: Compute GHCR image tags
+              env:
+                  IMAGE: ghcr.io/${{ github.repository_owner }}/kb-rag-agent
+                  DOCKER_VERSION: ${{ needs.prepare.outputs.docker_version }}
+                  TAG: ${{ needs.prepare.outputs.tag }}
+                  IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+              run: |
+                  IMAGE_LOWER=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
+                  TAGS="${IMAGE_LOWER}:${DOCKER_VERSION}"
+                  TAGS="${TAGS},${IMAGE_LOWER}:${TAG}"
+
+                  # Always update :latest on stable releases; on prereleases also populate :latest
+                  # if no :latest manifest exists yet so first-time NAS Compose templates work immediately.
+                  PUSH_LATEST="false"
+                  if [ "$IS_PRERELEASE" != "true" ]; then
+                      PUSH_LATEST="true"
+                  elif ! docker buildx imagetools inspect "${IMAGE_LOWER}:latest" >/dev/null 2>&1; then
+                      PUSH_LATEST="true"
+                  fi
+
+                  if [ "$PUSH_LATEST" = "true" ]; then
+                      TAGS="${TAGS},${IMAGE_LOWER}:latest"
+                  fi
+
+                  echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+                  echo "tags_markdown=$(echo "$TAGS" | tr ',' ' ')" >> "$GITHUB_OUTPUT"
+                  echo "Docker tags: ${TAGS}"
+
+            - id: push
+              name: Build and push linux/amd64 + linux/arm64 image
+              uses: docker/build-push-action@v6
+              with:
+                  context: .
+                  file: packaging/docker/Dockerfile.agent.prebuilt
+                  platforms: linux/amd64,linux/arm64
+                  push: true
+                  tags: ${{ steps.tags.outputs.tags }}
+                  provenance: false
+                  sbom: false
+
+    publish-release:
+        name: Publish GitHub Release
+        needs: [prepare, build-binaries, publish-docker]
+        if: >-
+            always() &&
+            needs.prepare.result == 'success' &&
+            needs.build-binaries.result == 'success' &&
+            (needs.publish-docker.result == 'success' || needs.publish-docker.result == 'skipped')
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - name: Download all release archives
+              uses: actions/download-artifact@v4
+              with:
+                  pattern: archive-*
+                  path: release-assets
+                  merge-multiple: true
+
+            - name: Generate SHA256SUMS.txt
+              working-directory: release-assets
+              run: |
+                  set -euo pipefail
+                  ls -la
+                  find . -maxdepth 1 -type f -name 'kb-rag-agent-*' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+                  cat SHA256SUMS.txt
+
+            - name: Create or update GitHub Release
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  TAG: ${{ needs.prepare.outputs.tag }}
+                  DOCKER_VERSION: ${{ needs.prepare.outputs.docker_version }}
+                  IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+                  PUBLISH_DOCKER: ${{ needs.prepare.outputs.publish_docker }}
+                  DOCKER_TAGS: ${{ needs.publish-docker.outputs.image_tags }}
+                  TARGET_SHA: ${{ github.sha }}
+                  REPO: ${{ github.repository }}
+                  REPO_OWNER: ${{ github.repository_owner }}
+              run: |
+                  set -euo pipefail
+
+                  OWNER_LOWER=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+
+                  cat > release-notes.md <<EOF
+                  ## KB-RAG Live Tunnel Agent (\`${TAG}\`)
+
+                  Zero-retention local Markdown/Obsidian tunnel agent and standalone stdio MCP server with local hybrid semantic search.
+
+                  ### macOS (Apple Silicon & Intel) & Linux (Zero Sudo)
+                  Recommended zero-quarantine one-line installer (downloads via \`curl\`, verifies \`SHA256SUMS.txt\`, installs to \`~/.local/bin\`, and launches \`kb-rag-agent setup\`):
+                  \`\`\`bash
+                  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/packaging/unix/install.sh | bash
+                  \`\`\`
+                  Or download \`kb-rag-agent-macos-aarch64.tar.gz\`, \`kb-rag-agent-macos-x86_64.tar.gz\`, \`kb-rag-agent-linux-x86_64.tar.gz\`, or \`kb-rag-agent-linux-aarch64.tar.gz\` below, extract, and run:
+                  \`\`\`bash
+                  # macOS browser download only (removes Gatekeeper quarantine flag):
+                  xattr -dr com.apple.quarantine ./kb-rag-agent
+                  ./kb-rag-agent setup
+                  \`\`\`
+                  Manage the background service anytime (zero sudo — macOS \`launchd\` / Linux \`systemd --user\`):
+                  \`\`\`bash
+                  kb-rag-agent service status
+                  kb-rag-agent service logs
+                  kb-rag-agent service uninstall
+                  \`\`\`
+
+                  ### Windows PC (Zero-Friction — No Admin Required)
+                  1. Download \`kb-rag-agent-windows-x86_64.zip\` below and unzip it.
+                  2. Double-click \`Start-KB-RAG-Agent.cmd\` (if Windows SmartScreen prompts on this unsigned binary, click **More info -> Run anyway**).
+                  3. Enter your one-time \`kbr_live_...\` token and local Markdown/Obsidian folder (supports local drives, mapped NAS drives \`Z:\\...\`, and UNC paths \`\\\\nas\\share\`).
+                  EOF
+
+                  if [ "$PUBLISH_DOCKER" = "true" ]; then
+                  cat >> release-notes.md <<EOF
+
+                  ### Docker (Multi-Arch: \`linux/amd64\`, \`linux/arm64\`)
+                  \`\`\`bash
+                  docker pull ghcr.io/${OWNER_LOWER}/kb-rag-agent:${DOCKER_VERSION}
+                  \`\`\`
+                  Published tags: \`${DOCKER_TAGS}\`
+                  EOF
+                  fi
+
+                  cat >> release-notes.md <<EOF
+
+                  ### Checksums
+                  Verify downloads with \`SHA256SUMS.txt\`:
+                  \`\`\`bash
+                  sha256sum -c SHA256SUMS.txt
+                  \`\`\`
+                  EOF
+
+                  if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+                      gh release edit "$TAG" \
+                          --repo "$REPO" \
+                          --title "KB-RAG Agent ${TAG}" \
+                          --notes-file release-notes.md \
+                          --prerelease="${IS_PRERELEASE}"
+                      gh release upload "$TAG" release-assets/* --clobber --repo "$REPO"
+                  else
+                      gh release create "$TAG" release-assets/* \
+                          --repo "$REPO" \
+                          --target "$TARGET_SHA" \
+                          --title "KB-RAG Agent ${TAG}" \
+                          --notes-file release-notes.md \
+                          --prerelease="${IS_PRERELEASE}"
+                  fi

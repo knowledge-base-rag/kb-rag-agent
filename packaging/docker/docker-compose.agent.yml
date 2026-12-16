@@ -1,0 +1,41 @@
+# KB-RAG Live Tunnel Agent — Synology Container Manager / QNAP / TrueNAS Compose Template
+#
+# Quick start:
+# 1. Replace KB_RAG_SERVER and KB_RAG_TOKEN with the values from your KB-RAG workspace.
+# 2. Update the left side of the `/vault:ro` volume mount to your NAS Obsidian folder:
+#    - Synology DSM: /volume1/obsidian:/vault:ro
+#    - QNAP QTS:     /share/obsidian:/vault:ro
+#    - TrueNAS:      /mnt/tank/obsidian:/vault:ro
+# 3. Deploy with: docker compose -f docker-compose.agent.yml up -d
+#
+# Note on NAS file permissions:
+#   The container runs as non-root UID/GID 10001 by default. If your NAS shared folder
+#   restricts read access to a specific user/group (e.g. Synology admin 1026:100),
+#   uncomment `user:` below and set your NAS UID:GID.
+
+services:
+    kb-rag-agent:
+        image: ghcr.io/knowledge-base-rag/kb-rag-agent:latest
+        container_name: kb-rag-agent
+        restart: unless-stopped
+        # user: "1026:100"
+        environment:
+            KB_RAG_SERVER: 'https://kb-rag.syzroy.com'
+            KB_RAG_TOKEN: 'kbr_live_replace_with_one_time_token'
+            KB_RAG_VAULT_PATH: '/vault'
+            KB_RAG_HEARTBEAT_SECS: '30'
+            RUST_LOG: 'info'
+        volumes:
+            - /volume1/obsidian:/vault:ro
+        read_only: true
+        tmpfs:
+            - /tmp
+        cap_drop:
+            - ALL
+        security_opt:
+            - no-new-privileges:true
+        logging:
+            driver: json-file
+            options:
+                max-size: '10m'
+                max-file: '3'

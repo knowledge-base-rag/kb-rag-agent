@@ -1,0 +1,59 @@
+# ---------------------------------------------------------------------------
+# Minimal multi-arch NAS Docker image for kb-rag-agent (linux/amd64, linux/arm64)
+#
+# Build locally:
+#   docker build -f packaging/docker/Dockerfile.agent -t kb-rag-agent:local .
+#
+# Multi-arch build with Buildx:
+#   docker buildx build --platform linux/amd64,linux/arm64 \
+#     -f packaging/docker/Dockerfile.agent -t ghcr.io/knowledge-base-rag/kb-rag-agent:latest .
+# ---------------------------------------------------------------------------
+
+FROM rust:alpine AS builder
+
+RUN apk add --no-cache musl-dev gcc binutils
+
+WORKDIR /src
+
+# Copy workspace manifests & crates needed to resolve Cargo.lock
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release --locked -p kb-agent --bin kb-rag-agent \
+    && strip /src/target/release/kb-rag-agent \
+    && mkdir -p /out \
+    && cp /src/target/release/kb-rag-agent /out/kb-rag-agent \
+    && chmod 0755 /out/kb-rag-agent
+
+# ---------------------------------------------------------------------------
+# Minimal Alpine runtime image (~15-20 MB total with stripped binary)
+# ---------------------------------------------------------------------------
+FROM alpine:3.21 AS runtime
+
+RUN apk add --no-cache ca-certificates \
+    && addgroup -g 10001 -S kbrag \
+    && adduser -u 10001 -S -G kbrag -h /home/kbrag kbrag \
+    && mkdir -p /vault /home/kbrag/.config/kb-rag-agent \
+    && chown -R kbrag:kbrag /home/kbrag
+
+COPY --from=builder /out/kb-rag-agent /usr/local/bin/kb-rag-agent
+
+ENV HOME=/home/kbrag \
+    KB_RAG_VAULT_PATH=/vault \
+    KB_RAG_IN_DOCKER=1 \
+    RUST_LOG=info
+
+LABEL org.opencontainers.image.title="kb-rag-agent" \
+      org.opencontainers.image.description="Zero-retention outbound Live On-Demand Tunnel agent for Obsidian vaults" \
+      org.opencontainers.image.source="https://github.com/knowledge-base-rag/kb-rag-agent"
+
+USER kbrag:kbrag
+WORKDIR /home/kbrag
+
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD pgrep -x kb-rag-agent >/dev/null && test -d "${KB_RAG_VAULT_PATH:-/vault}"
+
+ENTRYPOINT ["/usr/local/bin/kb-rag-agent"]
+CMD ["run"]
