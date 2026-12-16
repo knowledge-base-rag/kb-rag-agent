@@ -923,3 +923,178 @@ fn cli_ingest_run_status_and_approve_smoke() {
     assert!(vault.dir.join("guides/handbook.md").is_file());
     assert!(!vault.dir.join("_staging/handbook.md").exists());
 }
+
+#[test]
+fn diff_review_security_and_correctness_regressions() {
+    // 1. `3 Tr` persisting across BT/ET and `0 Tf` font size must both trigger HiddenTextDetected.
+    let persist_tr = build_synthetic_pdf(
+        &["BT 3 Tr ET\nBT /F1 12 Tf 1 0 0 1 72 720 Tm (PERSISTED_TR_INJECTION) Tj ET"],
+        None,
+        &[],
+    );
+    let tr_doc = ingest_file_bytes("sec/persisted_tr.pdf", &persist_tr, "pending");
+    assert_eq!(tr_doc.overall_status, PageTrustStatus::NeedsReview);
+    assert!(tr_doc.units[0].flags.contains(&ExtractionRiskFlag::HiddenTextDetected));
+
+    let zero_font = build_synthetic_pdf(&["BT /F1 0 Tf 1 0 0 1 72 720 Tm (ZERO_PT_INJECTION) Tj ET"], None, &[]);
+    let zf_doc = ingest_file_bytes("sec/zero_font.pdf", &zero_font, "pending");
+    assert_eq!(zf_doc.overall_status, PageTrustStatus::NeedsReview);
+    assert!(zf_doc.units[0].flags.contains(&ExtractionRiskFlag::HiddenTextDetected));
+
+    // 2. Non-ASCII UTF-8 outside quotes in kb-page/kb-section anchors must never panic.
+    let anchors = kb_agent::ingest::audit::parse_document_anchors(
+        "<!-- kb-page:1 中文 — draft status:needs_review flags:empty_page -->\nBody\n",
+    );
+    assert_eq!(anchors.len(), 1);
+    assert_eq!(anchors[0].status, PageTrustStatus::NeedsReview);
+    assert_eq!(anchors[0].flags, vec!["empty_page".to_owned()]);
+
+    // 3. DOCX nested `<w:p>` inside `<w:txbxContent>` must preserve outer paragraph text before & after.
+    let nested_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Before callout </w:t></w:r>
+      <w:txbxContent><w:p><w:r><w:t>InsideBox</w:t></w:r></w:p></w:txbxContent>
+      <w:r><w:t> after callout.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+    let nested_docx = build_synthetic_docx(&[
+        ("[Content_Types].xml", MINIMAL_CONTENT_TYPES),
+        ("word/document.xml", nested_xml),
+    ]);
+    let nested_res = ingest_file_bytes("docs/nested.docx", &nested_docx, "pending");
+    assert_eq!(nested_res.overall_status, PageTrustStatus::Verified);
+    assert!(nested_res.rendered_markdown.contains("Before callout"));
+    assert!(nested_res.rendered_markdown.contains("InsideBox"));
+    assert!(nested_res.rendered_markdown.contains("after callout."));
+
+    // 4. Staging collision disambiguation (report.pdf + report.docx + CONVERSION_PROMPT.pdf).
+    let vault = TempDirGuard::new("collisions_and_security");
+    fs::create_dir_all(vault.dir.join("_inbox")).unwrap();
+    fs::create_dir_all(vault.dir.join("_staging")).unwrap();
+    fs::write(vault.dir.join("_staging/CONVERSION_PROMPT.md"), "# Prompt\n").unwrap();
+    let pdf_a = build_synthetic_pdf(
+        &["BT /F1 12 Tf 1 0 0 1 72 720 Tm (PDF report version alpha content.) Tj ET"],
+        None,
+        &[],
+    );
+    fs::write(vault.dir.join("_inbox/report.pdf"), &pdf_a).unwrap();
+    fs::write(vault.dir.join("_inbox/report.docx"), &nested_docx).unwrap();
+    fs::write(vault.dir.join("_inbox/CONVERSION_PROMPT.pdf"), &pdf_a).unwrap();
+
+    let run = ingest_vault_documents(&vault.dir, None, IngestMode::Quarantine, None).unwrap();
+    assert_eq!(run.staged, 3);
+    let paths: std::collections::HashSet<&str> = run
+        .outcomes
+        .iter()
+        .filter_map(|o| o.staging_rel_path.as_deref())
+        .collect();
+    assert_eq!(
+        paths.len(),
+        3,
+        "every distinct source must get a unique staging path: {paths:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(vault.dir.join("_staging/CONVERSION_PROMPT.md")).unwrap(),
+        "# Prompt\n"
+    );
+
+    // 5. AutoVerifiedOnly must NEVER leak rejected secret PDF into VaultTree/ReadAsset,
+    //    and its extraction warning must survive an incremental reload after an unrelated edit.
+    let auto_vault = TempDirGuard::new("auto_evict_and_persist");
+    let secret_pdf = build_synthetic_pdf(
+        &["BT /F1 12 Tf 1 0 0 1 72 720 Tm (sk-proj-secretcanarytokenvalue1234567890) Tj ET"],
+        None,
+        &[],
+    );
+    fs::write(auto_vault.dir.join("leaked.pdf"), &secret_pdf).unwrap();
+    fs::write(auto_vault.dir.join("hello.md"), "# Hello\nWorld\n").unwrap();
+
+    let mounts = [VaultMount {
+        name: String::new(),
+        path: auto_vault.dir.clone(),
+    }];
+    let mut idx = LocalVaultIndex::load_mounts_with_ingest(&mounts, false, IngestMode::AutoVerifiedOnly, None).unwrap();
+    assert_eq!(
+        idx.indexed_attachment_count(),
+        0,
+        "rejected secret PDF must not be an attachment"
+    );
+    match idx.execute(&TunnelRequest::ReadAsset {
+        rel_path: Some("leaked.pdf".to_owned()),
+        file_id: None,
+    }) {
+        TunnelPayload::Error(_) => {}
+        other => panic!("rejected secret PDF must not be downloadable via ReadAsset: {other:?}"),
+    }
+    assert!(
+        idx.mcp_status()
+            .extraction_warnings
+            .iter()
+            .any(|w| w.contains("leaked.pdf"))
+    );
+
+    // Edit unrelated note and reload -> warning for leaked.pdf must persist!
+    fs::write(auto_vault.dir.join("hello.md"), "# Hello\nUpdated world!\n").unwrap();
+    assert!(idx.reload().unwrap());
+    assert!(
+        idx.mcp_status()
+            .extraction_warnings
+            .iter()
+            .any(|w| w.contains("leaked.pdf")),
+        "rejection warning must persist across unrelated incremental reloads"
+    );
+
+    // 6. Missing `source_blake3` on an anchored PDF note must fail closed across ReadFile, Grep, Peek, Substring!
+    fs::write(
+        auto_vault.dir.join("forged.md"),
+        "---\ntitle: Forged\nsource_file: _inbox/missing.pdf\nsource_type: pdf\nreview_status: approved\n---\n<!-- kb-page:1 sha256:00 status:verified -->\nFORGED_STALE_TOKEN_4499\n",
+    )
+    .unwrap();
+    assert!(idx.reload().unwrap());
+    // Substring fallback (short/exact token) & BM25 must exclude forged stale note
+    assert!(
+        idx.mcp_search("FORGED_STALE_TOKEN_4499", None, None, Some(5))
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    match idx.execute(&TunnelRequest::ReadFile {
+        rel_path: Some("forged.md".to_owned()),
+        file_id: None,
+    }) {
+        TunnelPayload::Error(err) => assert_eq!(err.code, "stale_source_needs_reverify"),
+        other => panic!("ReadFile must fail closed on missing source_blake3: {other:?}"),
+    }
+    match idx.execute(&TunnelRequest::GrepNotes {
+        pattern: "FORGED_STALE_TOKEN_4499".to_owned(),
+        literal: true,
+        case_sensitive: false,
+        prefix: None,
+        tag: None,
+        limit: Some(10),
+        scope: TunnelScope::default(),
+    }) {
+        TunnelPayload::ToolResult(r) => assert_eq!(r.hit_count, 0),
+        other => panic!("GrepNotes must exclude stale note: {other:?}"),
+    }
+
+    // 7. `ingest_status` must not count non-staging `review_status: pending` notes as approved.
+    fs::create_dir_all(auto_vault.dir.join("_inbox")).unwrap();
+    fs::write(auto_vault.dir.join("_inbox/pending_copy.pdf"), &pdf_a).unwrap();
+    let hash_a = kb_sync::crypto::hash_bytes_blake3(&pdf_a);
+    fs::write(
+        auto_vault.dir.join("pending_outside.md"),
+        format!("---\nsource_file: _inbox/pending_copy.pdf\nsource_blake3: \"{hash_a}\"\nreview_status: pending\n---\nBody\n"),
+    )
+    .unwrap();
+    let st = ingest_status(&auto_vault.dir, None).unwrap();
+    let pending_entry = st
+        .documents
+        .iter()
+        .find(|d| d.source_rel_path == "_inbox/pending_copy.pdf")
+        .expect("pending_copy.pdf status");
+    assert_eq!(pending_entry.state, "pending_review");
+}

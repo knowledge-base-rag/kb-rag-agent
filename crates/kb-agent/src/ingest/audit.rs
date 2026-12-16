@@ -647,23 +647,19 @@ fn extract_quoted_attr(attrs: &str, key: &str) -> Option<String> {
 }
 
 fn extract_token_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
-    // Avoid matching `key` inside a quoted heading attribute by scanning outside quotes.
-    let bytes = attrs.as_bytes();
+    // Avoid matching `key` inside a quoted heading attribute by iterating char boundaries outside quotes.
     let mut in_quotes = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
+    for (byte_idx, ch) in attrs.char_indices() {
+        if ch == '"' {
             in_quotes = !in_quotes;
-            i += 1;
             continue;
         }
-        if !in_quotes && attrs[i..].starts_with(key) {
-            let after = &attrs[i + key.len()..];
+        if !in_quotes && attrs[byte_idx..].starts_with(key) {
+            let after = &attrs[byte_idx + key.len()..];
             let end = after.find(char::is_whitespace).unwrap_or(after.len());
             let token = after[..end].trim();
             return (!token.is_empty()).then_some(token);
         }
-        i += 1;
     }
     None
 }

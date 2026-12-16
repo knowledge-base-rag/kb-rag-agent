@@ -198,7 +198,7 @@ fn extract_pdf_inner(
             if span.provenance == Some(MappingProvenance::Fallback) {
                 fallback_char_count += char_count;
             }
-            if span.font_size > 0.0 && span.font_size < MIN_VISIBLE_FONT_SIZE_PT {
+            if span.font_size >= 0.0 && span.font_size < MIN_VISIBLE_FONT_SIZE_PT {
                 micro_or_offpage_hidden = true;
             }
             if let Some((min_x, min_y, max_x, max_y)) = page_box {
@@ -454,6 +454,10 @@ fn scan_pdf_content_stream(stream: &[u8]) -> ContentStreamScan {
     let mut prev_num: Option<f32> = None;
     let mut render_mode: i32 = 0;
     let mut current_font_size: Option<f32> = None;
+    // Track PDF graphics state stack (`q` / `Q`) since `Tr` and `Tf` persist across `BT`/`ET`
+    // per ISO 32000-1 §9.3.1.
+    let mut gstate_stack: Vec<(i32, Option<f32>)> = Vec::new();
+    const MAX_GSTATE_DEPTH: usize = 64;
 
     while i < len {
         let b = stream[i];
@@ -530,7 +534,7 @@ fn scan_pdf_content_stream(stream: &[u8]) -> ContentStreamScan {
             if matches!(render_mode, 3 | 7) {
                 scan.has_invisible_text_tr = true;
             }
-            if current_font_size.is_some_and(|sz| sz > 0.0 && sz < MIN_VISIBLE_FONT_SIZE_PT) {
+            if current_font_size.is_some_and(|sz| (0.0..MIN_VISIBLE_FONT_SIZE_PT).contains(&sz)) {
                 scan.has_micro_font_text = true;
             }
             i += 1;
@@ -551,6 +555,17 @@ fn scan_pdf_content_stream(stream: &[u8]) -> ContentStreamScan {
                 prev_num = Some(n);
             } else {
                 match tok_str {
+                    "q" => {
+                        if gstate_stack.len() < MAX_GSTATE_DEPTH {
+                            gstate_stack.push((render_mode, current_font_size));
+                        }
+                    }
+                    "Q" => {
+                        if let Some((saved_tr, saved_tf)) = gstate_stack.pop() {
+                            render_mode = saved_tr;
+                            current_font_size = saved_tf;
+                        }
+                    }
                     "Tr" => {
                         if let Some(mode) = prev_num {
                             render_mode = mode.round() as i32;
@@ -561,14 +576,11 @@ fn scan_pdf_content_stream(stream: &[u8]) -> ContentStreamScan {
                             current_font_size = Some(sz.abs());
                         }
                     }
-                    "BT" | "ET" => {
-                        render_mode = 0;
-                    }
                     "Tj" | "TJ" => {
                         if matches!(render_mode, 3 | 7) {
                             scan.has_invisible_text_tr = true;
                         }
-                        if current_font_size.is_some_and(|sz| sz > 0.0 && sz < MIN_VISIBLE_FONT_SIZE_PT) {
+                        if current_font_size.is_some_and(|sz| (0.0..MIN_VISIBLE_FONT_SIZE_PT).contains(&sz)) {
                             scan.has_micro_font_text = true;
                         }
                     }

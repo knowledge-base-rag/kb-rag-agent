@@ -44,7 +44,7 @@ use crate::ingest::audit::PageTrustStatus;
 use crate::ingest::cache::IngestDiskCache;
 use crate::ingest::{
     collect_note_extraction_warnings, extract_or_load_cached_auto_verified, is_ingestable_doc_path,
-    is_non_factual_ingest_line, resolve_source_locator, verify_source_freshness,
+    is_non_factual_ingest_line, requires_source_freshness_check, resolve_source_locator, verify_source_freshness,
 };
 use crate::query::{
     DateBoundKind, compare_optional_fm_sort, extract_note_date_ts, format_compact_frontmatter, lookup_frontmatter_key,
@@ -226,16 +226,8 @@ impl IndexedNote {
         let title_norm = normalize_t2s(&parsed.title);
         let aliases_norm = parsed.aliases.iter().map(|a| normalize_t2s(a)).collect();
         let status_multiplier = compute_status_ranking_multiplier(&parsed.frontmatter_json);
-        let has_source_provenance = parsed
-            .frontmatter_json
-            .get("source_file")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-            && parsed
-                .frontmatter_json
-                .get("source_blake3")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
+        let has_source_provenance =
+            requires_source_freshness_check(&parsed.frontmatter_json, &parsed.normalized_markdown);
         let note_parse_warnings = parsed
             .warnings
             .iter()
@@ -1146,7 +1138,7 @@ pub struct LocalVaultIndex {
     vector_index: VectorIndex,
     ingest_mode: IngestMode,
     ingest_cache_dir: Option<PathBuf>,
-    ingest_extraction_warnings: Vec<String>,
+    ingest_extraction_warnings: BTreeMap<String, String>,
 }
 
 impl LocalVaultIndex {
@@ -1215,7 +1207,7 @@ impl LocalVaultIndex {
             vector_index: VectorIndex::default(),
             ingest_mode,
             ingest_cache_dir,
-            ingest_extraction_warnings: Vec::new(),
+            ingest_extraction_warnings: BTreeMap::new(),
         };
 
         index.reload_inner()?;
@@ -1418,7 +1410,6 @@ impl LocalVaultIndex {
         self.mount_error = None;
         self.last_scan_started_at = Some(delta.scan_started_at);
         self.scan_warnings = delta.scan_warnings;
-        self.ingest_extraction_warnings = delta.ingest_extraction_warnings;
         self.staged_note_count = delta.staged_note_count;
         self.excluded_secret_count = delta.excluded_secret_count;
 
@@ -1465,13 +1456,15 @@ impl LocalVaultIndex {
 
         // 1. Remove deleted / newly ignored paths.
         for rel_path in delta.removed_paths {
+            self.ingest_extraction_warnings.remove(&rel_path);
             Arc::make_mut(&mut self.scan_cache).remove(&rel_path);
             if self.evict_live_file(&rel_path, bulk_bm25) {
                 files_deleted = files_deleted.saturating_add(1);
             }
         }
 
-        // 1b. Apply frontmatter-excluded notes (`review_status: pending|rejected` or `kb_rag_exclude: true`).
+        // 1b. Apply frontmatter-excluded notes (`review_status: pending|rejected` or `kb_rag_exclude: true`)
+        //     and rejected/abstained auto-ingest binary documents so they never leak into `VaultTree` or `ReadAsset`.
         for (rel_path, cached_meta) in delta.excluded_notes {
             Arc::make_mut(&mut self.scan_cache).insert(rel_path.clone(), cached_meta);
             if self.evict_live_file(&rel_path, bulk_bm25) {
@@ -1479,9 +1472,15 @@ impl LocalVaultIndex {
             }
         }
 
+        // Merge incremental auto-ingest warnings (clearing entries for newly verified notes).
+        for (rel_path, warning) in delta.ingest_extraction_warnings {
+            self.ingest_extraction_warnings.insert(rel_path, warning);
+        }
+
         // 2. Apply added or edited Markdown notes (and auto-verified-only virtual PDF/DOCX notes).
         for (new_note, stamp) in delta.updated_notes {
             let rel_path = new_note.rel_path.clone();
+            self.ingest_extraction_warnings.remove(&rel_path);
             let cache_kind = if new_note.is_virtual_ingested {
                 FileKind::Attachment
             } else {
@@ -2135,7 +2134,8 @@ impl LocalVaultIndex {
         let mut canonical_for_overlap: Vec<VaultMount> = Vec::with_capacity(validated_mounts.len());
         let mut all_files: Vec<(usize, crate::scanner::IndexedScanEntry)> = Vec::with_capacity(prev_cache.len());
         let mut all_warnings: Vec<String> = Vec::new();
-        let mut ingest_extraction_warnings: Vec<String> = Vec::new();
+        let mut ingest_extraction_warnings: BTreeMap<String, String> = BTreeMap::new();
+        let mut rejected_auto_ingest_paths: HashSet<String> = HashSet::new();
         let mut total_staging_dir_note_count: u64 = 0;
         let mut total_excluded_secret_count: u64 = 0;
 
@@ -2188,14 +2188,22 @@ impl LocalVaultIndex {
                             let reason = extracted
                                 .rejection_reason
                                 .unwrap_or_else(|| "rejected by zero-trust ingestion policy".to_owned());
-                            ingest_extraction_warnings.push(format!("{}: rejected ({reason})", entry.rel_path));
+                            ingest_extraction_warnings.insert(
+                                entry.rel_path.clone(),
+                                format!("{}: rejected ({reason})", entry.rel_path),
+                            );
+                            rejected_auto_ingest_paths.insert(entry.rel_path.clone());
                         } else if extracted.verified_units.is_empty() {
                             let flags: Vec<&str> = extracted.document_flags.iter().map(|f| f.as_str()).collect();
-                            ingest_extraction_warnings.push(format!(
-                                "{}: abstained (zero verified pages/sections; flags={})",
-                                entry.rel_path,
-                                flags.join(",")
-                            ));
+                            ingest_extraction_warnings.insert(
+                                entry.rel_path.clone(),
+                                format!(
+                                    "{}: abstained (zero verified pages/sections; flags={})",
+                                    entry.rel_path,
+                                    flags.join(",")
+                                ),
+                            );
+                            rejected_auto_ingest_paths.insert(entry.rel_path.clone());
                         } else {
                             let parsed = parse_markdown(&entry.rel_path, &extracted.rendered_markdown);
                             let file_id = stable_file_id(&entry.rel_path);
@@ -2353,6 +2361,29 @@ impl LocalVaultIndex {
                         if let Some(virtual_note) = parsed_notes_by_path.remove(&rel_path) {
                             paths_changed = true;
                             updated_notes.push((virtual_note, scanned.stamp));
+                        } else if rejected_auto_ingest_paths.remove(&rel_path) {
+                            // Never fall through to live `updated_attachments` (which would expose secret/XXE/
+                            // oversized docs in `VaultTree` and `ReadAsset`). Evict and cache as Excluded!
+                            if prev_was_live {
+                                paths_changed = true;
+                            }
+                            let mime_type = scanned
+                                .entry
+                                .mime_type
+                                .unwrap_or_else(|| "application/octet-stream".to_owned());
+                            excluded_notes.push((
+                                rel_path,
+                                CachedScanMeta {
+                                    file_kind: FileKind::Attachment,
+                                    abs_path: scanned.abs_path,
+                                    size_bytes: scanned.entry.size_bytes,
+                                    remote_mtime: scanned.entry.remote_mtime,
+                                    content_hash: scanned.entry.content_hash,
+                                    mime_type,
+                                    stamp: scanned.stamp,
+                                    frontmatter_gate: FrontmatterGate::Excluded,
+                                },
+                            ));
                         } else {
                             if !prev_was_live || prev_entry.is_some_and(|p| p.file_kind != FileKind::Attachment) {
                                 paths_changed = true;
@@ -2734,11 +2765,16 @@ impl LocalVaultIndex {
         let Some(mount) = self.mounts.get(note.mount_idx) else {
             return Err("stale_source_needs_reverify: note mount unavailable".to_owned());
         };
-        verify_source_freshness(&mount.canonical_root, &mount.ignore_rules, &note.frontmatter)
+        verify_source_freshness(
+            &mount.canonical_root,
+            &mount.ignore_rules,
+            &note.frontmatter,
+            &note.content,
+        )
     }
 
     fn collect_all_extraction_warnings(&self) -> Vec<String> {
-        let mut warnings = self.ingest_extraction_warnings.clone();
+        let mut warnings: Vec<String> = self.ingest_extraction_warnings.values().cloned().collect();
         for (_, note) in self.live_notes_in_order() {
             if let Err(stale_msg) = self.verify_note_source_freshness(note) {
                 warnings.push(format!("{}: {stale_msg}", note.rel_path));
@@ -2790,7 +2826,7 @@ impl LocalVaultIndex {
             let Some(note) = slot.as_ref() else {
                 continue;
             };
-            if !matches_filter(note) || self.verify_note_source_freshness(note).is_err() {
+            if !matches_filter(note) {
                 continue;
             }
 
@@ -2815,6 +2851,10 @@ impl LocalVaultIndex {
             }
 
             if score > 0.0 {
+                // Only run cryptographic freshness verification on matched provenance-bearing candidates.
+                if self.verify_note_source_freshness(note).is_err() {
+                    continue;
+                }
                 let coverage = if total_query_idf > 0.0 {
                     (matched_idf / total_query_idf).clamp(0.0, 1.0)
                 } else {
@@ -2877,19 +2917,29 @@ impl LocalVaultIndex {
             }
 
             if !best_by_slot.is_empty() {
-                semantic_candidates = best_by_slot.into_iter().collect();
-                semantic_candidates.sort_by(|a, b| {
-                    b.1.cosine
-                        .partial_cmp(&a.1.cosine)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| self.note_at(a.0).rel_path.cmp(&self.note_at(b.0).rel_path))
-                });
-                let top_cos = semantic_candidates[0].1.cosine;
-                let gap_floor = (top_cos - SEMANTIC_RELATIVE_GAP).max(floor);
-                semantic_candidates.retain(|(_, m)| m.cosine >= gap_floor);
-                let sem_cap = (limit * 3).clamp(24, SEMANTIC_MAX_CANDIDATE_NOTES);
-                if semantic_candidates.len() > sem_cap {
-                    semantic_candidates.truncate(sem_cap);
+                semantic_candidates = best_by_slot
+                    .into_iter()
+                    .filter(|(slot, _)| {
+                        self.notes
+                            .get(*slot)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|n| self.verify_note_source_freshness(n).is_ok())
+                    })
+                    .collect();
+                if !semantic_candidates.is_empty() {
+                    semantic_candidates.sort_by(|a, b| {
+                        b.1.cosine
+                            .partial_cmp(&a.1.cosine)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| self.note_at(a.0).rel_path.cmp(&self.note_at(b.0).rel_path))
+                    });
+                    let top_cos = semantic_candidates[0].1.cosine;
+                    let gap_floor = (top_cos - SEMANTIC_RELATIVE_GAP).max(floor);
+                    semantic_candidates.retain(|(_, m)| m.cosine >= gap_floor);
+                    let sem_cap = (limit * 3).clamp(24, SEMANTIC_MAX_CANDIDATE_NOTES);
+                    if semantic_candidates.len() > sem_cap {
+                        semantic_candidates.truncate(sem_cap);
+                    }
                 }
             }
         }
@@ -2951,7 +3001,7 @@ impl LocalVaultIndex {
                 }
                 let title_hit = note.title_norm.contains(&query_norm);
                 let body_hit = !title_hit && normalize_t2s(note.body_for_search()).contains(&query_norm);
-                if title_hit || body_hit {
+                if (title_hit || body_hit) && self.verify_note_source_freshness(note).is_ok() {
                     let mut score = if title_hit { 6.0 } else { 1.0 };
                     if !asks_for_historical {
                         score *= note.status_multiplier;
@@ -3859,6 +3909,9 @@ impl LocalVaultIndex {
                     let err_code = if code == "excluded_path" { "not_found" } else { code };
                     return TunnelPayload::Error(TunnelErrorPayload::new(err_code, msg));
                 }
+                if let Err(stale_msg) = self.verify_note_source_freshness(note) {
+                    return TunnelPayload::Error(TunnelErrorPayload::new("stale_source_needs_reverify", stale_msg));
+                }
 
                 let headings = note
                     .outline
@@ -4506,7 +4559,7 @@ impl LocalVaultIndex {
                         return false;
                     }
                 }
-                true
+                self.verify_note_source_freshness(n).is_ok()
             })
             .collect();
 
@@ -4740,7 +4793,8 @@ impl LocalVaultIndex {
                     let allowed = Self::matches_scope(note, scope, None, None)
                         && self
                             .verify_live_target(note.mount_idx, &note.rel_path, &note.abs_path)
-                            .is_ok();
+                            .is_ok()
+                        && self.verify_note_source_freshness(note).is_ok();
                     allowed.then_some(note)
                 }
                 _ => None,
@@ -5079,6 +5133,7 @@ impl LocalVaultIndex {
                     let note = self.note_at(slot);
                     self.verify_live_target(note.mount_idx, &note.rel_path, &note.abs_path)
                         .is_ok()
+                        && self.verify_note_source_freshness(note).is_ok()
                 })
             })
             .collect();
@@ -5478,7 +5533,7 @@ struct ReloadDelta {
     vault_fingerprint: String,
     scan_started_at: SystemTime,
     scan_warnings: Vec<String>,
-    ingest_extraction_warnings: Vec<String>,
+    ingest_extraction_warnings: BTreeMap<String, String>,
     updated_notes: Vec<(IndexedNote, FileStamp)>,
     excluded_notes: Vec<(String, CachedScanMeta)>,
     updated_attachments: Vec<(IndexedAttachment, FileStamp)>,

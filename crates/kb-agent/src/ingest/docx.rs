@@ -706,6 +706,21 @@ struct ParsedDocumentXml {
     hidden_text_stripped_count: usize,
 }
 
+#[derive(Debug, Default)]
+struct ParagraphState {
+    in_ppr: bool,
+    in_num_pr: bool,
+    heading_level: Option<u8>,
+    ilvl: Option<u8>,
+    num_id: Option<String>,
+    text: String,
+    hidden_stripped: usize,
+    in_run: bool,
+    in_rpr: bool,
+    run_hidden: bool,
+    in_text_elem: bool,
+}
+
 fn parse_document_xml(
     xml: &str,
     style_headings: &HashMap<String, u8>,
@@ -720,21 +735,9 @@ fn parse_document_xml(
     // Track tracked-deletion skipping depth (`w:del`, `w:delText`, `w:moveFrom`)
     let mut skip_deleted_depth = 0usize;
 
-    // Paragraph state
-    let mut in_paragraph = false;
-    let mut in_ppr = false;
-    let mut in_num_pr = false;
-    let mut para_heading_level: Option<u8> = None;
-    let mut para_ilvl: Option<u8> = None;
-    let mut para_num_id: Option<String> = None;
-    let mut para_text = String::new();
-    let mut para_hidden_stripped = 0usize;
-
-    // Run state
-    let mut in_run = false;
-    let mut in_rpr = false;
-    let mut run_hidden = false;
-    let mut in_text_elem = false;
+    // Stack of nested `<w:p>` states so inline drawings / text boxes (`<w:txbxContent><w:p>`)
+    // never clear or truncate the enclosing outer paragraph.
+    let mut para_stack: Vec<ParagraphState> = Vec::new();
 
     // Table state (supports top-level tables; nested tables flatten into cell text)
     let mut table_depth = 0usize;
@@ -780,66 +783,101 @@ fn parse_document_xml(
                         cur_cell_paras.clear();
                     }
                     b"p" => {
-                        in_paragraph = true;
-                        in_ppr = false;
-                        in_num_pr = false;
-                        para_heading_level = None;
-                        para_ilvl = None;
-                        para_num_id = None;
-                        para_text.clear();
-                        para_hidden_stripped = 0;
+                        para_stack.push(ParagraphState::default());
                     }
-                    b"pPr" if in_paragraph => {
-                        in_ppr = true;
+                    b"pPr" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.in_ppr = true;
+                        }
                     }
-                    b"numPr" if in_ppr => {
-                        in_num_pr = true;
+                    b"numPr" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_ppr
+                        {
+                            p.in_num_pr = true;
+                        }
                     }
-                    b"pStyle" if in_ppr => {
-                        if let Some(val) = get_attr_value(e, b"val") {
-                            para_heading_level = style_headings
+                    b"pStyle" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_ppr
+                            && let Some(val) = get_attr_value(e, b"val")
+                        {
+                            p.heading_level = style_headings
                                 .get(&val)
                                 .copied()
                                 .or_else(|| heading_level_from_style_id(&val));
                         }
                     }
-                    b"outlineLvl" if in_ppr && para_heading_level.is_none() => {
-                        if let Some(val) = get_attr_value(e, b"val")
+                    b"outlineLvl" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_ppr
+                            && p.heading_level.is_none()
+                            && let Some(val) = get_attr_value(e, b"val")
                             && let Ok(n) = val.trim().parse::<u8>()
                             && n < 6
                         {
-                            para_heading_level = Some(n + 1);
+                            p.heading_level = Some(n + 1);
                         }
                     }
-                    b"ilvl" if in_num_pr => {
-                        if let Some(val) = get_attr_value(e, b"val") {
-                            para_ilvl = val.trim().parse::<u8>().ok();
+                    b"ilvl" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_num_pr
+                            && let Some(val) = get_attr_value(e, b"val")
+                        {
+                            p.ilvl = val.trim().parse::<u8>().ok();
                         }
                     }
-                    b"numId" if in_num_pr => {
-                        para_num_id = get_attr_value(e, b"val");
-                    }
-                    b"r" if in_paragraph => {
-                        in_run = true;
-                        in_rpr = false;
-                        run_hidden = false;
-                    }
-                    b"rPr" if in_run => {
-                        in_rpr = true;
-                    }
-                    b"vanish" | b"webHidden" if in_rpr => {
-                        if is_ooxml_bool_enabled(e) {
-                            run_hidden = true;
+                    b"numId" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_num_pr
+                        {
+                            p.num_id = get_attr_value(e, b"val");
                         }
                     }
-                    b"t" if in_run => {
-                        in_text_elem = true;
+                    b"r" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.in_run = true;
+                            p.in_rpr = false;
+                            p.run_hidden = false;
+                        }
                     }
-                    b"tab" if in_run && !run_hidden => {
-                        para_text.push(' ');
+                    b"rPr" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_run
+                        {
+                            p.in_rpr = true;
+                        }
                     }
-                    b"br" | b"cr" if in_run && !run_hidden => {
-                        para_text.push('\n');
+                    b"vanish" | b"webHidden" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_rpr
+                            && is_ooxml_bool_enabled(e)
+                        {
+                            p.run_hidden = true;
+                        }
+                    }
+                    b"t" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_run
+                        {
+                            p.in_text_elem = true;
+                        }
+                    }
+                    b"tab" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_run
+                            && !p.run_hidden
+                        {
+                            p.text.push(' ');
+                        }
+                    }
+                    b"br" | b"cr" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_run
+                            && !p.run_hidden
+                        {
+                            p.text.push('\n');
+                        }
                     }
                     _ => {}
                 }
@@ -851,76 +889,120 @@ fn parse_document_xml(
                 let qname = e.name();
                 let name = local_name(qname.as_ref());
                 match name {
-                    b"pStyle" if in_ppr => {
-                        if let Some(val) = get_attr_value(e, b"val") {
-                            para_heading_level = style_headings
+                    b"pStyle" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_ppr
+                            && let Some(val) = get_attr_value(e, b"val")
+                        {
+                            p.heading_level = style_headings
                                 .get(&val)
                                 .copied()
                                 .or_else(|| heading_level_from_style_id(&val));
                         }
                     }
-                    b"outlineLvl" if in_ppr && para_heading_level.is_none() => {
-                        if let Some(val) = get_attr_value(e, b"val")
+                    b"outlineLvl" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_ppr
+                            && p.heading_level.is_none()
+                            && let Some(val) = get_attr_value(e, b"val")
                             && let Ok(n) = val.trim().parse::<u8>()
                             && n < 6
                         {
-                            para_heading_level = Some(n + 1);
+                            p.heading_level = Some(n + 1);
                         }
                     }
-                    b"ilvl" if in_num_pr => {
-                        if let Some(val) = get_attr_value(e, b"val") {
-                            para_ilvl = val.trim().parse::<u8>().ok();
+                    b"ilvl" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_num_pr
+                            && let Some(val) = get_attr_value(e, b"val")
+                        {
+                            p.ilvl = val.trim().parse::<u8>().ok();
                         }
                     }
-                    b"numId" if in_num_pr => {
-                        para_num_id = get_attr_value(e, b"val");
-                    }
-                    b"vanish" | b"webHidden" if in_rpr => {
-                        if is_ooxml_bool_enabled(e) {
-                            run_hidden = true;
+                    b"numId" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_num_pr
+                        {
+                            p.num_id = get_attr_value(e, b"val");
                         }
                     }
-                    b"tab" if in_run && !run_hidden => {
-                        para_text.push(' ');
+                    b"vanish" | b"webHidden" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_rpr
+                            && is_ooxml_bool_enabled(e)
+                        {
+                            p.run_hidden = true;
+                        }
                     }
-                    b"br" | b"cr" if in_run && !run_hidden => {
-                        para_text.push('\n');
+                    b"tab" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_run
+                            && !p.run_hidden
+                        {
+                            p.text.push(' ');
+                        }
+                    }
+                    b"br" | b"cr" => {
+                        if let Some(p) = para_stack.last_mut()
+                            && p.in_run
+                            && !p.run_hidden
+                        {
+                            p.text.push('\n');
+                        }
                     }
                     _ => {}
                 }
             }
             Ok(Event::Text(ref t)) => {
-                if skip_deleted_depth > 0 || !in_text_elem {
+                if skip_deleted_depth > 0 {
+                    continue;
+                }
+                let Some(p) = para_stack.last_mut() else {
+                    continue;
+                };
+                if !p.in_text_elem {
                     continue;
                 }
                 let decoded = t.xml10_content();
                 all_raw_text.push_str(&decoded);
-                if run_hidden {
+                if p.run_hidden {
                     if !decoded.trim().is_empty() {
-                        para_hidden_stripped += 1;
+                        p.hidden_stripped += 1;
                         total_hidden_stripped += 1;
                     }
                 } else {
-                    para_text.push_str(&decoded);
+                    p.text.push_str(&decoded);
                 }
             }
             Ok(Event::CData(ref c)) => {
-                if skip_deleted_depth > 0 || !in_text_elem {
+                if skip_deleted_depth > 0 {
+                    continue;
+                }
+                let Some(p) = para_stack.last_mut() else {
+                    continue;
+                };
+                if !p.in_text_elem {
                     continue;
                 }
                 let decoded = c.xml10_content();
                 all_raw_text.push_str(&decoded);
-                if run_hidden {
+                if p.run_hidden {
                     if !decoded.trim().is_empty() {
-                        para_hidden_stripped += 1;
+                        p.hidden_stripped += 1;
                         total_hidden_stripped += 1;
                     }
                 } else {
-                    para_text.push_str(&decoded);
+                    p.text.push_str(&decoded);
                 }
             }
             Ok(Event::GeneralRef(ref r)) => {
-                if skip_deleted_depth > 0 || !in_text_elem {
+                if skip_deleted_depth > 0 {
+                    continue;
+                }
+                let Some(p) = para_stack.last_mut() else {
+                    continue;
+                };
+                if !p.in_text_elem {
                     continue;
                 }
                 let resolved = if r.is_char_ref() {
@@ -937,13 +1019,13 @@ fn parse_document_xml(
                 };
                 if let Some(s) = resolved {
                     all_raw_text.push_str(&s);
-                    if run_hidden {
+                    if p.run_hidden {
                         if !s.trim().is_empty() {
-                            para_hidden_stripped += 1;
+                            p.hidden_stripped += 1;
                             total_hidden_stripped += 1;
                         }
                     } else {
-                        para_text.push_str(&s);
+                        p.text.push_str(&s);
                     }
                 }
             }
@@ -959,68 +1041,93 @@ fn parse_document_xml(
                 }
 
                 match name {
-                    b"t" => in_text_elem = false,
-                    b"rPr" => in_rpr = false,
+                    b"t" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.in_text_elem = false;
+                        }
+                    }
+                    b"rPr" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.in_rpr = false;
+                        }
+                    }
                     b"r" => {
-                        in_run = false;
-                        in_rpr = false;
-                        run_hidden = false;
-                        in_text_elem = false;
+                        if let Some(p) = para_stack.last_mut() {
+                            p.in_run = false;
+                            p.in_rpr = false;
+                            p.run_hidden = false;
+                            p.in_text_elem = false;
+                        }
                     }
-                    b"numPr" => in_num_pr = false,
+                    b"numPr" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.in_num_pr = false;
+                        }
+                    }
                     b"pPr" => {
-                        in_ppr = false;
-                        in_num_pr = false;
+                        if let Some(p) = para_stack.last_mut() {
+                            p.in_ppr = false;
+                            p.in_num_pr = false;
+                        }
                     }
-                    b"p" if in_paragraph => {
-                        let cleaned = para_text.trim().to_owned();
-                        if table_depth >= 1 {
-                            cur_table_hidden += para_hidden_stripped;
-                            if !cleaned.is_empty() {
-                                cur_cell_paras.push(cleaned);
-                            }
-                        } else if !cleaned.is_empty() {
-                            if let Some(level) = para_heading_level {
-                                blocks.push(DocxBlock::Heading {
-                                    level: level.clamp(1, 6),
-                                    text: cleaned.replace('\n', " "),
-                                    hidden_stripped: para_hidden_stripped,
-                                });
-                            } else {
-                                let list_prefix = if let Some(ref nid) = para_num_id {
-                                    let lvl = para_ilvl.unwrap_or(0).min(4);
-                                    let indent = "  ".repeat(lvl as usize);
-                                    let is_ordered = ordered_nums.get(nid).copied().unwrap_or(false);
-                                    if is_ordered {
-                                        let counter = ordered_counters.entry((nid.clone(), lvl)).or_insert(0);
-                                        *counter += 1;
-                                        Some(format!("{indent}{counter}. "))
-                                    } else {
-                                        Some(format!("{indent}- "))
+                    b"p" => {
+                        if let Some(finished) = para_stack.pop() {
+                            let cleaned = finished.text.trim().to_owned();
+                            if let Some(parent) = para_stack.last_mut() {
+                                // Nested paragraph (e.g. inside `<w:txbxContent>`): propagate hidden
+                                // count and append visible text separated cleanly without clobbering parent.
+                                parent.hidden_stripped += finished.hidden_stripped;
+                                if !cleaned.is_empty() {
+                                    if !parent.text.is_empty() && !parent.text.ends_with([' ', '\n']) {
+                                        parent.text.push(' ');
                                     }
+                                    parent.text.push_str(&cleaned);
+                                }
+                            } else if table_depth >= 1 {
+                                cur_table_hidden += finished.hidden_stripped;
+                                if !cleaned.is_empty() {
+                                    cur_cell_paras.push(cleaned);
+                                }
+                            } else if !cleaned.is_empty() {
+                                if let Some(level) = finished.heading_level {
+                                    blocks.push(DocxBlock::Heading {
+                                        level: level.clamp(1, 6),
+                                        text: cleaned.replace('\n', " "),
+                                        hidden_stripped: finished.hidden_stripped,
+                                    });
                                 } else {
-                                    None
-                                };
-                                blocks.push(DocxBlock::Paragraph {
-                                    text: cleaned,
-                                    list_prefix,
-                                    hidden_stripped: para_hidden_stripped,
-                                });
-                            }
-                        } else if para_hidden_stripped > 0 {
-                            // Even if an entire paragraph was hidden text, preserve hidden counter on adjacent block or document level.
-                            if let Some(last) = blocks.last_mut() {
+                                    let list_prefix = if let Some(ref nid) = finished.num_id {
+                                        let lvl = finished.ilvl.unwrap_or(0).min(4);
+                                        let indent = "  ".repeat(lvl as usize);
+                                        let is_ordered = ordered_nums.get(nid).copied().unwrap_or(false);
+                                        if is_ordered {
+                                            let counter = ordered_counters.entry((nid.clone(), lvl)).or_insert(0);
+                                            *counter += 1;
+                                            Some(format!("{indent}{counter}. "))
+                                        } else {
+                                            Some(format!("{indent}- "))
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    blocks.push(DocxBlock::Paragraph {
+                                        text: cleaned,
+                                        list_prefix,
+                                        hidden_stripped: finished.hidden_stripped,
+                                    });
+                                }
+                            } else if finished.hidden_stripped > 0
+                                && let Some(last) = blocks.last_mut()
+                            {
                                 match last {
                                     DocxBlock::Heading { hidden_stripped, .. }
                                     | DocxBlock::Paragraph { hidden_stripped, .. }
                                     | DocxBlock::Table { hidden_stripped, .. } => {
-                                        *hidden_stripped += para_hidden_stripped;
+                                        *hidden_stripped += finished.hidden_stripped;
                                     }
                                 }
                             }
                         }
-                        in_paragraph = false;
-                        para_text.clear();
                     }
                     b"tc" if table_depth == 1 => {
                         let cell_text = cur_cell_paras

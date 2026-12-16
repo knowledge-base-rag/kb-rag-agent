@@ -3,7 +3,7 @@ pub mod cache;
 pub mod docx;
 pub mod pdf;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -214,6 +214,8 @@ pub fn ingest_vault_documents(
         outcomes: Vec::with_capacity(sources.len()),
     };
 
+    let mut used_staging_paths: HashSet<String> = HashSet::new();
+
     for (source_rel_path, abs_path) in sources {
         let doc_type = SourceDocType::from_extension(&source_rel_path).unwrap_or(SourceDocType::Pdf);
         let bytes = match read_bounded_binary_file(&abs_path) {
@@ -262,15 +264,10 @@ pub fn ingest_vault_documents(
                         &ignore_rules,
                         &source_rel_path,
                         &extracted.rendered_markdown,
+                        &mut used_staging_paths,
                     )?;
                     staging_rel_path = Some(target_rel);
                     report.staged += 1;
-                    if let Some(ref c) = disk_cache {
-                        // Also populate cache with `approved` view for fast subsequent lookups if desired?
-                        // Keep quarantine strictly isolated: only write cache in auto-verified-only mode
-                        // or store pending metadata only when requested.
-                        let _ = c;
-                    }
                 }
                 IngestMode::AutoVerifiedOnly => {
                     if let Some(ref c) = disk_cache {
@@ -368,8 +365,27 @@ pub fn ingest_status(vault_root: &Path, cache_dir: Option<&Path>) -> Result<Inge
             .map(|arr| arr.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
             .unwrap_or_default();
 
+        let review_status_fm = parsed
+            .frontmatter_json
+            .get("review_status")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let is_excluded_fm = parsed
+            .frontmatter_json
+            .get("kb_rag_exclude")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || review_status_fm.as_deref() == Some("rejected");
+        let is_pending_fm = review_status_fm.as_deref() == Some("pending");
+
         if is_in_staging {
             staged_by_source.insert(src_norm, (rel_norm, fm_blake3, risk_flags));
+        } else if is_excluded_fm {
+            // Excluded via frontmatter (`kb_rag_exclude: true` or `review_status: rejected`) — never count as approved.
+        } else if is_pending_fm {
+            staged_by_source
+                .entry(src_norm)
+                .or_insert((rel_norm, fm_blake3, risk_flags));
         } else {
             approved_by_source.insert(src_norm, (rel_norm, fm_blake3, risk_flags));
         }
@@ -568,7 +584,7 @@ pub fn approve_staging_draft(
     }
 
     // Cryptographic stale-source check against the original file on disk.
-    if let Err(err) = verify_source_freshness(&canonical_root, &ignore_rules, &parsed.frontmatter_json) {
+    if let Err(err) = verify_source_freshness(&canonical_root, &ignore_rules, &parsed.frontmatter_json, &raw_md) {
         bail!("{err}");
     }
 
@@ -660,33 +676,62 @@ pub fn approve_staging_draft(
     })
 }
 
-/// Cryptographically verify that an ingested note's underlying `source_file` still exists inside
-/// `canonical_vault_root` and its raw BLAKE3 digest matches `source_blake3`.
+/// Returns `true` when a note carries ingested binary-document provenance metadata or embedded
+/// page/section anchors that MUST pass cryptographic `source_blake3` freshness verification.
 ///
-/// Returns `Ok(())` immediately for ordinary Markdown notes that do not carry both `source_file`
-/// and `source_blake3`. Fails closed with a `stale_source_needs_reverify` error message whenever
-/// the underlying binary document was moved, deleted, escaped via symlink, or modified on disk.
+/// Fails closed whenever any of `source_blake3`, `ingest_schema_version`, `source_type: pdf|docx`,
+/// or `<!-- kb-page:` / `<!-- kb-section:` anchors are present — preventing fail-open bypasses via
+/// omitting or blanking `source_blake3`.
+#[must_use]
+pub fn requires_source_freshness_check(frontmatter: &Value, content: &str) -> bool {
+    if frontmatter.get("source_blake3").is_some() || frontmatter.get("ingest_schema_version").is_some() {
+        return true;
+    }
+    if frontmatter
+        .get("source_type")
+        .and_then(Value::as_str)
+        .and_then(SourceDocType::parse_str)
+        .is_some()
+    {
+        return true;
+    }
+    content.contains("<!-- kb-page:") || content.contains("<!-- kb-section:")
+}
+
+/// Cryptographically verify that an ingested note's underlying `source_file` still exists inside
+/// `canonical_vault_root` and its raw BLAKE3 digest matches `source_blake3` (using bounded streaming
+/// I/O so large binary files are never buffered wholly in RAM).
+///
+/// Returns `Ok(())` immediately for ordinary Markdown notes without ingested document provenance.
+/// Fails closed with a `stale_source_needs_reverify` error whenever `source_file`/`source_blake3`
+/// is missing/blank on an ingested document, or when the underlying binary document was moved,
+/// deleted, escaped via symlink, or modified on disk.
 pub fn verify_source_freshness(
     canonical_vault_root: &Path,
     ignore_rules: &IgnoreRules,
     frontmatter: &Value,
+    content: &str,
 ) -> Result<(), String> {
-    let Some(raw_source) = frontmatter
+    if !requires_source_freshness_check(frontmatter, content) {
+        return Ok(());
+    }
+
+    let raw_source = frontmatter
         .get("source_file")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    else {
-        return Ok(());
-    };
-    let Some(expected_blake3) = frontmatter
+        .ok_or_else(|| {
+            "stale_source_needs_reverify: ingested document is missing required source_file metadata".to_owned()
+        })?;
+    let expected_blake3 = frontmatter
         .get("source_blake3")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    else {
-        return Ok(());
-    };
+        .ok_or_else(|| {
+            format!("stale_source_needs_reverify: ingested document '{raw_source}' is missing required source_blake3")
+        })?;
 
     if !is_valid_blake3_hex(expected_blake3) {
         return Err(format!(
@@ -734,10 +779,9 @@ pub fn verify_source_freshness(
         ));
     }
 
-    let bytes = read_bounded_binary_file(&safe_abs).map_err(|(_, reason)| {
-        format!("stale_source_needs_reverify: failed to read source '{norm_source}': {reason}")
+    let actual_blake3 = stream_hash_bounded_binary_file(&safe_abs).map_err(|(_, reason)| {
+        format!("stale_source_needs_reverify: failed to hash source '{norm_source}': {reason}")
     })?;
-    let actual_blake3 = hash_bytes_blake3(&bytes);
     if actual_blake3 != expected_blake3 {
         return Err(format!(
             "stale_source_needs_reverify: source document '{norm_source}' changed on disk \
@@ -880,18 +924,36 @@ fn write_ingest_staging_draft(
     ignore_rules: &IgnoreRules,
     source_rel_path: &str,
     rendered_markdown: &str,
+    used_staging_paths: &mut HashSet<String>,
 ) -> Result<String> {
     if contains_secret_material(rendered_markdown) {
         bail!("secret_content_detected: refusing to write staging draft containing secret material");
     }
 
-    // Derive deterministic staging subpath: strip leading `_inbox/` if present, replace extension with `.md`.
+    let staging_dir = canonical_root.join(STAGING_DIR_NAME);
+    ensure_local_subdir(canonical_root, &staging_dir, STAGING_DIR_NAME)?;
+    let canon_staging = clean_canonical_vault_path(
+        fs::canonicalize(&staging_dir)
+            .with_context(|| format!("failed to canonicalize '{}'", staging_dir.display()))?,
+    );
+    if !canon_staging.starts_with(canonical_root) {
+        bail!("_staging resolves outside vault root");
+    }
+
+    // Derive deterministic collision-free staging subpath: strip leading `_inbox/` if present,
+    // never overwrite `_staging/CONVERSION_PROMPT.md`, and disambiguate colliding basenames
+    // (e.g. `report.pdf` vs `report.docx`, or `_inbox/spec.pdf` vs `spec.pdf`).
     let stripped = match source_rel_path.split_once('/') {
         Some((first, rest)) if first.eq_ignore_ascii_case(INBOX_DIR_NAME) => rest,
         _ => source_rel_path,
     };
     let stem_path = Path::new(stripped);
     let stem = stem_path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+    let ext_lower = Path::new(source_rel_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "doc".to_owned());
     let sanitized_stem: String = stem
         .chars()
         .map(|c| {
@@ -903,28 +965,59 @@ fn write_ingest_staging_draft(
         })
         .collect();
     let sanitized_stem = sanitized_stem.trim().trim_end_matches('.');
-    let file_name = if sanitized_stem.is_empty() {
-        "document.md".to_owned()
+    let base_stem = if sanitized_stem.is_empty() {
+        "document"
     } else {
-        format!("{sanitized_stem}.md")
+        sanitized_stem
     };
+    let parent_prefix = stem_path.parent().and_then(|p| p.to_str()).filter(|s| !s.is_empty());
 
-    let subpath = match stem_path.parent().and_then(|p| p.to_str()).filter(|s| !s.is_empty()) {
-        Some(parent) => format!("{parent}/{file_name}"),
-        None => file_name,
-    };
-    if ignore_rules.is_credential_file(&subpath) {
-        bail!("refusing to write credential/secret staging filename '{subpath}'");
+    let path_hash_full = blake3::hash(source_rel_path.as_bytes()).to_hex().to_string();
+    let path_hash_short = &path_hash_full[..8];
+    let candidate_names = [
+        format!("{base_stem}.md"),
+        format!("{base_stem}.{ext_lower}.md"),
+        format!("{base_stem}.{ext_lower}.{path_hash_short}.md"),
+    ];
+
+    let mut chosen_subpath: Option<String> = None;
+    for fname in candidate_names {
+        let candidate = match parent_prefix {
+            Some(parent) => format!("{parent}/{fname}"),
+            None => fname,
+        };
+        if candidate.eq_ignore_ascii_case(CONVERSION_PROMPT_FILE_NAME) {
+            continue;
+        }
+        let folded = candidate.to_ascii_lowercase();
+        if used_staging_paths.contains(&folded) {
+            continue;
+        }
+        let disk_path = join_rel_path(&canon_staging, &candidate);
+        if disk_path.is_file()
+            && let Ok(existing_md) = fs::read_to_string(&disk_path)
+        {
+            let existing_parsed = parse_markdown(&candidate, &existing_md);
+            if let Some(existing_src) = existing_parsed
+                .frontmatter_json
+                .get("source_file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                && !existing_src.is_empty()
+                && existing_src != source_rel_path
+            {
+                continue;
+            }
+        }
+        used_staging_paths.insert(folded);
+        chosen_subpath = Some(candidate);
+        break;
     }
 
-    let staging_dir = canonical_root.join(STAGING_DIR_NAME);
-    ensure_local_subdir(canonical_root, &staging_dir, STAGING_DIR_NAME)?;
-    let canon_staging = clean_canonical_vault_path(
-        fs::canonicalize(&staging_dir)
-            .with_context(|| format!("failed to canonicalize '{}'", staging_dir.display()))?,
-    );
-    if !canon_staging.starts_with(canonical_root) {
-        bail!("_staging resolves outside vault root");
+    let subpath = chosen_subpath
+        .ok_or_else(|| anyhow::anyhow!("failed to allocate non-colliding staging path for '{source_rel_path}'"))?;
+    if ignore_rules.is_credential_file(&subpath) {
+        bail!("refusing to write credential/secret staging filename '{subpath}'");
     }
 
     let segments: Vec<&str> = subpath.split('/').collect();
@@ -1074,6 +1167,61 @@ fn read_bounded_binary_file(path: &Path) -> Result<Vec<u8>, (ExtractionRiskFlag,
         ));
     }
     Ok(buf)
+}
+
+/// Stream-hash a binary file with a fixed 64 KiB buffer (capped at `MAX_BINARY_DOC_BYTES`) so
+/// freshness verification never buffers large PDFs/DOCX files wholly in RAM.
+fn stream_hash_bounded_binary_file(path: &Path) -> Result<String, (ExtractionRiskFlag, String)> {
+    let meta = fs::metadata(path).map_err(|err| {
+        (
+            ExtractionRiskFlag::CorruptDocument,
+            format!("failed to stat '{}': {err}", path.display()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err((
+            ExtractionRiskFlag::CorruptDocument,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() as usize > MAX_BINARY_DOC_BYTES {
+        return Err((
+            ExtractionRiskFlag::ResourceCapExceeded,
+            format!(
+                "file size ({} bytes) exceeds cap of {MAX_BINARY_DOC_BYTES} bytes",
+                meta.len()
+            ),
+        ));
+    }
+    let mut file = fs::File::open(path).map_err(|err| {
+        (
+            ExtractionRiskFlag::CorruptDocument,
+            format!("failed to open '{}': {err}", path.display()),
+        )
+    })?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 65_536];
+    let mut total: usize = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|err| {
+            (
+                ExtractionRiskFlag::CorruptDocument,
+                format!("failed to read '{}': {err}", path.display()),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        if total > MAX_BINARY_DOC_BYTES {
+            return Err((
+                ExtractionRiskFlag::ResourceCapExceeded,
+                format!("file grew beyond {MAX_BINARY_DOC_BYTES} bytes during read"),
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn canonicalize_vault_root(vault_root: &Path) -> Result<PathBuf> {
