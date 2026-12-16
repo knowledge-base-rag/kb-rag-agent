@@ -11,19 +11,20 @@ use clap::{Parser, Subcommand};
 use kb_agent::client::{AGENT_VERSION, AgentClient};
 use kb_agent::codex_oauth::{CodexLoginOptions, run_codex_oauth_login};
 use kb_agent::config::{
-    AgentConfig, AgentEmbeddingsConfig, AgentLlmConfig, EMBEDDING_PROVIDER_PRESETS, EmbeddingPrefixMode,
+    AgentConfig, AgentEmbeddingsConfig, AgentLlmConfig, EMBEDDING_PROVIDER_PRESETS, EmbeddingPrefixMode, IngestMode,
     LLM_PROVIDER_PRESETS, OPENAI_CODEX_DEFAULT_BASE_URL, OPENAI_CODEX_DEFAULT_MODEL,
     OPENAI_CODEX_DEFAULT_REASONING_EFFORT, OPENAI_CODEX_PROVIDER_ID, VaultMount, canonical_embedding_provider_id,
     canonical_llm_provider_id, canonicalize_and_validate_mounts, clean_canonical_vault_path, default_config_path,
-    default_vector_cache_dir, embedding_provider_display_label, find_embedding_provider_preset,
-    find_llm_provider_preset, is_loopback_endpoint_url, is_openai_codex_provider, load_config, provider_display_label,
-    resolve_vault_mount_specs, save_config, validate_agent_llm_base_url, validate_agent_llm_model,
-    validate_codex_reasoning_effort,
+    default_ingest_cache_dir, default_vector_cache_dir, embedding_provider_display_label,
+    find_embedding_provider_preset, find_llm_provider_preset, is_loopback_endpoint_url, is_openai_codex_provider,
+    load_config, provider_display_label, resolve_vault_mount_specs, save_config, validate_agent_llm_base_url,
+    validate_agent_llm_model, validate_codex_reasoning_effort,
 };
 use kb_agent::embeddings::{
     EmbeddingProvider, HttpEmbeddingProvider, default_min_cosine_for_model, is_e5_model_id,
     resolve_embedding_prefix_mode,
 };
+use kb_agent::ingest::{approve_staging_draft, ingest_status, ingest_vault_documents};
 use kb_agent::llm_relay::AgentLlmRelay;
 use kb_agent::local_index::{EmbeddingRuntime, SharedVaultIndex};
 use kb_agent::mcp::run_stdio_server;
@@ -243,6 +244,9 @@ enum Commands {
         /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2`.
         #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
         vault: Vec<String>,
+        /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
+        #[arg(long, env = "KB_RAG_INGEST_MODE")]
+        ingest_mode: Option<IngestMode>,
     },
 
     /// Run continuously: maintain a fast local pure-Rust index, watch filesystem changes, and serve live tunnel RPCs.
@@ -263,6 +267,9 @@ enum Commands {
         /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2`.
         #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
         vault: Vec<String>,
+        /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
+        #[arg(long, env = "KB_RAG_INGEST_MODE")]
+        ingest_mode: Option<IngestMode>,
     },
 
     /// Check for and apply a SHA-256-verified self-update from the connected KB-RAG server.
@@ -289,6 +296,12 @@ enum Commands {
         force: bool,
     },
 
+    /// Zero-trust pure-Rust local PDF & DOCX ingestion with quarantine-by-default human review.
+    Ingest {
+        #[command(subcommand)]
+        action: IngestCommands,
+    },
+
     /// Run a local zero-retention stdio MCP JSON-RPC 2.0 server against the vault index (all logs go strictly to stderr).
     Mcp {
         /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2` (defaults to config.json).
@@ -297,6 +310,54 @@ enum Commands {
         /// Single local folder path (alias for single-root `--vault`; also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
         #[arg(long, conflicts_with = "vault")]
         path: Option<PathBuf>,
+        /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
+        #[arg(long, env = "KB_RAG_INGEST_MODE")]
+        ingest_mode: Option<IngestMode>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum IngestCommands {
+    /// Extract local `.pdf` / `.docx` files deterministically into `_staging/` (default) or the BLAKE3 ingest cache.
+    Run {
+        /// Configured mount name or local filesystem path (defaults to primary mount in config.json).
+        #[arg(long, alias = "path", env = "KB_RAG_VAULT_PATH", value_name = "NAME_OR_PATH")]
+        vault: Option<String>,
+        /// Optional single `.pdf` or `.docx` file inside the vault (vault-relative or absolute path).
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Ingestion mode (`quarantine` [default] writes strictly to `_staging/`; `auto-verified-only` writes verified pages to local BLAKE3 cache).
+        #[arg(long, default_value = "quarantine")]
+        mode: IngestMode,
+        /// Output machine-readable JSON audit report.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show ingestion, staging, approval, cache, and stale-source status for all `.pdf` / `.docx` files in the vault.
+    Status {
+        /// Configured mount name or local filesystem path (defaults to primary mount in config.json).
+        #[arg(long, alias = "path", env = "KB_RAG_VAULT_PATH", value_name = "NAME_OR_PATH")]
+        vault: Option<String>,
+        /// Output machine-readable JSON status.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Cryptographically verify and promote a reviewed `_staging/<draft>.md` artifact into the live vault.
+    Approve {
+        /// Vault-relative path to the staged Markdown draft (e.g. `_staging/paper.md` or `paper.md`).
+        staging_rel_path: String,
+        /// Configured mount name or local filesystem path (defaults to primary mount in config.json).
+        #[arg(long, alias = "path", env = "KB_RAG_VAULT_PATH", value_name = "NAME_OR_PATH")]
+        vault: Option<String>,
+        /// Optional destination subdirectory inside the vault (e.g. `papers` or `contracts/2026`).
+        #[arg(long)]
+        dest: Option<String>,
+        /// Allow promoting documents that still contain `NeedsReview` pages/sections (unverified pages remain abstention stubs).
+        #[arg(long, default_value_t = false)]
+        allow_partial_verified: bool,
+        /// Output machine-readable JSON approval report.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -492,14 +553,15 @@ async fn main() -> Result<()> {
         } => {
             let resolved_mounts = resolve_cli_mounts(path, vault)?;
             let normalized_server = normalize_server_url(&server);
-            let (existing_llm, existing_embeddings, existing_auto_update) = if config_path.exists() {
-                match load_config(&config_path).ok() {
-                    Some(c) => (c.llm, c.embeddings, c.auto_update),
-                    None => (None, None, None),
-                }
-            } else {
-                (None, None, None)
-            };
+            let (existing_llm, existing_embeddings, existing_auto_update, existing_ingest_mode) =
+                if config_path.exists() {
+                    match load_config(&config_path).ok() {
+                        Some(c) => (c.llm, c.embeddings, c.auto_update, c.ingest_mode),
+                        None => (None, None, None, None),
+                    }
+                } else {
+                    (None, None, None, None)
+                };
             let mut cfg = AgentConfig {
                 server: normalized_server,
                 token,
@@ -509,6 +571,7 @@ async fn main() -> Result<()> {
                 llm: existing_llm,
                 embeddings: existing_embeddings,
                 auto_update: existing_auto_update,
+                ingest_mode: existing_ingest_mode,
             };
             cfg.apply_mounts(resolved_mounts.clone())?;
             save_config(&config_path, &cfg)?;
@@ -776,13 +839,16 @@ async fn main() -> Result<()> {
             token,
             path,
             vault,
+            ingest_mode,
         } => {
             let cfg = resolve_config(&config_path, server, token, path, vault)?;
             let mounts = canonicalize_and_validate_mounts(&cfg.resolved_mounts()?)?;
             let relay = build_optional_llm_relay(cfg.llm.as_ref(), Some(&config_path))?;
             let relay_meta = relay.as_ref().map(|r| r.metadata()).unwrap_or_default();
             let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
-            let index = SharedVaultIndex::load_mounts(&mounts)
+            let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
+            let ingest_cache_dir = default_ingest_cache_dir().ok();
+            let index = SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
                 .with_context(|| format!("failed to index vault(s): {}", format_mounts_summary(&mounts)))?
                 .with_embeddings(embeddings_runtime);
             let client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
@@ -836,15 +902,19 @@ async fn main() -> Result<()> {
             token,
             path,
             vault,
+            ingest_mode,
         } => {
             let cfg = resolve_config(&config_path, server, token, path, vault)?;
             let active_mounts = canonicalize_and_validate_mounts(&cfg.resolved_mounts()?)?;
             let mounts_summary = format_mounts_summary(&active_mounts);
             let relay = build_optional_llm_relay(cfg.llm.as_ref(), Some(&config_path))?;
             let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
-            let index = SharedVaultIndex::load_mounts(&active_mounts)
-                .with_context(|| format!("failed to build local index for {mounts_summary}"))?
-                .with_embeddings(embeddings_runtime);
+            let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
+            let ingest_cache_dir = default_ingest_cache_dir().ok();
+            let index =
+                SharedVaultIndex::load_mounts_with_ingest(&active_mounts, effective_ingest_mode, ingest_cache_dir)
+                    .with_context(|| format!("failed to build local index for {mounts_summary}"))?
+                    .with_embeddings(embeddings_runtime);
             let watch_paths = index.canonical_roots();
             let http_client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
             let inflight_tracker = InflightRpcTracker::new();
@@ -1374,14 +1444,137 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
-        Commands::Mcp { vault, path } => {
+        Commands::Ingest { action } => match action {
+            IngestCommands::Run {
+                vault,
+                source,
+                mode,
+                json,
+            } => {
+                let vault_path = resolve_staging_vault_path(&config_path, vault.as_deref())?;
+                let cache_dir = default_ingest_cache_dir().ok();
+                let report = ingest_vault_documents(&vault_path, source.as_deref(), mode, cache_dir.as_deref())?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Ingested {} document(s) in '{}' (mode: {}): {} verified, {} needs_review, {} rejected ({} staged, {} cached).",
+                        report.processed,
+                        report.vault_root.display(),
+                        report.mode,
+                        report.verified,
+                        report.needs_review,
+                        report.rejected,
+                        report.staged,
+                        report.cached
+                    );
+                    for item in &report.outcomes {
+                        let flags = if item.risk_flags.is_empty() {
+                            String::new()
+                        } else {
+                            let joined = item.risk_flags.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(",");
+                            format!(" flags=[{joined}]")
+                        };
+                        let dest = item
+                            .staging_rel_path
+                            .as_deref()
+                            .map(|p| format!(" -> {p}"))
+                            .unwrap_or_default();
+                        let reason = item
+                            .rejection_reason
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default();
+                        println!(
+                            "  - {} [{}] status={} verified={:?} needs_review={:?}{flags}{dest}{reason}",
+                            item.source_rel_path,
+                            item.source_type,
+                            item.status,
+                            item.verified_units,
+                            item.needs_review_units
+                        );
+                    }
+                }
+                Ok(())
+            }
+            IngestCommands::Status { vault, json } => {
+                let vault_path = resolve_staging_vault_path(&config_path, vault.as_deref())?;
+                let cache_dir = default_ingest_cache_dir().ok();
+                let report = ingest_status(&vault_path, cache_dir.as_deref())?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Ingest status for '{}': {} document(s) ({} approved, {} pending_review, {} stale, {} uningested).",
+                        report.vault_root.display(),
+                        report.documents.len(),
+                        report.approved_count,
+                        report.pending_staging_count,
+                        report.stale_count,
+                        report.uningested_count
+                    );
+                    for doc in &report.documents {
+                        println!(
+                            "  - {} [{}] state={} cached={}{}",
+                            doc.source_rel_path,
+                            doc.source_type,
+                            doc.state,
+                            doc.cached,
+                            if doc.risk_flags.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" flags=[{}]", doc.risk_flags.join(","))
+                            }
+                        );
+                    }
+                }
+                Ok(())
+            }
+            IngestCommands::Approve {
+                staging_rel_path,
+                vault,
+                dest,
+                allow_partial_verified,
+                json,
+            } => {
+                let vault_path = resolve_staging_vault_path(&config_path, vault.as_deref())?;
+                let report =
+                    approve_staging_draft(&vault_path, &staging_rel_path, dest.as_deref(), allow_partial_verified)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Approved '{}' -> '{}' ({} bytes{}).",
+                        report.staging_rel_path,
+                        report.approved_rel_path,
+                        report.bytes_written,
+                        if report.partial_verified {
+                            ", partial-verified with abstention stubs"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                Ok(())
+            }
+        },
+
+        Commands::Mcp {
+            vault,
+            path,
+            ingest_mode,
+        } => {
             let mounts = resolve_mcp_mounts(&config_path, path, vault)?;
             let mounts_summary = format_mounts_summary(&mounts);
-            let persisted_embeddings = if config_path.exists() {
-                load_config(&config_path).ok().and_then(|c| c.embeddings)
+            let persisted_cfg = if config_path.exists() {
+                load_config(&config_path).ok()
             } else {
                 None
             };
+            let persisted_embeddings = persisted_cfg.as_ref().and_then(|c| c.embeddings.clone());
+            let effective_ingest_mode = ingest_mode
+                .or_else(|| persisted_cfg.as_ref().and_then(|c| c.ingest_mode))
+                .unwrap_or_default();
             let resolved_embeddings = resolve_embeddings_from_env(persisted_embeddings);
             let embeddings_runtime = match build_optional_embeddings_runtime(resolved_embeddings.as_ref()) {
                 Ok(rt) => rt,
@@ -1391,7 +1584,8 @@ async fn main() -> Result<()> {
                 }
             };
 
-            let index = SharedVaultIndex::load_mounts(&mounts)
+            let ingest_cache_dir = default_ingest_cache_dir().ok();
+            let index = SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
                 .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
                 .with_embeddings(embeddings_runtime);
             let watch_paths = index.canonical_roots();
@@ -2903,6 +3097,7 @@ fn resolve_config(
 
     let previously_synced = persisted.as_ref().is_some_and(|c| c.previously_synced);
     let auto_update = persisted.as_ref().and_then(|c| c.auto_update);
+    let ingest_mode = persisted.as_ref().and_then(|c| c.ingest_mode);
     let persisted_embeddings = persisted.as_ref().and_then(|c| c.embeddings.clone());
     let llm = resolve_llm_from_env(persisted.and_then(|c| c.llm));
     let embeddings = resolve_embeddings_from_env(persisted_embeddings);
@@ -2916,6 +3111,7 @@ fn resolve_config(
         llm,
         embeddings,
         auto_update,
+        ingest_mode,
     })
 }
 
@@ -3538,6 +3734,7 @@ mod tests {
             llm: None,
             embeddings: None,
             auto_update: None,
+            ingest_mode: None,
         };
         save_config(&cfg_path, &cfg).expect("save config");
 
@@ -3678,6 +3875,7 @@ mod tests {
                 llm: None,
                 embeddings: None,
                 auto_update: Some(false),
+                ingest_mode: None,
             },
         )
         .expect("save config");
@@ -4045,6 +4243,7 @@ mod tests {
             llm: None,
             embeddings: None,
             auto_update: Some(false),
+            ingest_mode: None,
         };
         save_config(&cfg_path, &cfg).expect("save initial config");
         let mut last_hash = read_config_file_hash(&cfg_path).expect("hash initial");
@@ -4258,6 +4457,7 @@ mod tests {
             llm: None,
             embeddings: None,
             auto_update: Some(false),
+            ingest_mode: None,
         };
         save_config(&cfg_path, &cfg).unwrap();
 

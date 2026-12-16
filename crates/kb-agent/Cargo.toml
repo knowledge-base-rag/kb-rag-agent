@@ -25,6 +25,8 @@ kb-sync = { path = "../kb-sync" }
 kb-vault = { path = "../kb-vault" }
 notify = "8"
 notify-debouncer-full = "0.5"
+pdf_oxide = { version = "0.3.78", default-features = false }
+quick-xml = "0.42"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "stream"] }
 secrecy = "0.10"
@@ -35,6 +37,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 walkdir = "2"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
