@@ -42,7 +42,7 @@ We draw a sharp, honest distinction between **zero server persistence** and **en
   - **macOS / Linux:** `~/.config/kb-rag-agent/config.json` with mode `0600` (owner read/write only).
   - **Windows:** `%APPDATA%\kb-rag-agent\config.json` with an owner-only NTFS ACL.
 - The agent **never** sends API keys, OAuth tokens, or private `base_url` values in heartbeats, capability handshakes, or tunnel replies (`kb-sync` structs structurally exclude them).
-- Upstream provider error strings are scrubbed by `sanitize_relay_error_with_secrets` before returning over the tunnel so bearer tokens, prefixed keys (`sk-...`, `ghp_...`, `github_pat_...`), JWTs, and custom LAN URLs are redacted.
+- Upstream provider error strings are scrubbed by `sanitize_relay_error_with_secrets` before returning over the tunnel so configured secret values, `Bearer` tokens, prefixed keys (`sk-...`, `kbr_live_...`), JWTs (`eyJ...`), and custom LAN URLs/paths are redacted.
 - **Honest third-party inference boundary:** When the Agent LLM Relay calls a cloud LLM provider (DeepSeek, OpenRouter, OpenAI, Qwen, Zhipu GLM, or ChatGPT Codex OAuth), the prompt — including the selected vault evidence chunks — is sent directly from your machine to that LLM provider under that provider's terms and privacy policy. For **100% local inference with zero third-party egress**, configure a local Ollama, LM Studio, or vLLM endpoint.
 
 ### Local Hybrid Semantic Vector Cache
@@ -74,9 +74,10 @@ We draw a sharp, honest distinction between **zero server persistence** and **en
    - Every requested path is normalized (`normalize_rel_path`), checked against ignore & credential rules, canonicalized, and verified (`verify_no_symlink_escape`) to remain strictly inside the specific canonical mount root before opening.
    - Symlinks pointing outside a mounted vault root (or across separate multi-root mounts) are rejected.
 
-4. **Read-Only Tunnel Runtime & Opt-In Staging:**
-   - `kb-rag-agent run` and `kb-rag-agent mcp` never modify, move, or delete your vault notes.
-   - Unreviewed AI drafts placed in `_staging/` (or notes with `review_status: pending` frontmatter) are excluded from search and Q&A until you explicitly review and promote them.
+4. **Live-Note Read-Only Invariant & Confined `_staging/` Drafts:**
+   - `kb-rag-agent mcp` is strictly read-only and never writes to any mounted folder.
+   - `kb-rag-agent run` never modifies, moves, or deletes your live vault notes. When connected to a KB-RAG server with a writable primary vault mount, it accepts server-authorized `WriteStagingDraft` RPCs strictly confined to `<primary_vault>/_staging/<sanitized>.md` with mandatory `review_status: pending` YAML frontmatter (refusing traversal, symlinks, and any writes when mounted read-only such as `:ro` in Docker).
+   - All notes inside `_staging/` (and any note marked `review_status: pending` / `rejected` / `kb_rag_exclude: true` in frontmatter) remain excluded from search and Q&A until you explicitly review and promote them.
 
 5. **Zero Open Inbound Ports:**
    - All tunnel communication uses outbound-only HTTPS/SSE connections initiated by `kb-rag-agent` to the configured server URL. No router port forwarding, inbound firewall holes, or public IP exposure is required.
@@ -96,5 +97,5 @@ We draw a sharp, honest distinction between **zero server persistence** and **en
 ## 6. Out of Scope / Residual Risks
 
 - **Compromised local host / OS user account:** Anyone who already has access to your OS user account can read your vault files and `config.json` directly.
-- **Compromised or misconfigured `KB_RAG_SERVER`:** A malicious server you choose to connect to in tunnel mode can issue authorized read/search RPCs within your mounted vaults (bounded by secret-blocking and `.kb-rag-ignore` rules) and invoke your configured local LLM relay. Always verify `--server` / `KB_RAG_SERVER` and rotate or revoke `kbr_live_...` agent tokens if compromised.
+- **Compromised or misconfigured `KB_RAG_SERVER`:** A malicious server you choose to connect to in tunnel mode can issue authorized read/search RPCs within your mounted vaults (bounded by secret-blocking and `.kb-rag-ignore` rules), invoke your configured local LLM relay, and (if your primary vault is mounted writable) send `WriteStagingDraft` RPCs confined strictly to `<primary_vault>/_staging/*.md` with `review_status: pending`. Always verify `--server` / `KB_RAG_SERVER`, mount vaults read-only (`:ro`) in Docker if you never want staging drafts written, and rotate or revoke `kbr_live_...` agent tokens if compromised.
 - **Secrets pasted inside regular `.md` notes:** Hardcoded credential blocking filters by filename/path patterns, not arbitrary note prose. Avoid storing raw passwords or private keys inside ordinary Markdown notes, or exclude those folders via `.kb-rag-ignore`.

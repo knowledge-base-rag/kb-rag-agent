@@ -66,23 +66,27 @@ Add `kb-rag-agent` to your MCP client configuration (e.g., `claude_desktop_confi
 
 ### Enable Local Hybrid Semantic Search (Optional)
 
-By default, `kb-rag-agent` indexes notes locally with pure-Rust BM25, wikilink resolution, and regex/literal grep. To add local dense semantic recall fused via Reciprocal Rank Fusion (RRF), configure a local embedding endpoint (Ollama, LM Studio, vLLM) or any OpenAI-compatible `/v1` embedding API:
+By default, `kb-rag-agent` indexes notes locally with pure-Rust BM25, wikilink resolution, and regex/literal grep. To add local dense semantic recall fused via Reciprocal Rank Fusion (RRF) in **zero-cloud standalone `mcp` mode** (no `config.json` or `link` required), pass `KB_RAG_AGENT_EMBEDDINGS_*` environment variables directly in your MCP client config:
 
-```bash
-# Local Ollama example (zero network egress)
-kb-rag-agent configure-embeddings \
-  --provider ollama \
-  --base-url http://127.0.0.1:11434/v1 \
-  --model bge-m3
-
-# E5-family models automatically receive query:/passage: prefixing and a calibrated 0.78 min_cosine default
-kb-rag-agent configure-embeddings \
-  --provider ollama \
-  --base-url http://127.0.0.1:11434/v1 \
-  --model intfloat/multilingual-e5-small
+```json
+{
+  "mcpServers": {
+    "obsidian-vault": {
+      "command": "/Users/you/.local/bin/kb-rag-agent",
+      "args": ["mcp", "--vault", "/Users/you/Documents/ObsidianVault"],
+      "env": {
+        "KB_RAG_AGENT_EMBEDDINGS_PROVIDER": "ollama",
+        "KB_RAG_AGENT_EMBEDDINGS_BASE_URL": "http://127.0.0.1:11434/v1",
+        "KB_RAG_AGENT_EMBEDDINGS_MODEL": "bge-m3"
+      }
+    }
+  }
+}
 ```
 
-Vectors are quantized to scalar `i8` and cached strictly on your machine (`0600` file permissions) with **zero note text persisted** in the cache file. To revert to pure BM25, run `kb-rag-agent configure-embeddings --clear`.
+E5-family models (such as `intfloat/multilingual-e5-small`) automatically receive `query: ` / `passage: ` prefixing and a calibrated `0.78` `min_cosine` default (overrideable via `KB_RAG_AGENT_EMBEDDINGS_PREFIX_MODE` and `KB_RAG_AGENT_EMBEDDINGS_MIN_COSINE`). If you have already linked a `config.json` via `kb-rag-agent setup` or `link`, you can also persist embedding settings via `kb-rag-agent configure-embeddings` (and revert to pure BM25 with `kb-rag-agent configure-embeddings --clear`).
+
+Vectors are quantized to scalar `i8` and cached strictly on your machine (`0600` file permissions) with **zero note text persisted** in the cache file.
 
 ---
 
