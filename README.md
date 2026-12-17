@@ -5,13 +5,28 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-APACHE)
 [![Security Policy](https://img.shields.io/badge/security-policy-brightgreen.svg)](SECURITY.md)
 
-Zero-retention local Markdown & Obsidian tunnel agent and **standalone zero-cloud MCP server** with pure-Rust BM25 + optional local hybrid semantic search.
+Zero-retention local Markdown, Obsidian, and PDF/DOCX tunnel agent and **standalone zero-cloud MCP server** with pure-Rust BM25, optional local hybrid semantic search, structured frontmatter & point-in-time (`as_of`) filtering, and zero-trust local document ingestion.
 
-- **Zero-cloud standalone MCP server (`kb-rag-agent mcp`):** Expose one or more local Markdown folders or Obsidian vaults to Claude Desktop, Cursor, Windsurf, or any MCP client strictly over local stdio — no account, no cloud server, no network egress.
-- **Live On-Demand Tunnel (`kb-rag-agent run`):** Optionally link your local vaults to a [KB-RAG](https://kb-rag.syzroy.com) web workspace (hosted or self-hosted) over outbound-only HTTPS/SSE with **zero bytes of note bodies or credentials stored on the server**.
+- **Zero-cloud standalone MCP server (`kb-rag-agent mcp`):** Expose one or more local Markdown folders, Obsidian vaults, and verified PDF/DOCX extractions to Claude Desktop, Claude Code, Cursor, Windsurf, or any MCP client strictly over local stdio — no account, no cloud server, no network egress.
+- **Zero-trust local PDF & DOCX ingestion (`v0.10.0`):** Pure-Rust, zero-LLM, zero-C/C++-FFI ingestion with Strict Quarantine by default (`kb-rag-agent ingest run|status|approve`), opt-in `--ingest-mode auto-verified-only`, BLAKE3 stale-source fail-closed caching, and typed page/section citations (`DocumentPage` / `DocumentSection`).
+- **Frontmatter & point-in-time (`as_of`) filters (`v0.10.0`):** Fail-closed `frontmatter`, `as_of`, and `as_of_field` filtering across BM25, semantic embeddings, RRF fusion, and wikilink expansion, with capability-gated `search_filters` handshake and `filters_applied` echoes.
+- **Live On-Demand Tunnel (`kb-rag-agent run`):** Optionally link your local vaults to a [KB-RAG](https://kb-rag.syzroy.com) web workspace (hosted or self-hosted) over outbound-only HTTPS/SSE with **0 bytes of note bodies or credentials stored on the server**, plus curated CN & Global Zero Data Retention (ZDR) LLM presets.
 - **Built-in defense-in-depth:** Hardcoded secret-file blocking (`.env*`, `*.key`, `*.pem`, `id_rsa*`, `*credentials*`, `*secret*`, `*.db`, etc.), `.kb-rag-ignore`, TOCTOU canonical symlink containment, and per-mount isolation.
 
-See [THREAT_MODEL.md](THREAT_MODEL.md) for an honest breakdown of what stays on your machine vs. what traverses TLS when connected to a control plane, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
+See [THREAT_MODEL.md](THREAT_MODEL.md) for an honest breakdown of what stays on your machine vs. what traverses TLS when connected to a control plane, [SECURITY.md](SECURITY.md) for vulnerability reporting, and [CHANGELOG.md](CHANGELOG.md) for full `v0.10.0` release notes.
+
+### Verifiable Benchmark Proof ([`kb-eval-bench`](https://github.com/knowledge-base-rag/kb-eval-bench))
+
+Evaluated end-to-end as a black box on the open-source, deterministic-first [`knowledge-base-rag/kb-eval-bench`](https://github.com/knowledge-base-rag/kb-eval-bench) suite (`personal_kb_v1`, `deepseek-chat`, `temp = 0.0`; full live reproduction `~$0.85` across 536 queries, or `$0` via `cargo run -p kb-eval-bench -- --offline-demo`):
+
+| Metric | KB-RAG (`kb-rag-agent`) | Static Chunking Baselines (`bm25-fixed` / `hybrid-open`) |
+| --- | --- | --- |
+| **Verified Answer Rate** | **94.3%** (95% CI `[88.6, 98.6]`) | `85.7%` / `88.6%` |
+| **Retrieval Recall** | **100%** (`97.5%` on-disk quote align) | `84.6%` / `94.2%` |
+| **Live Vault Mutation (200–400 ms post-edit)** | **8/8 fresh answers (`0` stale leaks)** *(7/8 strict pass incl. fail-closed corrupted PDF abstention)* | `0/8` (`7` stale-fact leaks each) |
+| **Persisted Server Customer Bytes** | **0 B** *(zero-retention live tunnel)* | `137.3 KiB` / `552.8 KiB` (`215.4 MiB` at 6.5k notes) |
+
+See [`kb-eval-bench/RESULTS.md`](https://github.com/knowledge-base-rag/kb-eval-bench/blob/main/RESULTS.md) for full tables, `pass^3` reliability, the 6,557-note scale test, raw traces, and known failure modes.
 
 ---
 
@@ -35,13 +50,16 @@ cargo build --release --locked -p kb-agent --bin kb-rag-agent
 ### Run directly or mount multiple folders
 
 ```bash
-# Single folder
+# Single folder (default Strict Quarantine for PDF/DOCX)
 kb-rag-agent mcp --vault ~/Documents/ObsidianVault
 
 # Multiple named mounts (each mount is isolated with its own canonical root)
 kb-rag-agent mcp \
   --vault notes=~/Documents/ObsidianVault \
   --vault papers=~/Research/MarkdownNotes
+
+# Opt-in verified-only PDF/DOCX indexing alongside Markdown
+kb-rag-agent mcp --vault ~/Documents/ObsidianVault --ingest-mode auto-verified-only
 ```
 
 The local stdio server exposes three verified read-only MCP tools (`vault_search`, `vault_read_verified`, `vault_status`) and writes all logs strictly to `stderr` so `stdout` carries clean JSON-RPC 2.0 frames.
@@ -64,6 +82,25 @@ Add `kb-rag-agent` to your MCP client configuration (e.g., `claude_desktop_confi
       ]
     }
   }
+}
+```
+
+### Frontmatter Metadata & Point-in-Time (`as_of`) Search Filters
+
+Both local stdio MCP `vault_search`, remote Streamable HTTP `/mcp`, and live tunnel `SearchNotes` accept optional structured filtering parameters:
+
+- `frontmatter`: array of `{ "key", "op", "value" }` filters over YAML frontmatter fields.
+- `as_of`: ISO-8601 date/timestamp cutoff enforcing **fail-closed point-in-time retrieval** (`note_ts <= cutoff_ts`, excluding undated notes, notes superseded on/before `cutoff_ts`, and notes expired before `cutoff_ts`).
+- `as_of_field`: optional frontmatter timestamp field name (for example, `known_at_ts`).
+
+Filters are applied uniformly across BM25, quantized semantic embeddings, Reciprocal Rank Fusion (RRF), substring fallback, hit outlinks, and HippoRAG wikilink PPR. During tunnel registration, `kb-rag-agent` advertises the `search_filters` capability and echoes `filters_applied` metadata in search responses so servers fail closed instead of silently dropping filters on older agents.
+
+```json
+{
+  "query": "revenue recognition guidance",
+  "frontmatter": [{ "key": "company", "op": "eq", "value": "AAPL" }],
+  "as_of": "2025-03-15",
+  "as_of_field": "known_at_ts"
 }
 ```
 
@@ -93,7 +130,40 @@ Vectors are quantized to scalar `i8` and cached strictly on your machine (`0600`
 
 ---
 
-## 2. Connect to a KB-RAG Web Workspace (Live Tunnel + Local Agent LLM Relay)
+## 2. Zero-Trust Local PDF & DOCX Ingestion (`v0.10.0`)
+
+`kb-rag-agent` extracts local `.pdf` and `.docx` documents directly on your device using a **pure-Rust, zero-LLM, zero-C/C++-FFI** pipeline (`pdf_oxide`, `zip`, `quick-xml`):
+
+- **Parser & content hardening:** Magic-byte verification, file size / page / zip entry / uncompressed-size / compression-ratio caps, XXE rejection, panic isolation, automatic secret-material quarantine, DOCX tracked-deletion (`w:del`) & hidden-text (`w:vanish`) stripping, and per-page PDF grading (hidden text, micro-font, scanned pages, CJK garble) that emits honest abstention stubs for unreadable pages instead of silent garbage.
+- **Typed page & section citations:** Emits structured `SourceLocator` variants (`DocumentPage` `#page=<N>:<start>-<end>` and `DocumentSection` `#section=<idx>:<start>-<end>`) verified against the live file's BLAKE3 hash — stale or modified source files fail closed.
+
+### Strict Quarantine (Default — `--ingest-mode quarantine`)
+
+By default (`quarantine`), raw `.pdf`/`.docx` files never enter live Q&A until reviewed and promoted:
+
+```bash
+# 1. Extract local PDFs/DOCX deterministically into _staging/
+kb-rag-agent ingest run --vault ~/Documents/Notes
+
+# 2. Inspect extraction grades, cache, and stale-source status
+kb-rag-agent ingest status --vault ~/Documents/Notes
+
+# 3. Cryptographically verify and promote a reviewed draft into the live vault
+kb-rag-agent ingest approve _staging/contract.md --vault ~/Documents/Notes --dest contracts/2026
+# Pass --allow-partial-verified if unverified pages should remain explicit abstention stubs
+```
+
+### Opt-In Verified-Only Auto Mode (`--ingest-mode auto-verified-only`)
+
+Pass `--ingest-mode auto-verified-only` (or set `KB_RAG_INGEST_MODE=auto-verified-only`) on `kb-rag-agent run`, `mcp`, `serve-once`, or `ingest run --mode auto-verified-only` to index verified PDF/DOCX pages automatically into the local BLAKE3-keyed incremental cache while keeping unverified pages as explicit abstention stubs:
+
+```bash
+kb-rag-agent run --ingest-mode auto-verified-only
+```
+
+---
+
+## 3. Connect to a KB-RAG Web Workspace (Live Tunnel + Local Agent LLM Relay)
 
 When you want cross-device web/mobile Q&A over your local vaults, connect `kb-rag-agent` to a hosted or self-hosted KB-RAG server over an outbound-only HTTPS/SSE tunnel (port 443, zero open inbound ports):
 
@@ -105,13 +175,26 @@ kb-rag-agent setup
 KB_RAG_SERVER=https://kb.example.com kb-rag-agent setup --ask-server
 ```
 
-### Local Zero-Knowledge Agent LLM Relay
+### Local Zero-Knowledge Agent LLM Relay & CN / Global ZDR Presets
 
-Configure your LLM provider **once** on your machine so phones, tablets, and browsers can chat through your local agent without pasting API keys into every browser or ever storing keys on the KB-RAG server:
+Configure your LLM provider **once** on your machine so phones, tablets, and browsers can chat through your local agent without pasting API keys into every browser or ever storing keys on the KB-RAG server. `kb-rag-agent configure-llm` ships with curated **China and Global Zero Data Retention (ZDR)** presets alongside local loopback runtimes:
+
+| Region / Profile | Preset IDs (`--provider`) | Notes |
+| --- | --- | --- |
+| **Global / ZDR** | `bailian-intl`, `openrouter`, `fireworks`, `openai`, `deepseek` | Alibaba Bailian Global (Singapore, no data retention; legacy alias `qwen`), OpenRouter (ZDR option), Fireworks AI (US/EU, no data retention), OpenAI, DeepSeek |
+| **China & Cross-Region ZDR** | `tencent-tokenhub`, `bailian-cn`, `volcano-ark`, `glm` | Tencent TokenHub (no data retention, China & Global), Alibaba Bailian China, Volcano Engine Ark, Zhipu GLM |
+| **100% Local (`127.0.0.1`)** | `ollama`, `lmstudio`, `vllm`, `custom` | Local OpenAI-compatible inference with no cloud API key |
 
 ```bash
-# Standard BYOK API keys (recommended): DeepSeek, Alibaba Bailian (Global/CN), Tencent TokenHub,
-# Volcano Engine Ark, OpenRouter, Fireworks AI, Zhipu GLM, OpenAI (legacy alias: qwen -> bailian-intl)
+# Global / CN ZDR BYOK preset examples
+KB_RAG_AGENT_LLM_API_KEY="sk-..." kb-rag-agent configure-llm \
+  --provider bailian-intl \
+  --model qwen-flash
+
+KB_RAG_AGENT_LLM_API_KEY="sk-..." kb-rag-agent configure-llm \
+  --provider tencent-tokenhub \
+  --model deepseek-flash
+
 KB_RAG_AGENT_LLM_API_KEY="sk-..." kb-rag-agent configure-llm \
   --provider deepseek \
   --model deepseek-flash
@@ -141,7 +224,7 @@ kb-rag-agent login-openai --device
 
 ---
 
-## 3. Background Service & Docker / NAS Deployment
+## 4. Background Service & Docker / NAS Deployment
 
 ### Zero-Sudo Background Service (macOS / Linux / Windows)
 
@@ -176,24 +259,30 @@ See [packaging/docker/docker-compose.agent.yml](packaging/docker/docker-compose.
 
 ---
 
-## 4. Workspace Architecture & Reproducible Builds
+## 5. Workspace Architecture & Reproducible Builds
 
 This repository is a standalone Rust workspace with three crates and zero proprietary server dependencies:
 
 | Crate | Purpose |
 | --- | --- |
-| [`crates/kb-agent`](crates/kb-agent) | `kb-rag-agent` binary: multi-root scanner, file watcher, local hybrid BM25 + semantic index, stdio MCP server, outbound tunnel client, local Agent LLM Relay, background service installer, SHA-256 updater, `_staging/` initializer |
-| [`crates/kb-vault`](crates/kb-vault) | Pure-Rust Markdown parser, YAML frontmatter & wikilink resolver, BM25 tokenizer, regex/literal grep, vault map |
-| [`crates/kb-sync`](crates/kb-sync) | Tunnel wire protocol, SemVer comparison, path normalization, canonical symlink containment, hardcoded credential & `.kb-rag-ignore` rules, shared MCP contracts |
+| [`crates/kb-agent`](crates/kb-agent) | `kb-rag-agent` binary: multi-root scanner, file watcher, pure-Rust PDF/DOCX ingest & BLAKE3 cache, local hybrid BM25 + semantic index, stdio MCP server, outbound tunnel client, local Agent LLM Relay (CN/Global ZDR presets), background service installer, SHA-256 updater, `_staging/` initializer |
+| [`crates/kb-vault`](crates/kb-vault) | Pure-Rust Markdown parser, YAML frontmatter & `as_of` point-in-time filter engine, wikilink resolver, BM25 tokenizer, regex/literal grep, vault map |
+| [`crates/kb-sync`](crates/kb-sync) | Tunnel wire protocol (`search_filters` capability & `filters_applied` echoes), typed `SourceLocator` (`MarkdownLines`, `DocumentPage`, `DocumentSection`), SemVer comparison, path normalization, canonical symlink containment, hardcoded credential & `.kb-rag-ignore` rules, shared MCP contracts |
 
-### Verify release binaries & build from source
+### Verify Release Binaries, SLSA Provenance & Container SBOM
 
-Every release asset is built directly from public commits in [`.github/workflows/release.yml`](.github/workflows/release.yml), accompanied by `SHA256SUMS.txt` and signed SLSA build provenance attestations:
+Every release asset and multi-arch container image is built directly from SHA-pinned GitHub Actions workflows in [`.github/workflows/release.yml`](.github/workflows/release.yml), accompanied by `SHA256SUMS.txt`, signed **SLSA build provenance attestations** (`actions/attest-build-provenance`), and Docker **SBOM + provenance** manifests:
 
 ```bash
-# Verify a downloaded release archive (checksum + SLSA provenance)
+# Verify a downloaded release archive (SHA-256 checksum + SLSA build provenance)
 sha256sum -c SHA256SUMS.txt
 gh attestation verify kb-rag-agent-macos-aarch64.tar.gz --repo knowledge-base-rag/kb-rag-agent
+
+# Verify the GHCR multi-arch container image (SLSA provenance + attached SBOM)
+gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.10.0 \
+  --repo knowledge-base-rag/kb-rag-agent
+docker buildx imagetools inspect --format '{{json .SBOM}}' \
+  ghcr.io/knowledge-base-rag/kb-rag-agent:0.10.0
 
 # Run the full local test and supply-chain check suite
 cargo fmt --all -- --check
@@ -209,9 +298,10 @@ cargo build --release --locked -p kb-agent --bin kb-rag-agent
 
 ## Documentation, Community & License
 
+- [kb-eval-bench](https://github.com/knowledge-base-rag/kb-eval-bench) — Open-source black-box citation-verification & personal KB benchmark (`MIT OR Apache-2.0`).
 - [THREAT_MODEL.md](THREAT_MODEL.md) — Honest privacy, persistence, transport, and filesystem security boundaries.
 - [SECURITY.md](SECURITY.md) — Vulnerability disclosure policy and supported versions.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup, security invariants, and contribution guidelines.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Contributor Covenant v2.1 community standards.
-- [CHANGELOG.md](CHANGELOG.md) — Release history and unreleased changes.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and `v0.10.0` release notes.
 - Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
