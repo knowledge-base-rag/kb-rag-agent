@@ -12,7 +12,7 @@ use kb_sync::ignore::IgnoreRules;
 use kb_sync::paths::{join_rel_path, normalize_rel_path};
 use kb_sync::tunnel::{StagingDraftWrittenResult, TunnelErrorPayload};
 use kb_vault::parse_markdown;
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 
 use crate::config::clean_canonical_vault_path;

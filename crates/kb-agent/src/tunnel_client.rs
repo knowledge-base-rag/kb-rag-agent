@@ -9,7 +9,7 @@ use kb_sync::tunnel::{
     AgentLlmRelayMetadata, TunnelErrorPayload, TunnelPayload, TunnelRequest, TunnelRequestEnvelope, TunnelResponse,
     TunnelUpdateStatusResult,
 };
-use rand::Rng;
+use rand::RngExt;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
