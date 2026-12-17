@@ -27,13 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `deny.toml` and `cargo-deny` CI enforcement for permissive license allowlisting, RustSec advisory checking, and `crates.io`-only source verification.
   - Full 40-character commit SHA pinning across GitHub Actions workflows, SLSA build provenance attestations (`actions/attest-build-provenance`) for release archives and GHCR container images, and Docker build SBOM + provenance generation.
 
+### Changed
+
+- **Dependencies & CI (`#4`–`#15`):** Consolidated Cargo dependency upgrades (`chacha20poly1305`, `notify`, `notify-debouncer-full`, `rand`, `sha2`, `walkdir`), Docker base image updates, and grouped GitHub Actions updates.
+
 ### Fixed
 
 - **PDF Markdown table-splitting (`#19`):** Prevented spurious Markdown pipe-table splitting on plain single-column PDF lines while hardening PDF column-geometry detection and cell sanitization.
-
-### Changed
-
-- **Dependencies & CI (`#4`–`#15`):** Consolidated Cargo dependency upgrades (`notify`, `notify-debouncer-full`, `pdf_oxide`, `quick-xml`, `rand`, `sha2`, `walkdir`, `zip`), Docker base image updates, and grouped GitHub Actions updates.
 
 ## [0.9.0] - 2026-12-17
 
