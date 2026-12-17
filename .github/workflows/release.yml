@@ -307,6 +307,7 @@ jobs:
             packages: write
             id-token: write
             attestations: write
+            artifact-metadata: write
         outputs:
             image_tags: ${{ steps.tags.outputs.tags_markdown }}
             image_digest: ${{ steps.push.outputs.digest }}

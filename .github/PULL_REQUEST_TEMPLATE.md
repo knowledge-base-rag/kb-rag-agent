@@ -30,4 +30,4 @@ Closes #
 
 ## Licensing
 
-- [ ] I confirm that my contribution is submitted under the project's dual license (**MIT OR Apache-2.0**), per [CONTRIBUTING.md](CONTRIBUTING.md).
+- [ ] I confirm that my contribution is submitted under the project's dual license (**MIT OR Apache-2.0**), per [CONTRIBUTING.md](https://github.com/knowledge-base-rag/kb-rag-agent/blob/main/CONTRIBUTING.md).
