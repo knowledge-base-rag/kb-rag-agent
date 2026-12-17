@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme.workspace = true
+keywords = ["obsidian", "markdown", "bm25", "wikilinks", "search"]
+categories = ["text-processing", "parsing"]
 description = "Pure-Rust Markdown parser, wikilink resolver, BM25 tokenizer, grep, and vault map for kb-rag-agent"
 
 [dependencies]

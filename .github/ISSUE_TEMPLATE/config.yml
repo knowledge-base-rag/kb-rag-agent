@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/knowledge-base-rag/kb-rag-agent/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Security Advisories (see SECURITY.md). Do NOT open public issues for security bugs.
+  - name: Threat Model & Privacy Architecture
+    url: https://github.com/knowledge-base-rag/kb-rag-agent/blob/main/THREAT_MODEL.md
+    about: Read what stays on your machine vs. what traverses TLS in standalone MCP and connected tunnel modes.
+  - name: Questions & Community Discussions
+    url: https://github.com/knowledge-base-rag/kb-rag-agent/discussions
+    about: Ask usage questions, share MCP client setups, or discuss ideas with the community.

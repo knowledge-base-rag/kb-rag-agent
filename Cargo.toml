@@ -12,6 +12,8 @@ rust-version = "1.99"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/knowledge-base-rag/kb-rag-agent"
 homepage = "https://kb-rag.syzroy.com"
+readme = "README.md"
+keywords = ["obsidian", "markdown", "mcp", "rag", "search"]
 
 [workspace.dependencies]
 proptest = "1"

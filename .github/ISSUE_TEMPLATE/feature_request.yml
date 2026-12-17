@@ -1,0 +1,46 @@
+name: Feature Request
+description: Propose a new capability or enhancement for kb-rag-agent
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suggest an improvement to `kb-rag-agent` (local MCP server, vault indexing/search, PDF/DOCX ingestion, tunnel client, or packaging).
+        For hosted web workspace features at `kb-rag.syzroy.com`, see [CONTRIBUTING.md](https://github.com/knowledge-base-rag/kb-rag-agent/blob/main/CONTRIBUTING.md).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or limitation are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI flag, MCP tool behavior, config option, or architecture you envision.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Affected Mode / Crate
+      options:
+        - Standalone stdio MCP server (`kb-rag-agent mcp`)
+        - Connected live tunnel (`kb-rag-agent run`)
+        - Local search / hybrid embeddings (`kb-vault` / `kb-agent`)
+        - PDF / DOCX ingestion (`kb-agent`)
+        - Packaging / Docker / background service
+        - Wire protocol & security boundary (`kb-sync`)
+    validations:
+      required: true
+
+  - type: textarea
+    id: privacy
+    attributes:
+      label: Privacy & Threat Model Considerations (Optional)
+      description: Does this affect filesystem boundaries, network egress, credential storage, or anything described in THREAT_MODEL.md?
