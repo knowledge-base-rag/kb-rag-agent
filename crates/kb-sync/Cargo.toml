@@ -12,7 +12,7 @@ categories = ["network-programming", "filesystem"]
 description = "Wire protocol, path safety, secret-blocking ignore rules, and MCP contracts for kb-rag-agent"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 blake3 = "1"
 chacha20poly1305 = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
