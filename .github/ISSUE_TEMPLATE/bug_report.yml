@@ -1,0 +1,88 @@
+name: Bug Report
+description: Report a reproducible bug in kb-rag-agent, local MCP, vault indexing, PDF/DOCX ingestion, or packaging
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug!
+
+        **Security & Privacy Notice:**
+        - **Security vulnerabilities** must be reported privately via [GitHub Security Advisories](https://github.com/knowledge-base-rag/kb-rag-agent/security/advisories/new) (see [SECURITY.md](https://github.com/knowledge-base-rag/kb-rag-agent/blob/main/SECURITY.md)).
+        - **Never** paste private vault note contents, API keys, OAuth tokens, or `kbr_live_...` agent tokens here.
+
+  - type: input
+    id: version
+    attributes:
+      label: kb-rag-agent Version
+      description: Output of `kb-rag-agent --version` (or Docker image tag / digest).
+      placeholder: "kb-rag-agent 0.9.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Architecture
+      options:
+        - macOS (Apple Silicon / aarch64)
+        - macOS (Intel / x86_64)
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - Windows (x86_64)
+        - Docker / NAS (linux/amd64 or linux/arm64)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Operating Mode / Component
+      options:
+        - Standalone stdio MCP server (`kb-rag-agent mcp`)
+        - Connected live tunnel (`kb-rag-agent run`)
+        - Local Agent LLM Relay (`configure-llm` / `login-openai`)
+        - Local hybrid semantic search (`configure-embeddings`)
+        - PDF / DOCX ingestion (`kb-rag-agent ingest`)
+        - Background service / installer / self-updater
+        - Vault parsing / search (`kb-vault` / `kb-sync`)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Reproduction Steps
+      description: Describe what happened and the minimal steps needed to reproduce it.
+      placeholder: |
+        1. Run `kb-rag-agent ...`
+        2. Trigger ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs / Error Output (Optional)
+      description: Paste relevant stderr output with any private paths, tokens, or note text removed.
+      render: shell
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission Checklist
+      options:
+        - label: This is NOT a security vulnerability (security bugs belong in GitHub Security Advisories).
+          required: true
+        - label: I have redacted all private vault text, API keys, OAuth tokens, and `kbr_live_...` tokens.
+          required: true

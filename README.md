@@ -1,8 +1,11 @@
 # kb-rag-agent
 
-Zero-retention local Markdown & Obsidian tunnel agent and **standalone zero-cloud MCP server** with pure-Rust BM25 + optional local hybrid semantic search.
+[![CI](https://github.com/knowledge-base-rag/kb-rag-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/knowledge-base-rag/kb-rag-agent/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/knowledge-base-rag/kb-rag-agent?sort=semver)](https://github.com/knowledge-base-rag/kb-rag-agent/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-APACHE)
+[![Security Policy](https://img.shields.io/badge/security-policy-brightgreen.svg)](SECURITY.md)
 
-Dual-licensed under **MIT OR Apache-2.0**.
+Zero-retention local Markdown & Obsidian tunnel agent and **standalone zero-cloud MCP server** with pure-Rust BM25 + optional local hybrid semantic search.
 
 - **Zero-cloud standalone MCP server (`kb-rag-agent mcp`):** Expose one or more local Markdown folders or Obsidian vaults to Claude Desktop, Cursor, Windsurf, or any MCP client strictly over local stdio — no account, no cloud server, no network egress.
 - **Live On-Demand Tunnel (`kb-rag-agent run`):** Optionally link your local vaults to a [KB-RAG](https://kb-rag.syzroy.com) web workspace (hosted or self-hosted) over outbound-only HTTPS/SSE with **zero bytes of note bodies or credentials stored on the server**.
@@ -184,16 +187,18 @@ This repository is a standalone Rust workspace with three crates and zero propri
 
 ### Verify release binaries & build from source
 
-Every release asset is built directly from public commits in [`.github/workflows/release.yml`](.github/workflows/release.yml) and accompanied by `SHA256SUMS.txt`:
+Every release asset is built directly from public commits in [`.github/workflows/release.yml`](.github/workflows/release.yml), accompanied by `SHA256SUMS.txt` and signed SLSA build provenance attestations:
 
 ```bash
-# Verify a downloaded release archive
+# Verify a downloaded release archive (checksum + SLSA provenance)
 sha256sum -c SHA256SUMS.txt
+gh attestation verify kb-rag-agent-macos-aarch64.tar.gz --repo knowledge-base-rag/kb-rag-agent
 
-# Run the full local test suite
+# Run the full local test and supply-chain check suite
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo deny check
 
 # Build a release binary from source
 cargo build --release --locked -p kb-agent --bin kb-rag-agent
@@ -201,8 +206,11 @@ cargo build --release --locked -p kb-agent --bin kb-rag-agent
 
 ---
 
-## Documentation & License
+## Documentation, Community & License
 
 - [THREAT_MODEL.md](THREAT_MODEL.md) — Honest privacy, persistence, transport, and filesystem security boundaries.
 - [SECURITY.md](SECURITY.md) — Vulnerability disclosure policy and supported versions.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup, security invariants, and contribution guidelines.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Contributor Covenant v2.1 community standards.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and unreleased changes.
 - Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

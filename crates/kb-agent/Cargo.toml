@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "text-processing"]
 description = "Zero-retention local Markdown/Obsidian tunnel agent and standalone MCP server with hybrid semantic search"
 
 [[bin]]
@@ -21,8 +24,8 @@ clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
-kb-sync = { path = "../kb-sync" }
-kb-vault = { path = "../kb-vault" }
+kb-sync = { version = "0.1.0", path = "../kb-sync" }
+kb-vault = { version = "0.1.0", path = "../kb-vault" }
 notify = "8"
 notify-debouncer-full = "0.5"
 pdf_oxide = { version = "0.3.78", default-features = false }

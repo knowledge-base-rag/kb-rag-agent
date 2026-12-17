@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme.workspace = true
+keywords = ["obsidian", "mcp", "tunnel", "protocol", "security"]
+categories = ["network-programming", "filesystem"]
 description = "Wire protocol, path safety, secret-blocking ignore rules, and MCP contracts for kb-rag-agent"
 
 [dependencies]
