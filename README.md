@@ -110,7 +110,8 @@ KB_RAG_SERVER=https://kb.example.com kb-rag-agent setup --ask-server
 Configure your LLM provider **once** on your machine so phones, tablets, and browsers can chat through your local agent without pasting API keys into every browser or ever storing keys on the KB-RAG server:
 
 ```bash
-# Standard BYOK API keys (recommended): DeepSeek, OpenRouter, OpenAI, Qwen, Zhipu GLM, Anthropic-compatible gateways
+# Standard BYOK API keys (recommended): DeepSeek, Alibaba Bailian (Global/CN), Tencent TokenHub,
+# Volcano Engine Ark, OpenRouter, Fireworks AI, Zhipu GLM, OpenAI (legacy alias: qwen -> bailian-intl)
 KB_RAG_AGENT_LLM_API_KEY="sk-..." kb-rag-agent configure-llm \
   --provider deepseek \
   --model deepseek-flash

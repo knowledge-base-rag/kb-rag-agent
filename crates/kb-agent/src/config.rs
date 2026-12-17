@@ -26,11 +26,12 @@ pub const OPENAI_CODEX_DEFAULT_MODEL: &str = "gpt-6.3-astra";
 pub const OPENAI_CODEX_DEFAULT_REASONING_EFFORT: &str = "medium";
 pub const VALID_CODEX_REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 
-/// Built-in provider preset metadata for `kb-rag-agent configure-llm` and Windows setup.
+/// Built-in provider preset metadata for `kb-rag-agent configure-llm` and interactive setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LlmProviderPreset {
     pub id: &'static str,
     pub label: &'static str,
+    pub hint: &'static str,
     pub default_base_url: &'static str,
     pub default_model: &'static str,
     pub requires_api_key: bool,
@@ -40,34 +41,71 @@ pub const LLM_PROVIDER_PRESETS: &[LlmProviderPreset] = &[
     LlmProviderPreset {
         id: "deepseek",
         label: "DeepSeek",
+        hint: "Official API · deepseek-flash",
         default_base_url: "https://api.deepseek.com/v1",
         default_model: "deepseek-flash",
         requires_api_key: true,
     },
     LlmProviderPreset {
-        id: "qwen",
-        label: "Qwen",
+        id: "bailian-intl",
+        label: "Alibaba Bailian (Global)",
+        hint: "No data retention · Singapore/Global",
         default_base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
         default_model: "qwen-flash",
         requires_api_key: true,
     },
     LlmProviderPreset {
-        id: "glm",
-        label: "Zhipu GLM",
-        default_base_url: "https://open.bigmodel.cn/api/paas/v4",
-        default_model: "glm-4.7-flash",
+        id: "bailian-cn",
+        label: "Alibaba Bailian (China)",
+        hint: "Mainland China · Qwen & DeepSeek",
+        default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        default_model: "qwen-flash",
+        requires_api_key: true,
+    },
+    LlmProviderPreset {
+        id: "tencent-tokenhub",
+        label: "Tencent TokenHub",
+        hint: "No data retention · China & Global",
+        default_base_url: "https://api.lkeap.cloud.tencent.com/v1",
+        default_model: "deepseek-flash",
+        requires_api_key: true,
+    },
+    LlmProviderPreset {
+        id: "volcano-ark",
+        label: "Volcano Engine Ark",
+        hint: "Mainland China · High throughput",
+        default_base_url: "https://ark.cn-beijing.volces.com/api/v3",
+        default_model: "deepseek-flash",
         requires_api_key: true,
     },
     LlmProviderPreset {
         id: "openrouter",
         label: "OpenRouter",
+        hint: "No data retention option · Global",
         default_base_url: "https://openrouter.ai/api/v1",
         default_model: "deepseek/deepseek-chat",
         requires_api_key: true,
     },
     LlmProviderPreset {
+        id: "fireworks",
+        label: "Fireworks AI",
+        hint: "No data retention · US & Europe",
+        default_base_url: "https://api.fireworks.ai/inference/v1",
+        default_model: "accounts/fireworks/models/deepseek-v3",
+        requires_api_key: true,
+    },
+    LlmProviderPreset {
+        id: "glm",
+        label: "Zhipu GLM",
+        hint: "Mainland China · glm-4.7-flash",
+        default_base_url: "https://open.bigmodel.cn/api/paas/v4",
+        default_model: "glm-4.7-flash",
+        requires_api_key: true,
+    },
+    LlmProviderPreset {
         id: "openai",
         label: "OpenAI",
+        hint: "Official API · Global",
         default_base_url: "https://api.openai.com/v1",
         default_model: "gpt-4o-mini",
         requires_api_key: true,
@@ -75,6 +113,7 @@ pub const LLM_PROVIDER_PRESETS: &[LlmProviderPreset] = &[
     LlmProviderPreset {
         id: OPENAI_CODEX_PROVIDER_ID,
         label: "ChatGPT (Codex)",
+        hint: "Optional OAuth browser/device login",
         default_base_url: OPENAI_CODEX_DEFAULT_BASE_URL,
         default_model: OPENAI_CODEX_DEFAULT_MODEL,
         requires_api_key: false,
@@ -82,6 +121,7 @@ pub const LLM_PROVIDER_PRESETS: &[LlmProviderPreset] = &[
     LlmProviderPreset {
         id: "ollama",
         label: "Ollama (Local)",
+        hint: "Runs locally · 127.0.0.1",
         default_base_url: "http://127.0.0.1:11434/v1",
         default_model: "qwen2.5:14b",
         requires_api_key: false,
@@ -89,6 +129,7 @@ pub const LLM_PROVIDER_PRESETS: &[LlmProviderPreset] = &[
     LlmProviderPreset {
         id: "lmstudio",
         label: "LM Studio (Local)",
+        hint: "Runs locally · 127.0.0.1",
         default_base_url: "http://127.0.0.1:1234/v1",
         default_model: "local-model",
         requires_api_key: false,
@@ -96,6 +137,7 @@ pub const LLM_PROVIDER_PRESETS: &[LlmProviderPreset] = &[
     LlmProviderPreset {
         id: "vllm",
         label: "vLLM (Local)",
+        hint: "Runs locally · 127.0.0.1",
         default_base_url: "http://127.0.0.1:8000/v1",
         default_model: "default",
         requires_api_key: false,
@@ -103,19 +145,27 @@ pub const LLM_PROVIDER_PRESETS: &[LlmProviderPreset] = &[
     LlmProviderPreset {
         id: "custom",
         label: "Custom",
+        hint: "Any OpenAI-compatible API endpoint",
         default_base_url: "",
         default_model: "",
         requires_api_key: false,
     },
 ];
 
-/// Canonicalize a provider identifier, mapping aliases (`codex`, `chatgpt`, `chatgpt-codex`)
-/// to `openai-codex` and empty values to `custom`.
+/// Canonicalize a provider identifier, mapping legacy and regional aliases (`qwen` / `dashscope`
+/// -> `bailian-intl`, `bailian_cn` -> `bailian-cn`, `tokenhub` / `lkeap` -> `tencent-tokenhub`,
+/// `volcengine` / `ark` -> `volcano-ark`, `fireworks-ai` -> `fireworks`, `codex` / `chatgpt` ->
+/// `openai-codex`) and empty values to `custom`.
 #[must_use]
 pub fn canonical_llm_provider_id(provider: &str) -> String {
     let normalized = provider.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "" => "custom".to_owned(),
+        "qwen" | "dashscope" | "dashscope-intl" | "bailian-intl" | "bailian_intl" => "bailian-intl".to_owned(),
+        "bailian-cn" | "bailian_cn" | "dashscope-cn" => "bailian-cn".to_owned(),
+        "tencent-tokenhub" | "tencent_tokenhub" | "tokenhub" | "lkeap" => "tencent-tokenhub".to_owned(),
+        "volcano-ark" | "volcano_ark" | "volcengine" | "ark" => "volcano-ark".to_owned(),
+        "fireworks" | "fireworks-ai" => "fireworks".to_owned(),
         "openai-codex" | "codex" | "chatgpt" | "chatgpt-codex" => OPENAI_CODEX_PROVIDER_ID.to_owned(),
         other => other.to_owned(),
     }
@@ -1828,5 +1878,134 @@ mod tests {
         );
         assert_eq!("off".parse::<EmbeddingPrefixMode>().unwrap(), EmbeddingPrefixMode::None);
         assert!("bogus".parse::<EmbeddingPrefixMode>().is_err());
+    }
+
+    #[test]
+    fn llm_provider_presets_include_cn_and_global_zdr_providers_with_legacy_qwen_alias() {
+        let expected = [
+            (
+                "bailian-intl",
+                "Alibaba Bailian (Global)",
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "qwen-flash",
+                "No data retention",
+                true,
+            ),
+            (
+                "bailian-cn",
+                "Alibaba Bailian (China)",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "qwen-flash",
+                "Mainland China",
+                true,
+            ),
+            (
+                "tencent-tokenhub",
+                "Tencent TokenHub",
+                "https://api.lkeap.cloud.tencent.com/v1",
+                "deepseek-flash",
+                "No data retention",
+                true,
+            ),
+            (
+                "volcano-ark",
+                "Volcano Engine Ark",
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "deepseek-flash",
+                "Mainland China",
+                true,
+            ),
+            (
+                "fireworks",
+                "Fireworks AI",
+                "https://api.fireworks.ai/inference/v1",
+                "accounts/fireworks/models/deepseek-v3",
+                "No data retention",
+                true,
+            ),
+        ];
+
+        for (id, label, url, model, hint_substr, requires_key) in expected {
+            let preset = find_llm_provider_preset(id).unwrap_or_else(|| panic!("missing preset {id}"));
+            assert_eq!(preset.id, id);
+            assert_eq!(preset.label, label);
+            assert_eq!(preset.default_base_url, url);
+            assert_eq!(preset.default_model, model);
+            assert!(
+                preset.hint.contains(hint_substr),
+                "preset {id} hint '{}' should mention '{hint_substr}'",
+                preset.hint
+            );
+            assert_eq!(preset.requires_api_key, requires_key);
+            assert_eq!(provider_display_label(id), label);
+
+            // Missing API key must be rejected for cloud ZDR presets.
+            assert!(
+                AgentLlmConfig {
+                    provider: id.to_owned(),
+                    base_url: url.to_owned(),
+                    model: model.to_owned(),
+                    reasoning_effort: None,
+                    api_key: String::new(),
+                    oauth: None,
+                }
+                .normalized_and_validated()
+                .is_err(),
+                "preset {id} must require an API key"
+            );
+        }
+
+        // Legacy `qwen` and regional/underscore aliases map cleanly to canonical IDs.
+        assert_eq!(canonical_llm_provider_id("qwen"), "bailian-intl");
+        assert_eq!(canonical_llm_provider_id("QWEN"), "bailian-intl");
+        assert_eq!(canonical_llm_provider_id("dashscope"), "bailian-intl");
+        assert_eq!(canonical_llm_provider_id("bailian_intl"), "bailian-intl");
+        assert_eq!(canonical_llm_provider_id("bailian_cn"), "bailian-cn");
+        assert_eq!(canonical_llm_provider_id("tencent_tokenhub"), "tencent-tokenhub");
+        assert_eq!(canonical_llm_provider_id("volcano_ark"), "volcano-ark");
+        assert_eq!(canonical_llm_provider_id("fireworks-ai"), "fireworks");
+
+        let qwen_preset = find_llm_provider_preset("qwen").expect("legacy qwen alias must resolve");
+        assert_eq!(qwen_preset.id, "bailian-intl");
+        assert_eq!(
+            qwen_preset.default_base_url,
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+        );
+        assert_eq!(qwen_preset.default_model, "qwen-flash");
+        assert_eq!(provider_display_label("qwen"), "Alibaba Bailian (Global)");
+
+        let legacy_qwen_cfg = AgentLlmConfig {
+            provider: "qwen".to_owned(),
+            base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".to_owned(),
+            model: "qwen-flash".to_owned(),
+            reasoning_effort: None,
+            api_key: "sk-legacy-qwen-key".to_owned(),
+            oauth: None,
+        }
+        .normalized_and_validated()
+        .expect("legacy qwen config validates cleanly");
+        assert_eq!(legacy_qwen_cfg.provider, "bailian-intl");
+        assert_eq!(
+            legacy_qwen_cfg.relay_metadata().provider_label.as_deref(),
+            Some("Alibaba Bailian (Global)")
+        );
+
+        // Existing DeepSeek, OpenRouter, Zhipu GLM, OpenAI, Codex, and Ollama presets remain intact.
+        for existing_id in [
+            "deepseek",
+            "openrouter",
+            "glm",
+            "openai",
+            "openai-codex",
+            "ollama",
+            "lmstudio",
+            "vllm",
+            "custom",
+        ] {
+            assert!(
+                find_llm_provider_preset(existing_id).is_some(),
+                "existing preset '{existing_id}' must be preserved"
+            );
+        }
     }
 }

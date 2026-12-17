@@ -349,20 +349,46 @@ while ([string]::IsNullOrWhiteSpace($VaultPath) -or -not (Test-Path -LiteralPath
 
 # 4b. Optional Step 3/3: Configure local Agent LLM Relay (stored ONLY in ACL-protected config.json on this PC)
 $LlmPresets = @{
-    '1' = @{ id = 'openai-codex'; label = 'ChatGPT (Codex OAuth)'; url = 'https://chatgpt.com/backend-api/codex';                    model = 'gpt-6.3-astra';          reasoningEffort = 'medium'; requiresKey = $false; usesOAuth = $true }
-    '2' = @{ id = 'deepseek';     label = 'DeepSeek';              url = 'https://api.deepseek.com/v1';                              model = 'deepseek-flash';         reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
-    '3' = @{ id = 'qwen';         label = 'Qwen (DashScope)';      url = 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1';   model = 'qwen-flash';             reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
-    '4' = @{ id = 'glm';          label = 'Zhipu GLM';             url = 'https://open.bigmodel.cn/api/paas/v4';                     model = 'glm-4.7-flash';          reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
-    '5' = @{ id = 'openrouter';   label = 'OpenRouter';            url = 'https://openrouter.ai/api/v1';                             model = 'deepseek/deepseek-chat'; reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
-    '6' = @{ id = 'openai';       label = 'OpenAI (API Key)';      url = 'https://api.openai.com/v1';                                model = 'gpt-4o-mini';            reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
-    '7' = @{ id = 'ollama';       label = 'Ollama (Local PC)';     url = 'http://127.0.0.1:11434/v1';                                model = 'qwen2.5:14b';            reasoningEffort = '';       requiresKey = $false; usesOAuth = $false }
-    '8' = @{ id = 'custom';       label = 'Custom OpenAI URL';     url = '';                                                         model = '';                       reasoningEffort = '';       requiresKey = $false; usesOAuth = $false }
+    '1'  = @{ id = 'deepseek';         label = 'DeepSeek';                  hint = 'Official API - deepseek-flash';         url = 'https://api.deepseek.com/v1';                              model = 'deepseek-flash';                         reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '2'  = @{ id = 'bailian-intl';     label = 'Alibaba Bailian (Global)';  hint = 'No data retention - Singapore/Global';  url = 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1';   model = 'qwen-flash';                             reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '3'  = @{ id = 'bailian-cn';       label = 'Alibaba Bailian (China)';   hint = 'Mainland China - Qwen & DeepSeek';      url = 'https://dashscope.aliyuncs.com/compatible-mode/v1';        model = 'qwen-flash';                             reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '4'  = @{ id = 'tencent-tokenhub'; label = 'Tencent TokenHub';          hint = 'No data retention - China & Global';    url = 'https://api.lkeap.cloud.tencent.com/v1';                   model = 'deepseek-flash';                         reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '5'  = @{ id = 'volcano-ark';      label = 'Volcano Engine Ark';        hint = 'Mainland China - High throughput';      url = 'https://ark.cn-beijing.volces.com/api/v3';                 model = 'deepseek-flash';                         reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '6'  = @{ id = 'openrouter';       label = 'OpenRouter';                hint = 'No data retention option - Global';     url = 'https://openrouter.ai/api/v1';                             model = 'deepseek/deepseek-chat';                 reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '7'  = @{ id = 'fireworks';        label = 'Fireworks AI';              hint = 'No data retention - US & Europe';       url = 'https://api.fireworks.ai/inference/v1';                    model = 'accounts/fireworks/models/deepseek-v3';  reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '8'  = @{ id = 'glm';              label = 'Zhipu GLM';                 hint = 'Mainland China - glm-4.7-flash';        url = 'https://open.bigmodel.cn/api/paas/v4';                     model = 'glm-4.7-flash';                          reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '9'  = @{ id = 'openai';           label = 'OpenAI (API Key)';          hint = 'Official API - Global';                 url = 'https://api.openai.com/v1';                                model = 'gpt-4o-mini';                            reasoningEffort = '';       requiresKey = $true;  usesOAuth = $false }
+    '10' = @{ id = 'ollama';           label = 'Ollama (Local PC)';         hint = 'Runs locally - 127.0.0.1';              url = 'http://127.0.0.1:11434/v1';                                model = 'qwen2.5:14b';                            reasoningEffort = '';       requiresKey = $false; usesOAuth = $false }
+    '11' = @{ id = 'custom';           label = 'Custom OpenAI URL';         hint = 'vLLM / LM Studio / custom gateway';     url = '';                                                         model = '';                                       reasoningEffort = '';       requiresKey = $false; usesOAuth = $false }
+    '12' = @{ id = 'openai-codex';     label = 'ChatGPT (Codex OAuth)';     hint = 'Optional browser/device OAuth login';   url = 'https://chatgpt.com/backend-api/codex';                    model = 'gpt-6.3-astra';                          reasoningEffort = 'medium'; requiresKey = $false; usesOAuth = $true  }
+}
+$LlmProviderAliases = @{
+    'qwen'             = 'bailian-intl'
+    'dashscope'        = 'bailian-intl'
+    'dashscope-intl'   = 'bailian-intl'
+    'bailian_intl'     = 'bailian-intl'
+    'bailian_cn'       = 'bailian-cn'
+    'dashscope-cn'     = 'bailian-cn'
+    'tencent_tokenhub' = 'tencent-tokenhub'
+    'tokenhub'         = 'tencent-tokenhub'
+    'lkeap'            = 'tencent-tokenhub'
+    'volcano_ark'      = 'volcano-ark'
+    'volcengine'       = 'volcano-ark'
+    'ark'              = 'volcano-ark'
+    'fireworks-ai'     = 'fireworks'
+    'codex'            = 'openai-codex'
+    'chatgpt'          = 'openai-codex'
+    'chatgpt-codex'    = 'openai-codex'
 }
 $UseCodexOAuth = $false
 $LlmSummaryLabel = ''
 if (-not [string]::IsNullOrWhiteSpace($LlmProvider)) {
     $normalizedLlmProv = $LlmProvider.Trim().ToLowerInvariant()
-    if ($normalizedLlmProv -in @('openai-codex', 'codex', 'chatgpt', 'chatgpt-codex')) {
+    if ($LlmProviderAliases.ContainsKey($normalizedLlmProv)) {
+        $normalizedLlmProv = $LlmProviderAliases[$normalizedLlmProv]
+        $LlmProvider = $normalizedLlmProv
+    }
+    if ($normalizedLlmProv -eq 'openai-codex') {
         $LlmProvider = 'openai-codex'
         $UseCodexOAuth = $true
         $LlmSummaryLabel = 'ChatGPT (Codex OAuth)'
@@ -384,18 +410,24 @@ $ConfigureLlm = (-not $SkipLlm) -and (
 if ($IsInteractive -and (-not $SkipLlm) -and (-not $ConfigureLlm)) {
     Write-Host ''
     Write-Host 'Step 3/3 (Optional) - Cross-Device Zero-Knowledge LLM Relay:' -ForegroundColor White
-    Write-Host '  Sign in with ChatGPT (Codex OAuth — no API key needed) or enter an LLM API key once here' -ForegroundColor DarkGray
+    Write-Host '  Enter an LLM API key once here (or configure local Ollama / optional ChatGPT Codex OAuth)' -ForegroundColor DarkGray
     Write-Host '  so your phone, iPad & all browsers chat automatically. Credentials stay strictly on this PC.' -ForegroundColor DarkGray
-    Write-Host '  [1] Sign in with ChatGPT (Codex OAuth — browser login, zero API key)' -ForegroundColor Green
-    Write-Host '  [2] DeepSeek  [3] Qwen  [4] Zhipu GLM  [5] OpenRouter  [6] OpenAI (API Key)  [7] Local Ollama  [8] Custom  [Enter] Skip' -ForegroundColor DarkCyan
-    $llmChoice = (Read-Host '  Choose LLM provider [Enter to skip for browser-only BYOK]').Trim()
+    Write-Host '  Standard BYOK API keys & local models (recommended):' -ForegroundColor White
+    foreach ($key in @('1','2','3','4','5','6','7','8','9','10','11')) {
+        $p = $LlmPresets[$key]
+        Write-Host ("  [{0,2}] {1,-26} - {2}" -f $key, $p.label, $p.hint) -ForegroundColor DarkCyan
+    }
+    Write-Host '  Optional third-party subscription login:' -ForegroundColor White
+    Write-Host '  [12] ChatGPT (Codex OAuth)      - Optional browser/device login under OpenAI Terms of Use' -ForegroundColor Green
+    $llmChoice = (Read-Host '  Choose LLM provider [number or id, Enter to skip for browser-only BYOK]').Trim()
     if (-not [string]::IsNullOrWhiteSpace($llmChoice)) {
         $chosenPreset = $null
         $choiceLower = $llmChoice.ToLowerInvariant()
+        if ($LlmProviderAliases.ContainsKey($choiceLower)) {
+            $choiceLower = $LlmProviderAliases[$choiceLower]
+        }
         if ($LlmPresets.ContainsKey($llmChoice)) {
             $chosenPreset = $LlmPresets[$llmChoice]
-        } elseif ($choiceLower -in @('openai-codex', 'codex', 'chatgpt', 'chatgpt-codex')) {
-            $chosenPreset = $LlmPresets['1']
         } else {
             foreach ($entry in $LlmPresets.Values) {
                 if ($entry.id -eq $choiceLower) {
@@ -405,7 +437,7 @@ if ($IsInteractive -and (-not $SkipLlm) -and (-not $ConfigureLlm)) {
             }
         }
         if ($null -eq $chosenPreset) {
-            $chosenPreset = $LlmPresets['8']
+            $chosenPreset = $LlmPresets['11']
         }
 
         $LlmProvider = $chosenPreset.id

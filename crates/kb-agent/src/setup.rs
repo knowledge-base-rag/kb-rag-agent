@@ -41,6 +41,22 @@ use crate::service::{CommandRunner, ServiceInstallReport, ServiceLayout, install
 
 pub const DEFAULT_HOSTED_SERVER_URL: &str = "https://kb-rag.syzroy.com";
 
+/// Standard BYOK API-key and local provider presets shown ahead of optional third-party Codex OAuth
+/// in Step 3/4 of the interactive `kb-rag-agent setup` wizard.
+const SETUP_STANDARD_PROVIDER_IDS: &[&str] = &[
+    "deepseek",
+    "bailian-intl",
+    "bailian-cn",
+    "tencent-tokenhub",
+    "volcano-ark",
+    "openrouter",
+    "fireworks",
+    "glm",
+    "openai",
+    "ollama",
+    "custom",
+];
+
 /// Input options for `kb-rag-agent setup`.
 #[derive(Debug, Clone)]
 pub struct SetupOptions {
@@ -382,20 +398,22 @@ pub async fn run_setup_wizard<R: SetupInput, W: Write>(
             "  Credentials stay strictly in your local config.json (0600 / NTFS ACL, never uploaded)."
         )?;
         writeln!(writer, "  Standard BYOK API keys & local models (recommended):")?;
-        writeln!(
-            writer,
-            "  [1] DeepSeek  [2] OpenRouter  [3] OpenAI  [4] Qwen  [5] Zhipu GLM"
-        )?;
-        writeln!(
-            writer,
-            "  [6] Ollama (Local)  [7] Custom OpenAI-compatible (vLLM / LM Studio / Anthropic gateway)"
-        )?;
+        for (idx, preset_id) in SETUP_STANDARD_PROVIDER_IDS.iter().enumerate() {
+            if let Some(preset) = find_llm_provider_preset(preset_id) {
+                writeln!(writer, "  [{:>2}] {:<26} — {}", idx + 1, preset.label, preset.hint)?;
+            }
+        }
+        let codex_option_num = SETUP_STANDARD_PROVIDER_IDS.len() + 1;
         writeln!(writer, "  Optional third-party subscription login:")?;
         writeln!(
             writer,
-            "  [8] ChatGPT (Codex OAuth — optional browser/device login under OpenAI Terms of Use)"
+            "  [{codex_option_num:>2}] ChatGPT (Codex OAuth — optional browser/device login under OpenAI Terms of Use)"
         )?;
-        let choice = prompt_line(reader, writer, "  Choose provider [Enter to skip / keep current]: ")?;
+        let choice = prompt_line(
+            reader,
+            writer,
+            "  Choose provider [number or id, Enter to skip / keep current]: ",
+        )?;
         if !choice.is_empty()
             && let Some(new_llm) = prompt_optional_llm(
                 &choice,
@@ -507,23 +525,22 @@ async fn prompt_optional_llm<R: SetupInput, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<Option<AgentLlmConfig>> {
-    let provider_id = match choice.trim().to_ascii_lowercase().as_str() {
-        "1" | "deepseek" => "deepseek",
-        "2" | "openrouter" => "openrouter",
-        "3" | "openai" => "openai",
-        "4" | "qwen" => "qwen",
-        "5" | "glm" => "glm",
-        "6" | "ollama" => "ollama",
-        "7" | "custom" => "custom",
-        "8" | "openai-codex" | "codex" | "chatgpt" => OPENAI_CODEX_PROVIDER_ID,
-        other => {
-            if let Some(preset) = find_llm_provider_preset(other) {
-                preset.id
-            } else {
-                writeln!(writer, "  Unrecognized selection '{choice}' — skipping LLM setup.")?;
-                return Ok(None);
-            }
+    let trimmed_choice = choice.trim();
+    let codex_option_num = SETUP_STANDARD_PROVIDER_IDS.len() + 1;
+    let provider_id = if let Ok(num) = trimmed_choice.parse::<usize>() {
+        if num >= 1 && num <= SETUP_STANDARD_PROVIDER_IDS.len() {
+            SETUP_STANDARD_PROVIDER_IDS[num - 1]
+        } else if num == codex_option_num {
+            OPENAI_CODEX_PROVIDER_ID
+        } else {
+            writeln!(writer, "  Unrecognized selection '{choice}' — skipping LLM setup.")?;
+            return Ok(None);
         }
+    } else if let Some(preset) = find_llm_provider_preset(trimmed_choice) {
+        preset.id
+    } else {
+        writeln!(writer, "  Unrecognized selection '{choice}' — skipping LLM setup.")?;
+        return Ok(None);
     };
 
     if provider_id == OPENAI_CODEX_PROVIDER_ID {
@@ -736,9 +753,9 @@ mod tests {
         // Scripted stdin:
         // 1. bad token -> retry with valid token
         // 2. tilde vault path
-        // 3. LLM choice: 6 (Ollama), Enter (default URL), Enter (default model), Enter (no key)
+        // 3. LLM choice: 10 (Ollama), Enter (default URL), Enter (default model), Enter (no key)
         // 4. Service install: y
-        let scripted = "bad_token\nkbr_live_valid_token_9876543210\n~/My Vault\n6\n\n\n\ny\n";
+        let scripted = "bad_token\nkbr_live_valid_token_9876543210\n~/My Vault\n10\n\n\n\ny\n";
         let mut reader = BufReadInput(Cursor::new(scripted.as_bytes()));
         let mut out = Vec::new();
         let runner = RecordingRunner::new();
@@ -769,16 +786,26 @@ mod tests {
             printed.contains("Standard BYOK API keys & local models (recommended):"),
             "setup menu should lead with standard BYOK API keys & local models: {printed}"
         );
-        let deepseek_pos = printed.find("[1] DeepSeek").expect("DeepSeek listed first");
+        let deepseek_pos = printed.find("[ 1] DeepSeek").expect("DeepSeek listed first");
+        let bailian_pos = printed
+            .find("[ 2] Alibaba Bailian (Global)")
+            .expect("Alibaba Bailian (Global) listed with ZDR hint");
         let ollama_pos = printed
-            .find("[6] Ollama (Local)")
+            .find("[10] Ollama (Local)")
             .expect("Ollama listed ahead of Codex");
         let codex_pos = printed
-            .find("[8] ChatGPT (Codex OAuth")
+            .find("[12] ChatGPT (Codex OAuth")
             .expect("Codex listed as optional");
         assert!(
-            deepseek_pos < ollama_pos && ollama_pos < codex_pos,
+            deepseek_pos < bailian_pos && bailian_pos < ollama_pos && ollama_pos < codex_pos,
             "BYOK & Ollama options must appear before optional ChatGPT (Codex OAuth)"
+        );
+        assert!(
+            printed.contains("No data retention · Singapore/Global")
+                && printed.contains("Tencent TokenHub")
+                && printed.contains("Volcano Engine Ark")
+                && printed.contains("Fireworks AI"),
+            "setup wizard should display CN & Global ZDR provider presets with region/privacy hints: {printed}"
         );
         assert!(
             !printed.contains("kbr_live_valid_token_9876543210"),
@@ -916,6 +943,81 @@ mod tests {
         assert_eq!(retry_report.mounts.len(), 1);
         assert!(retry_report.mounts[0].is_unprefixed());
         assert!(String::from_utf8(retry_out).unwrap().contains("Invalid --vault"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interactive_setup_supports_zdr_presets_and_legacy_qwen_alias() {
+        let dir = make_temp_dir("zdr_presets");
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+
+        let cfg_path = dir.join("config.json");
+        let layout = ServiceLayout::resolve_from_env(
+            ServicePlatform::MacosLaunchd,
+            dir.join("bin").join("kb-rag-agent"),
+            cfg_path.clone(),
+            Some(dir.clone().into_os_string()),
+            None,
+            None,
+            None,
+            None,
+            Some(501),
+        )
+        .unwrap();
+
+        // 1. Select Tencent TokenHub by menu number [4], accept default URL & model, supply API key.
+        let scripted_tokenhub = format!(
+            "kbr_live_zdr_token_12345678\n{}\n4\n\n\nsk-tokenhub-test-key\nn\n",
+            vault.display()
+        );
+        let mut reader = BufReadInput(Cursor::new(scripted_tokenhub.as_bytes()));
+        let mut out = Vec::new();
+        let runner = RecordingRunner::new();
+        let report = run_setup_wizard(
+            SetupOptions::default(),
+            &layout,
+            Some(&dir),
+            &runner,
+            &mut reader,
+            &mut out,
+        )
+        .await
+        .expect("tencent-tokenhub setup succeeds");
+        assert!(report.llm_configured);
+        let saved = load_config(&cfg_path).expect("saved tokenhub config");
+        let llm = saved.llm.expect("llm configured");
+        assert_eq!(llm.provider, "tencent-tokenhub");
+        assert_eq!(llm.base_url, "https://api.lkeap.cloud.tencent.com/v1");
+        assert_eq!(llm.model, "deepseek-flash");
+        assert_eq!(llm.api_key, "sk-tokenhub-test-key");
+
+        // 2. Select legacy `qwen` alias by name -> resolves cleanly to `bailian-intl`.
+        let scripted_qwen = format!(
+            "kbr_live_zdr_token_12345678\n{}\nqwen\n\n\nsk-bailian-test-key\nn\n",
+            vault.display()
+        );
+        let mut reader2 = BufReadInput(Cursor::new(scripted_qwen.as_bytes()));
+        let mut out2 = Vec::new();
+        run_setup_wizard(
+            SetupOptions::default(),
+            &layout,
+            Some(&dir),
+            &runner,
+            &mut reader2,
+            &mut out2,
+        )
+        .await
+        .expect("legacy qwen alias setup succeeds");
+        let saved_qwen = load_config(&cfg_path).expect("saved qwen alias config");
+        let llm_qwen = saved_qwen.llm.expect("llm configured via qwen alias");
+        assert_eq!(llm_qwen.provider, "bailian-intl");
+        assert_eq!(
+            llm_qwen.base_url,
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+        );
+        assert_eq!(llm_qwen.model, "qwen-flash");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

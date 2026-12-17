@@ -326,7 +326,13 @@ ET";
 fn pdf_cjk_tounicode_extracts_cleanly_while_missing_cmap_flags_garble() {
     let valid_cjk = build_cjk_tounicode_pdf(true);
     let doc = ingest_file_bytes("papers/cjk_guide.pdf", &valid_cjk, "pending");
-    assert_eq!(doc.overall_status, PageTrustStatus::Verified);
+    assert_eq!(
+        doc.overall_status,
+        PageTrustStatus::Verified,
+        "expected Verified, got flags={:?}, units={:?}",
+        doc.document_flags,
+        doc.units
+    );
     assert_eq!(doc.units[0].status, PageTrustStatus::Verified);
     assert!(
         doc.units[0].markdown.contains("知识库检索系统"),
@@ -532,7 +538,13 @@ fn docx_extracts_headings_tables_lists_and_strips_tracked_deletions_and_hidden_t
 
     let doc = ingest_file_bytes("contracts/msa.docx", &docx_bytes, "pending");
     assert_eq!(doc.source_type, SourceDocType::Docx);
-    assert_eq!(doc.overall_status, PageTrustStatus::Verified);
+    assert_eq!(
+        doc.overall_status,
+        PageTrustStatus::Verified,
+        "expected Verified, got flags={:?}, units={:?}",
+        doc.document_flags,
+        doc.units
+    );
     assert_eq!(doc.units.len(), 2);
     assert_eq!(doc.units[0].heading.as_deref(), Some("Master Services Agreement"));
     assert_eq!(doc.units[1].heading.as_deref(), Some("Fee Schedule"));
@@ -1097,4 +1109,193 @@ fn diff_review_security_and_correctness_regressions() {
         .find(|d| d.source_rel_path == "_inbox/pending_copy.pdf")
         .expect("pending_copy.pdf status");
     assert_eq!(pending_entry.state, "pending_review");
+}
+
+#[test]
+fn pdf_plain_single_column_bom_lines_preserve_verbatim_quotes_without_spurious_pipe_tables() {
+    // Mirrors `hardware_bom_2026.pdf`: plain single-column lines starting with aligned prefixes
+    // (`Item 1:`, `Item 2:`, ...) that previously caused `pdf_oxide`'s word-level table heuristic
+    // to emit spurious `| Item | 1: | Dual-Socket | ... |` pipe tables and duplicate page text.
+    let raw_page1_lines = [
+        "HELIOS LAB SERVER BILL OF MATERIALS (FY2026)",
+        "Item 1: Dual-Socket EPYC Chassis (Qty 2) - Subtotal $14,400",
+        "Item 2: Enterprise NVMe 7.68TB Drives (Qty 8) - Subtotal $9,600",
+        "Item 3: 100GbE Top-of-Rack Switch (Qty 1) - Subtotal $6,200",
+        "Item 4: Redundant UPS Battery Module (Qty 2) - Subtotal $3,800",
+    ];
+    let raw_page2_lines = [
+        "Shipping and Rack Integration Fee: $1,500",
+        "Warranty Term: 5-year next-business-day hardware replacement.",
+        "Approved By: Hardware Operations Committee (BOM-2026-09).",
+    ];
+
+    let page1 = "\
+BT
+/F1 11 Tf
+54 740 Td
+15 TL
+(HELIOS LAB SERVER BILL OF MATERIALS \\(FY2026\\)) Tj
+T* (Item 1: Dual-Socket EPYC Chassis \\(Qty 2\\) - Subtotal $14,400) Tj
+T* (Item 2: Enterprise NVMe 7.68TB Drives \\(Qty 8\\) - Subtotal $9,600) Tj
+T* (Item 3: 100GbE Top-of-Rack Switch \\(Qty 1\\) - Subtotal $6,200) Tj
+T* (Item 4: Redundant UPS Battery Module \\(Qty 2\\) - Subtotal $3,800) Tj
+ET";
+
+    let page2 = "\
+BT
+/F1 11 Tf
+54 740 Td
+15 TL
+(Shipping and Rack Integration Fee: $1,500) Tj
+T* (Warranty Term: 5-year next-business-day hardware replacement.) Tj
+T* (Approved By: Hardware Operations Committee \\(BOM-2026-09\\).) Tj
+ET";
+
+    let pdf_bytes = build_synthetic_pdf(&[page1, page2], None, &[]);
+    let doc = ingest_file_bytes("docs/hardware_bom_2026.pdf", &pdf_bytes, "pending");
+
+    assert_eq!(
+        doc.overall_status,
+        PageTrustStatus::Verified,
+        "expected Verified, got flags={:?}, units={:?}",
+        doc.document_flags,
+        doc.units
+    );
+    assert_eq!(doc.units.len(), 2);
+
+    let p1_md = &doc.units[0].markdown;
+    assert!(
+        !p1_md.contains('|'),
+        "plain single-column BOM lines must not be split into Markdown pipe tables, got:\n{p1_md}"
+    );
+    for expected_line in &raw_page1_lines {
+        assert!(
+            p1_md.contains(expected_line),
+            "expected verbatim raw PDF line '{expected_line}' in page 1 markdown, got:\n{p1_md}"
+        );
+        assert_eq!(
+            p1_md.matches(expected_line).count(),
+            1,
+            "verbatim line '{expected_line}' must appear exactly once without duplication, got:\n{p1_md}"
+        );
+    }
+
+    let p2_md = &doc.units[1].markdown;
+    assert!(
+        !p2_md.contains('|'),
+        "plain single-column page 2 lines must not contain Markdown table pipes, got:\n{p2_md}"
+    );
+    for expected_line in &raw_page2_lines {
+        assert!(
+            p2_md.contains(expected_line),
+            "expected verbatim raw PDF line '{expected_line}' in page 2 markdown, got:\n{p2_md}"
+        );
+    }
+
+    // Even when a page includes decorative horizontal divider rules above and below the BOM list,
+    // post-validation must prevent single-column lines from becoming spurious Markdown pipe tables.
+    let decorative_rules_page = "\
+q
+1 w
+54 760 m 558 760 l S
+54 640 m 558 640 l S
+Q
+BT
+/F1 11 Tf
+54 740 Td
+15 TL
+(HELIOS LAB SERVER BILL OF MATERIALS \\(FY2026\\)) Tj
+T* (Item 1: Dual-Socket EPYC Chassis \\(Qty 2\\) - Subtotal $14,400) Tj
+T* (Item 2: Enterprise NVMe 7.68TB Drives \\(Qty 8\\) - Subtotal $9,600) Tj
+T* (Item 3: 100GbE Top-of-Rack Switch \\(Qty 1\\) - Subtotal $6,200) Tj
+T* (Item 4: Redundant UPS Battery Module \\(Qty 2\\) - Subtotal $3,800) Tj
+ET";
+    let rules_pdf = build_synthetic_pdf(&[decorative_rules_page], None, &[]);
+    let rules_doc = ingest_file_bytes("docs/bom_with_rules.pdf", &rules_pdf, "pending");
+    assert_eq!(rules_doc.overall_status, PageTrustStatus::Verified);
+    let rules_md = &rules_doc.units[0].markdown;
+    assert!(
+        !rules_md.contains('|'),
+        "decorative horizontal divider rules must not turn plain BOM lines into pipe tables, got:\n{rules_md}"
+    );
+    for expected_line in &raw_page1_lines {
+        assert!(
+            rules_md.contains(expected_line),
+            "expected verbatim line '{expected_line}' on ruled-divider page, got:\n{rules_md}"
+        );
+    }
+}
+
+#[test]
+fn pdf_genuine_multi_column_tables_still_extract_as_markdown_tables() {
+    // 1. Genuine unruled multi-column PDF table with clear column gutters across 4 aligned rows.
+    let unruled_table_page = "\
+BT
+/F1 11 Tf
+1 0 0 1 54 740 Tm (Component) Tj
+1 0 0 1 280 740 Tm (Qty) Tj
+1 0 0 1 380 740 Tm (Subtotal) Tj
+1 0 0 1 54 720 Tm (EPYC Chassis) Tj
+1 0 0 1 280 720 Tm (2) Tj
+1 0 0 1 380 720 Tm ($14,400) Tj
+1 0 0 1 54 700 Tm (NVMe Drives) Tj
+1 0 0 1 280 700 Tm (8) Tj
+1 0 0 1 380 700 Tm ($9,600) Tj
+1 0 0 1 54 680 Tm (ToR Switch) Tj
+1 0 0 1 280 680 Tm (1) Tj
+1 0 0 1 380 680 Tm ($6,200) Tj
+ET";
+
+    let unruled_pdf = build_synthetic_pdf(&[unruled_table_page], None, &[]);
+    let unruled_doc = ingest_file_bytes("docs/bom_unruled_table.pdf", &unruled_pdf, "pending");
+    assert_eq!(unruled_doc.overall_status, PageTrustStatus::Verified);
+    let unruled_md = &unruled_doc.units[0].markdown;
+    assert!(
+        unruled_md.contains("|---") || unruled_md.contains("| ---"),
+        "genuine unruled multi-column PDF table should still render as Markdown table, got:\n{unruled_md}"
+    );
+    assert!(unruled_md.contains("EPYC Chassis") && unruled_md.contains("$14,400"));
+    assert!(unruled_md.contains("NVMe Drives") && unruled_md.contains("$9,600"));
+    assert!(unruled_md.contains("ToR Switch") && unruled_md.contains("$6,200"));
+
+    // 2. Genuine ruled/bordered multi-column PDF table with horizontal + vertical grid lines.
+    let ruled_table_page = "\
+q
+0.8 w
+50 755 m 460 755 l S
+50 733 m 460 733 l S
+50 713 m 460 713 l S
+50 693 m 460 693 l S
+50 673 m 460 673 l S
+50 755 m 50 673 l S
+260 755 m 260 673 l S
+350 755 m 350 673 l S
+460 755 m 460 673 l S
+Q
+BT
+/F1 11 Tf
+1 0 0 1 58 740 Tm (Quarter) Tj
+1 0 0 1 268 740 Tm (Units) Tj
+1 0 0 1 358 740 Tm (Revenue) Tj
+1 0 0 1 58 720 Tm (Q1 2026) Tj
+1 0 0 1 268 720 Tm (120) Tj
+1 0 0 1 358 720 Tm ($240,000) Tj
+1 0 0 1 58 700 Tm (Q2 2026) Tj
+1 0 0 1 268 700 Tm (145) Tj
+1 0 0 1 358 700 Tm ($290,000) Tj
+1 0 0 1 58 680 Tm (Q3 2026) Tj
+1 0 0 1 268 680 Tm (160) Tj
+1 0 0 1 358 680 Tm ($320,000) Tj
+ET";
+
+    let ruled_pdf = build_synthetic_pdf(&[ruled_table_page], None, &[]);
+    let ruled_doc = ingest_file_bytes("docs/revenue_ruled_table.pdf", &ruled_pdf, "pending");
+    assert_eq!(ruled_doc.overall_status, PageTrustStatus::Verified);
+    let ruled_md = &ruled_doc.units[0].markdown;
+    assert!(
+        ruled_md.contains("|---") || ruled_md.contains("| ---"),
+        "genuine ruled multi-column PDF table should still render as Markdown table, got:\n{ruled_md}"
+    );
+    assert!(ruled_md.contains("Q1 2026") && ruled_md.contains("$240,000"));
+    assert!(ruled_md.contains("Q3 2026") && ruled_md.contains("$320,000"));
 }

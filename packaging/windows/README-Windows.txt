@@ -23,14 +23,15 @@ FIRST-RUN SMARTSCREEN TIP / 首次运行 Windows SmartScreen 提示:
    - Step 2/3 — Obsidian Vault Folder (folder picker, local path, mapped NAS
                 drive Z:\..., or UNC share \\nas\share)
    - Step 3/3 (Optional) — Cross-Device Zero-Knowledge Agent LLM Relay:
-                Choose [1] "Sign in with ChatGPT (Codex OAuth)" to sign in
+                Enter an OpenAI-compatible API key once (DeepSeek, Alibaba
+                Bailian Global/CN, Tencent TokenHub, Volcano Engine Ark,
+                OpenRouter, Fireworks AI, Zhipu GLM, OpenAI, local Ollama, or
+                Custom) — OR choose [12] "ChatGPT (Codex OAuth)" to sign in
                 via your browser with your ChatGPT Plus/Pro/Business/Enterprise
                 subscription (zero API key needed; defaults to `gpt-6.3-astra`
-                with `medium` reasoning effort), OR enter an OpenAI-compatible
-                API key once (DeepSeek, Qwen, Zhipu GLM, OpenRouter, OpenAI,
-                local Ollama, or Custom) so your phone, iPad, and all browsers
-                chat automatically while your OAuth tokens / API key stay
-                strictly on this PC (never sent to the KB-RAG server). Once
+                with `medium` reasoning effort) — so your phone, iPad, and all
+                browsers chat automatically while your OAuth tokens / API key
+                stay strictly on this PC (never sent to the KB-RAG server). Once
                 connected, you can switch models or Codex reasoning effort live
                 directly from the KB-RAG web Model Settings modal (zero restart),
                 or run anytime in terminal:
@@ -98,13 +99,13 @@ Logs, Updates & Uninstall:
    - 第 2/3 步 — Obsidian 知识库文件夹 / 知識庫資料夾（支持弹窗选择、本机路径、
                  映射磁盘 Z:\... 或 UNC 网络共享 \\nas\share）
    - 第 3/3 步（可选）— 跨设备零知识本地 Agent LLM 中继：
-                 选择 [1]「Sign in with ChatGPT (Codex OAuth)」直接通过浏览器
-                 登录您的 ChatGPT Plus/Pro/Business/Enterprise 订阅（无需 API Key，
-                 默认模型 `gpt-6.3-astra`，推理强度 `medium`），或在此输入一次
-                 OpenAI 兼容模型 API Key（支持 DeepSeek、Qwen、智谱 GLM、
-                 OpenRouter、OpenAI、本机 Ollama 或自定义地址），手机、iPad 与所有
-                 浏览器即可零粘贴直接问答；OAuth 令牌与密钥仅保存在本机（绝不发送
-                 到 KB-RAG 服务器）。连接后可直接从网页「模型设置」弹窗实时切换模型
+                 在此输入一次 OpenAI 兼容模型 API Key（支持 DeepSeek、阿里云百炼国际/
+                 国内、腾讯云 TokenHub、火山引擎方舟 Ark、OpenRouter、Fireworks AI、
+                 智谱 GLM、OpenAI、本机 Ollama 或自定义地址），或选择 [12]「ChatGPT
+                 (Codex OAuth)」直接通过浏览器登录您的 ChatGPT Plus/Pro/Business/
+                 Enterprise 订阅（无需 API Key，默认模型 `gpt-6.3-astra`，推理强度
+                 `medium`），手机、iPad 与所有浏览器即可零粘贴直接问答；OAuth 令牌与
+                 密钥仅保存在本机（绝不发送到 KB-RAG 服务器）。连接后可直接从网页「模型设置」弹窗实时切换模型
                  与 Codex 推理强度（无需重启代理），也可随时在终端运行：
                    `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe login-openai`
                    （可指定 `--model gpt-6.3-astra --reasoning-effort medium`；

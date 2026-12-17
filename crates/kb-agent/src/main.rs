@@ -133,12 +133,13 @@ enum Commands {
 
     /// Configure (or clear) the local zero-knowledge Agent LLM Relay stored in config.json.
     ///
-    /// Recommended: standard OpenAI-compatible BYOK API keys (DeepSeek, OpenRouter, OpenAI, Qwen,
-    /// Zhipu GLM, Anthropic-compatible gateways) or local Ollama / LM Studio / vLLM. Optional
-    /// third-party ChatGPT (Codex) OAuth is also supported (`--provider openai-codex`).
+    /// Recommended: standard OpenAI-compatible BYOK API keys (DeepSeek, Alibaba Bailian Global/CN,
+    /// Tencent TokenHub, Volcano Engine Ark, OpenRouter, Fireworks AI, Zhipu GLM, OpenAI) or local
+    /// Ollama / LM Studio / vLLM. Optional third-party ChatGPT (Codex) OAuth is also supported
+    /// (`--provider openai-codex`).
     /// Credentials stay strictly on this PC/NAS (0600 / NTFS ACL) and are NEVER sent to KB-RAG servers.
     ConfigureLlm {
-        /// Provider preset ID (deepseek, openrouter, openai, qwen, glm, ollama, lmstudio, vllm, custom; or optional openai-codex/codex/chatgpt).
+        /// Provider preset ID (deepseek, bailian-intl, bailian-cn, tencent-tokenhub, volcano-ark, openrouter, fireworks, glm, openai, ollama, lmstudio, vllm, custom; legacy alias: qwen; or optional openai-codex/codex/chatgpt).
         #[arg(long, env = "KB_RAG_AGENT_LLM_PROVIDER")]
         provider: Option<String>,
         /// OpenAI-compatible base URL (e.g. https://api.deepseek.com/v1, http://127.0.0.1:11434/v1, or https://chatgpt.com/backend-api/codex).
@@ -2684,7 +2685,7 @@ fn resolve_configure_llm_input(
             .collect();
         println!("Select an LLM provider preset (standard BYOK API keys & local models first):");
         for (idx, preset) in ordered_presets.iter().enumerate() {
-            println!("  {}. {} ({})", idx + 1, preset.label, preset.id);
+            println!("  {:>2}. {} ({}) — {}", idx + 1, preset.label, preset.id, preset.hint);
         }
         let default_provider = existing.map(|c| c.provider.as_str()).unwrap_or("deepseek");
         let choice = prompt_line(&format!("Provider [number or id, default: {default_provider}]: "))?;
@@ -4108,11 +4109,69 @@ mod tests {
             "setup must accept --device-oauth"
         );
 
-        // Built-in provider preset defaults: Codex gpt-6.3-astra and DeepSeek deepseek-flash
+        // Built-in provider preset defaults: Codex gpt-6.3-astra, DeepSeek deepseek-flash,
+        // and CN & Global ZDR presets + legacy `qwen` alias.
         let codex_preset = kb_agent::config::find_llm_provider_preset("openai-codex").expect("codex preset");
         assert_eq!(codex_preset.default_model, "gpt-6.3-astra");
         let deepseek_preset = kb_agent::config::find_llm_provider_preset("deepseek").expect("deepseek preset");
         assert_eq!(deepseek_preset.default_model, "deepseek-flash");
+
+        for (provider_in, expected_id, expected_url, expected_model) in [
+            (
+                "bailian-intl",
+                "bailian-intl",
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "qwen-flash",
+            ),
+            (
+                "qwen",
+                "bailian-intl",
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "qwen-flash",
+            ),
+            (
+                "bailian-cn",
+                "bailian-cn",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "qwen-flash",
+            ),
+            (
+                "tencent-tokenhub",
+                "tencent-tokenhub",
+                "https://api.lkeap.cloud.tencent.com/v1",
+                "deepseek-flash",
+            ),
+            (
+                "volcano-ark",
+                "volcano-ark",
+                "https://ark.cn-beijing.volces.com/api/v3",
+                "deepseek-flash",
+            ),
+            (
+                "fireworks",
+                "fireworks",
+                "https://api.fireworks.ai/inference/v1",
+                "accounts/fireworks/models/deepseek-v3",
+            ),
+        ] {
+            let resolved = super::resolve_configure_llm_input(
+                Some(provider_in.to_owned()),
+                None,
+                None,
+                None,
+                Some("sk-zdr-preset-key".to_owned()),
+                false,
+                Some(&llm),
+            )
+            .unwrap_or_else(|e| panic!("configure-llm preset {provider_in} failed: {e}"));
+            let valid = resolved
+                .normalized_and_validated()
+                .unwrap_or_else(|e| panic!("validate preset {provider_in} failed: {e}"));
+            assert_eq!(valid.provider, expected_id);
+            assert_eq!(valid.base_url, expected_url);
+            assert_eq!(valid.model, expected_model);
+            assert_eq!(valid.api_key, "sk-zdr-preset-key");
+        }
 
         // Alias normalization for openai-codex / codex / chatgpt and legacy JSON backward compatibility
         let legacy_json = r#"{"provider":"deepseek","base_url":"https://api.deepseek.com/v1","model":"deepseek-chat","api_key":"sk-legacy"}"#;
@@ -4313,7 +4372,11 @@ mod tests {
             ConfigLlmReloadOutcome::Updated(r) => r,
             _ => panic!("expected Updated after switching provider"),
         };
-        assert_eq!(relay2.metadata().provider_label.as_deref(), Some("Qwen"));
+        // Legacy `qwen` provider ID resolves cleanly to Alibaba Bailian (Global)
+        assert_eq!(
+            relay2.metadata().provider_label.as_deref(),
+            Some("Alibaba Bailian (Global)")
+        );
         assert_eq!(relay2.metadata().model.as_deref(), Some("qwen-flash"));
 
         // 6. Malformed JSON on disk -> Error once (caller preserves active relay2), then Unchanged until fixed
