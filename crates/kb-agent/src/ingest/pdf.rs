@@ -1,10 +1,13 @@
+use std::collections::HashSet;
 use std::panic::{self, AssertUnwindSafe};
 
 use kb_sync::crypto::hash_bytes_blake3;
 use pdf_oxide::PdfDocument;
 use pdf_oxide::converters::ConversionOptions;
+use pdf_oxide::elements::PathContent;
 use pdf_oxide::fonts::MappingProvenance;
 use pdf_oxide::layout::{TextChar, TextSpan};
+use pdf_oxide::structure::find_table_elements_all_pages;
 
 use crate::ingest::audit::{
     ExtractedDocument, ExtractedUnit, ExtractionRiskFlag, MAX_BINARY_DOC_BYTES, MAX_EXTRACTED_MD_BYTES, MAX_PDF_PAGES,
@@ -155,12 +158,18 @@ fn extract_pdf_inner(
         );
     }
 
-    let md_options = ConversionOptions {
-        detect_headings: true,
-        include_images: false,
-        embed_images: false,
-        ..Default::default()
-    };
+    let tagged_table_pages: HashSet<u32> = doc
+        .structure_tree()
+        .ok()
+        .flatten()
+        .map(|tree| {
+            find_table_elements_all_pages(&tree)
+                .into_iter()
+                .filter(|(_, elems)| !elems.is_empty())
+                .map(|(page, _)| page)
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut units: Vec<ExtractedUnit> = Vec::with_capacity(page_count);
     let mut cumulative_md_bytes: usize = 0;
@@ -176,6 +185,17 @@ fn extract_pdf_inner(
             .ok();
 
         let spans = doc.extract_spans(page_idx).unwrap_or_default();
+        let chars = if !spans.is_empty() {
+            doc.extract_chars(page_idx).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let table_paths: Vec<PathContent> = doc
+            .extract_paths(page_idx)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(PathContent::is_table_primitive)
+            .collect();
 
         // Check raw extracted span text for secrets FIRST (catches secrets even in hidden/unverified text).
         let mut raw_span_text = String::new();
@@ -216,11 +236,30 @@ fn extract_pdf_inner(
             }
         }
 
+        let page_table_evidence = analyze_page_table_evidence(
+            tagged_table_pages.contains(&(page_idx as u32)),
+            &spans,
+            &chars,
+            &table_paths,
+        );
+        let page_md_options = ConversionOptions {
+            detect_headings: true,
+            include_images: false,
+            embed_images: false,
+            extract_tables: page_table_evidence.should_extract_tables(),
+            ..Default::default()
+        };
+
         let extracted_md = doc
-            .to_markdown(page_idx, &md_options)
+            .to_markdown(page_idx, &page_md_options)
             .or_else(|_| doc.extract_text(page_idx))
             .unwrap_or_default();
-        let cleaned_md = normalize_extracted_page_markdown(&extracted_md);
+        let sanitized_md = if page_table_evidence.should_extract_tables() && !page_table_evidence.has_tagged_table {
+            sanitize_spurious_markdown_tables(&extracted_md, &page_table_evidence)
+        } else {
+            extracted_md
+        };
+        let cleaned_md = normalize_extracted_page_markdown(&sanitized_md);
 
         // Secret quarantine across ALL extracted text AND raw content stream literal text.
         if contains_secret_material(&cleaned_md)
@@ -264,12 +303,8 @@ fn extract_pdf_inner(
             flags.push(ExtractionRiskFlag::ImageOnlyOrScanned);
         }
 
-        let multi_col_uncertain = detect_multi_column_uncertainty(&spans)
-            || (!spans.is_empty()
-                && doc
-                    .extract_chars(page_idx)
-                    .map(|chars| detect_same_row_char_overlap(&chars))
-                    .unwrap_or(false));
+        let multi_col_uncertain =
+            detect_multi_column_uncertainty(&spans) || (!chars.is_empty() && detect_same_row_char_overlap(&chars));
         if multi_col_uncertain {
             flags.push(ExtractionRiskFlag::MultiColumnOrderUncertain);
         }
@@ -730,4 +765,614 @@ fn detect_same_row_char_overlap(chars: &[TextChar]) -> bool {
     }
 
     collision_rows.len() >= 3
+}
+
+/// Minimum horizontal gap (in points) between adjacent visible glyphs on the same baseline
+/// required to treat them as belonging to distinct unruled table columns (also scaled by font size).
+const MIN_TABLE_COLUMN_GAP_PT: f32 = 12.0;
+/// Multiplier of row font size for unruled column gutter detection (normal single word space is
+/// ~0.25–0.55× font size; justified prose stays under ~0.9×; genuine table gutters exceed 1.4×).
+const TABLE_COLUMN_GAP_FONT_FACTOR: f32 = 1.4;
+/// Baseline vertical grouping tolerance (in points) when clustering characters/spans into rows.
+const TABLE_ROW_Y_TOLERANCE_PT: f32 = 4.5;
+/// Horizontal alignment tolerance (in points) for matching column edges across visual rows.
+const TABLE_COLUMN_ALIGN_TOLERANCE_PT: f32 = 16.0;
+
+#[derive(Debug, Clone)]
+struct VisualPdfRow {
+    y_min: f32,
+    y_max: f32,
+    x_min: f32,
+    x_max: f32,
+    segment_bounds: Vec<(f32, f32)>,
+    compact_key: String,
+    plain_text: String,
+}
+
+#[derive(Debug, Default)]
+struct PageTableEvidence {
+    has_tagged_table: bool,
+    has_ruled_table_grid: bool,
+    has_unruled_tabular_rows: bool,
+    visual_rows: Vec<VisualPdfRow>,
+    /// Vertical divider segments `(x, y_min, y_max)` derived from vertical ruling lines and cell rects.
+    vertical_dividers: Vec<(f32, f32, f32)>,
+}
+
+impl PageTableEvidence {
+    fn should_extract_tables(&self) -> bool {
+        self.has_tagged_table || self.has_ruled_table_grid || self.has_unruled_tabular_rows
+    }
+
+    fn row_has_vertical_rule_divider(&self, row: &VisualPdfRow) -> bool {
+        let inner_left = row.x_min + 2.0;
+        let inner_right = row.x_max - 2.0;
+        if inner_left >= inner_right {
+            return false;
+        }
+        self.vertical_dividers.iter().any(|&(vx, vy0, vy1)| {
+            vx > inner_left && vx < inner_right && vy1 >= row.y_min - 3.0 && vy0 <= row.y_max + 3.0
+        })
+    }
+}
+
+/// Analyze a PDF page's geometry (tagged `/Table` elements, vector ruling paths, and visual row
+/// column gutters) to decide whether `pdf_oxide`'s spatial table detector should run and to
+/// post-validate emitted Markdown pipe tables against spurious single-column word splitting.
+fn analyze_page_table_evidence(
+    has_tagged_table: bool,
+    spans: &[TextSpan],
+    chars: &[TextChar],
+    table_paths: &[PathContent],
+) -> PageTableEvidence {
+    let mut h_lines = 0usize;
+    let mut v_lines = 0usize;
+    let mut rects = 0usize;
+    let mut vertical_dividers: Vec<(f32, f32, f32)> = Vec::new();
+
+    for path in table_paths {
+        let bx = path.bbox;
+        if !bx.x.is_finite() || !bx.y.is_finite() || !bx.width.is_finite() || !bx.height.is_finite() {
+            continue;
+        }
+        let y0 = bx.y;
+        let y1 = bx.y + bx.height.max(0.0);
+        if path.is_rectangle() {
+            rects += 1;
+            if bx.height >= 4.0 {
+                vertical_dividers.push((bx.x, y0, y1));
+                vertical_dividers.push((bx.x + bx.width.max(0.0), y0, y1));
+            }
+        } else if path.is_horizontal_line(2.0) {
+            h_lines += 1;
+        } else if path.is_vertical_line(2.0) {
+            v_lines += 1;
+            let vx = bx.x + bx.width.max(0.0) * 0.5;
+            vertical_dividers.push((vx, y0, y1));
+        }
+    }
+
+    let has_ruled_table_grid = rects >= 2 || (h_lines >= 1 && v_lines >= 1) || h_lines >= 2;
+    let visual_rows = build_visual_pdf_rows(spans, chars);
+    let has_unruled_tabular_rows = detect_aligned_multi_column_rows(&visual_rows);
+
+    PageTableEvidence {
+        has_tagged_table,
+        has_ruled_table_grid,
+        has_unruled_tabular_rows,
+        visual_rows,
+        vertical_dividers,
+    }
+}
+
+fn build_visual_pdf_rows(spans: &[TextSpan], chars: &[TextChar]) -> Vec<VisualPdfRow> {
+    let visible_chars: Vec<&TextChar> = chars
+        .iter()
+        .filter(|ch| {
+            !ch.char.is_whitespace()
+                && ch.bbox.x.is_finite()
+                && ch.bbox.y.is_finite()
+                && ch.bbox.width.is_finite()
+                && ch.bbox.height.is_finite()
+        })
+        .collect();
+
+    let visible_spans: Vec<&TextSpan> = spans
+        .iter()
+        .filter(|s| {
+            !s.text.trim().is_empty()
+                && s.bbox.x.is_finite()
+                && s.bbox.y.is_finite()
+                && s.bbox.width.is_finite()
+                && s.bbox.height.is_finite()
+        })
+        .collect();
+
+    if visible_chars.is_empty() {
+        return build_visual_rows_from_spans(&visible_spans);
+    }
+
+    // Group visible characters by approximate visual row baseline `y`.
+    let mut char_rows: Vec<(f32, Vec<&TextChar>)> = Vec::new();
+    for ch in visible_chars {
+        if let Some((row_y, row)) = char_rows
+            .iter_mut()
+            .find(|(y, _)| (*y - ch.bbox.y).abs() <= TABLE_ROW_Y_TOLERANCE_PT)
+        {
+            let n = row.len() as f32;
+            *row_y = (*row_y * n + ch.bbox.y) / (n + 1.0);
+            row.push(ch);
+        } else {
+            char_rows.push((ch.bbox.y, vec![ch]));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(char_rows.len());
+    for (row_y, mut row_chars) in char_rows {
+        row_chars.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
+
+        let mut font_sizes: Vec<f32> = row_chars
+            .iter()
+            .filter_map(|c| (c.font_size.is_finite() && c.font_size > 0.0).then_some(c.font_size))
+            .collect();
+        font_sizes.sort_by(f32::total_cmp);
+        let row_font_size = font_sizes
+            .get(font_sizes.len() / 2)
+            .copied()
+            .unwrap_or(11.0)
+            .clamp(6.0, 36.0);
+        let col_gap_threshold = (row_font_size * TABLE_COLUMN_GAP_FONT_FACTOR).max(MIN_TABLE_COLUMN_GAP_PT);
+        let word_space_threshold = (row_font_size * 0.18).max(1.5);
+
+        let mut segment_bounds: Vec<(f32, f32)> = Vec::new();
+        let mut char_plain = String::new();
+        let mut y_min = f32::INFINITY;
+        let mut y_max = f32::NEG_INFINITY;
+        let mut seg_x0 = row_chars[0].bbox.x;
+        let mut seg_x1 = row_chars[0].bbox.x + effective_char_width(row_chars[0], row_font_size);
+        let mut prev_x1 = seg_x1;
+
+        for (idx, ch) in row_chars.iter().enumerate() {
+            let w = effective_char_width(ch, row_font_size);
+            let ch_end = ch.bbox.x + w;
+            y_min = y_min.min(ch.bbox.y);
+            y_max = y_max.max(ch.bbox.y + ch.bbox.height.max(row_font_size * 0.8));
+
+            if idx > 0 {
+                let seg_gap = ch.bbox.x - seg_x1;
+                let prev_gap = ch.bbox.x - prev_x1;
+                if seg_gap >= col_gap_threshold {
+                    segment_bounds.push((seg_x0, seg_x1));
+                    seg_x0 = ch.bbox.x;
+                    seg_x1 = ch_end;
+                    char_plain.push(' ');
+                } else {
+                    if prev_gap >= word_space_threshold {
+                        char_plain.push(' ');
+                    }
+                    seg_x1 = seg_x1.max(ch_end);
+                }
+            }
+            char_plain.push(ch.char);
+            prev_x1 = prev_x1.max(ch_end);
+        }
+        segment_bounds.push((seg_x0, seg_x1));
+
+        let x_min = segment_bounds.first().map_or(0.0, |b| b.0);
+        let x_max = segment_bounds.last().map_or(0.0, |b| b.1);
+
+        // Prefer exact span text for verbatim spacing when spans align to this baseline row.
+        let mut matching_spans: Vec<&TextSpan> = visible_spans
+            .iter()
+            .copied()
+            .filter(|s| (s.bbox.y - row_y).abs() <= TABLE_ROW_Y_TOLERANCE_PT)
+            .collect();
+        let plain_text = if !matching_spans.is_empty() {
+            matching_spans.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
+            let joined = matching_spans
+                .iter()
+                .map(|s| s.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if compact_match_key(&joined) == compact_match_key(&char_plain) {
+                joined
+            } else {
+                char_plain
+            }
+        } else {
+            char_plain
+        };
+
+        let compact_key = compact_match_key(&plain_text);
+        if compact_key.is_empty() {
+            continue;
+        }
+
+        rows.push(VisualPdfRow {
+            y_min,
+            y_max,
+            x_min,
+            x_max,
+            segment_bounds,
+            compact_key,
+            plain_text,
+        });
+    }
+
+    rows
+}
+
+fn build_visual_rows_from_spans(visible_spans: &[&TextSpan]) -> Vec<VisualPdfRow> {
+    let mut span_rows: Vec<(f32, Vec<&TextSpan>)> = Vec::new();
+    for &span in visible_spans {
+        if let Some((row_y, row)) = span_rows
+            .iter_mut()
+            .find(|(y, _)| (*y - span.bbox.y).abs() <= TABLE_ROW_Y_TOLERANCE_PT)
+        {
+            let n = row.len() as f32;
+            *row_y = (*row_y * n + span.bbox.y) / (n + 1.0);
+            row.push(span);
+        } else {
+            span_rows.push((span.bbox.y, vec![span]));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(span_rows.len());
+    for (_, mut row_spans) in span_rows {
+        row_spans.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
+        let row_font_size = row_spans
+            .iter()
+            .find_map(|s| (s.font_size.is_finite() && s.font_size > 0.0).then_some(s.font_size))
+            .unwrap_or(11.0)
+            .clamp(6.0, 36.0);
+        let col_gap_threshold = (row_font_size * TABLE_COLUMN_GAP_FONT_FACTOR).max(MIN_TABLE_COLUMN_GAP_PT);
+
+        let mut segment_bounds: Vec<(f32, f32)> = Vec::new();
+        let mut y_min = f32::INFINITY;
+        let mut y_max = f32::NEG_INFINITY;
+        let mut seg_x0 = row_spans[0].bbox.x;
+        let mut seg_x1 = row_spans[0].bbox.x + row_spans[0].bbox.width.max(0.0);
+
+        for (idx, span) in row_spans.iter().enumerate() {
+            let span_end = span.bbox.x + span.bbox.width.max(0.0);
+            y_min = y_min.min(span.bbox.y);
+            y_max = y_max.max(span.bbox.y + span.bbox.height.max(row_font_size * 0.8));
+            if idx > 0 {
+                if span.bbox.x - seg_x1 >= col_gap_threshold {
+                    segment_bounds.push((seg_x0, seg_x1));
+                    seg_x0 = span.bbox.x;
+                    seg_x1 = span_end;
+                } else {
+                    seg_x1 = seg_x1.max(span_end);
+                }
+            }
+        }
+        segment_bounds.push((seg_x0, seg_x1));
+
+        let plain_text = row_spans
+            .iter()
+            .map(|s| s.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let compact_key = compact_match_key(&plain_text);
+        if compact_key.is_empty() {
+            continue;
+        }
+        let x_min = segment_bounds.first().map_or(0.0, |b| b.0);
+        let x_max = segment_bounds.last().map_or(0.0, |b| b.1);
+
+        rows.push(VisualPdfRow {
+            y_min,
+            y_max,
+            x_min,
+            x_max,
+            segment_bounds,
+            compact_key,
+            plain_text,
+        });
+    }
+
+    rows
+}
+
+fn effective_char_width(ch: &TextChar, row_font_size: f32) -> f32 {
+    if ch.bbox.width > 0.0 && ch.bbox.width.is_finite() {
+        ch.bbox.width
+    } else {
+        row_font_size * 0.5
+    }
+}
+
+/// Returns `true` when at least two visual rows each have >= 2 column-gutter-separated segments
+/// with >= 2 horizontally aligned columns (left, right, or center edge within tolerance).
+fn detect_aligned_multi_column_rows(rows: &[VisualPdfRow]) -> bool {
+    let multi_rows: Vec<&VisualPdfRow> = rows.iter().filter(|r| r.segment_bounds.len() >= 2).collect();
+    if multi_rows.len() < 2 {
+        return false;
+    }
+
+    for (i, row_a) in multi_rows.iter().enumerate() {
+        for row_b in &multi_rows[i + 1..] {
+            let mut aligned_cols = 0usize;
+            let mut next_b_idx = 0usize;
+            for &(ax0, ax1) in &row_a.segment_bounds {
+                let a_center = (ax0 + ax1) * 0.5;
+                if let Some(rel_idx) = row_b.segment_bounds[next_b_idx..].iter().position(|&(bx0, bx1)| {
+                    let b_center = (bx0 + bx1) * 0.5;
+                    (ax0 - bx0).abs() <= TABLE_COLUMN_ALIGN_TOLERANCE_PT
+                        || (ax1 - bx1).abs() <= TABLE_COLUMN_ALIGN_TOLERANCE_PT
+                        || (a_center - b_center).abs() <= TABLE_COLUMN_ALIGN_TOLERANCE_PT
+                }) {
+                    aligned_cols += 1;
+                    next_b_idx += rel_idx + 1;
+                    if aligned_cols >= 2 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn compact_match_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Post-validate Markdown pipe tables emitted by `pdf_oxide` on mixed or ruled pages.
+///
+/// Genuine multi-column tables (aligned column gutters or vertical cell borders) are preserved
+/// intact; spurious pipe tables whose rows correspond to single-column plain PDF lines with no
+/// column gutters and no vertical ruling dividers are collapsed back into verbatim plain lines
+/// (and any duplicate plain-paragraph echo emitted immediately beneath the table is deduplicated).
+fn sanitize_spurious_markdown_tables(markdown: &str, evidence: &PageTableEvidence) -> String {
+    let lines: Vec<&str> = markdown.lines().collect();
+    if lines.len() < 2 {
+        return markdown.to_owned();
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        if i + 1 < lines.len() && is_markdown_table_row(lines[i]) && is_markdown_table_separator(lines[i + 1]) {
+            let mut end = i + 2;
+            while end < lines.len() && is_markdown_table_row(lines[end]) {
+                end += 1;
+            }
+
+            let mut data_rows: Vec<String> = Vec::with_capacity(end - i - 1);
+            let mut plain_single_col_rows = 0usize;
+
+            for &row_line in std::iter::once(&lines[i]).chain(lines[i + 2..end].iter()) {
+                let joined = join_markdown_table_cells(row_line);
+                let row_key = compact_match_key(&joined);
+                if let Some(matched) = find_matching_visual_row(&row_key, &evidence.visual_rows) {
+                    if matched.segment_bounds.len() <= 1 && !evidence.row_has_vertical_rule_divider(matched) {
+                        plain_single_col_rows += 1;
+                    }
+                    data_rows.push(matched.plain_text.clone());
+                } else {
+                    data_rows.push(joined);
+                }
+            }
+
+            let total_data_rows = data_rows.len();
+            let is_spurious =
+                total_data_rows >= 2 && plain_single_col_rows >= 2 && plain_single_col_rows * 2 >= total_data_rows;
+
+            if is_spurious {
+                let combined_key = compact_match_key(&data_rows.join(" "));
+                for plain in data_rows {
+                    if !plain.trim().is_empty() {
+                        out.push(plain);
+                    }
+                }
+                i = end;
+                // Skip optional blank line + duplicate concatenated paragraph that `pdf_oxide`
+                // emits when single-span lines fail its table-bbox exclusion filter.
+                let mut probe = i;
+                while probe < lines.len() && lines[probe].trim().is_empty() {
+                    probe += 1;
+                }
+                if probe < lines.len() && !combined_key.is_empty() && compact_match_key(lines[probe]) == combined_key {
+                    i = probe + 1;
+                }
+                continue;
+            }
+
+            for &line in &lines[i..end] {
+                out.push(line.to_owned());
+            }
+            i = end;
+            continue;
+        }
+
+        out.push(lines[i].to_owned());
+        i += 1;
+    }
+
+    out.join("\n")
+}
+
+fn is_markdown_table_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 3
+}
+
+fn is_markdown_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !is_markdown_table_row(trimmed) {
+        return false;
+    }
+    trimmed.contains('-') && trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn join_markdown_table_cells(line: &str) -> String {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed);
+    inner
+        .split('|')
+        .map(str::trim)
+        .filter(|cell| !cell.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn find_matching_visual_row<'a>(row_key: &str, visual_rows: &'a [VisualPdfRow]) -> Option<&'a VisualPdfRow> {
+    if row_key.is_empty() {
+        return None;
+    }
+    if let Some(exact) = visual_rows.iter().find(|r| r.compact_key == row_key) {
+        return Some(exact);
+    }
+    if row_key.len() < 8 {
+        return None;
+    }
+    visual_rows.iter().find(|r| {
+        let min_len = r.compact_key.len().min(row_key.len());
+        let max_len = r.compact_key.len().max(row_key.len());
+        min_len * 10 >= max_len * 8 && (r.compact_key.contains(row_key) || row_key.contains(&r.compact_key))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn visual_row(y: f32, segments: Vec<(f32, f32)>, text: &str) -> VisualPdfRow {
+        let x_min = segments.first().map_or(0.0, |s| s.0);
+        let x_max = segments.last().map_or(0.0, |s| s.1);
+        VisualPdfRow {
+            y_min: y,
+            y_max: y + 11.0,
+            x_min,
+            x_max,
+            segment_bounds: segments,
+            compact_key: compact_match_key(text),
+            plain_text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn sanitize_collapses_spurious_single_column_table_and_deduplicates_echo_while_keeping_real_table() {
+        let evidence = PageTableEvidence {
+            has_tagged_table: false,
+            has_ruled_table_grid: false,
+            has_unruled_tabular_rows: true,
+            visual_rows: vec![
+                // Genuine 3-column table rows (wide gutters)
+                visual_row(
+                    740.0,
+                    vec![(54.0, 110.0), (280.0, 300.0), (380.0, 425.0)],
+                    "Component Qty Subtotal",
+                ),
+                visual_row(
+                    720.0,
+                    vec![(54.0, 130.0), (280.0, 288.0), (380.0, 422.0)],
+                    "EPYC Chassis 2 $14,400",
+                ),
+                // Plain single-column BOM lines (1 segment each, no column gutters)
+                visual_row(
+                    660.0,
+                    vec![(54.0, 390.0)],
+                    "Item 1: Dual-Socket EPYC Chassis (Qty 2) - Subtotal $14,400",
+                ),
+                visual_row(
+                    645.0,
+                    vec![(54.0, 385.0)],
+                    "Item 2: Enterprise NVMe 7.68TB Drives (Qty 8) - Subtotal $9,600",
+                ),
+            ],
+            vertical_dividers: Vec::new(),
+        };
+
+        let raw_md = "\
+| Component | Qty | Subtotal |
+|---|---|---|
+| EPYC Chassis | 2 | $14,400 |
+
+| Item | 1: | Dual-Socket | EPYC | Chassis (Qty | 2) - Subtotal | $14,400 |
+|---|---|---|---|---|---|---|
+| Item | 2: | Enterprise | NVMe | 7.68TB Drives | (Qty 8) - | Subtotal $9,600 |
+
+Item 1: Dual-Socket EPYC Chassis (Qty 2) - Subtotal $14,400 Item 2: Enterprise NVMe 7.68TB Drives (Qty 8) - Subtotal $9,600";
+
+        let cleaned = sanitize_spurious_markdown_tables(raw_md, &evidence);
+
+        // Genuine 3-column table stays intact
+        assert!(cleaned.contains("| Component | Qty | Subtotal |"), "got:\n{cleaned}");
+        assert!(cleaned.contains("| EPYC Chassis | 2 | $14,400 |"), "got:\n{cleaned}");
+
+        // Spurious pipe table collapsed back to verbatim single-column lines without duplicate echo
+        assert!(
+            !cleaned.contains("| Item | 1: |"),
+            "spurious BOM pipe table must be collapsed, got:\n{cleaned}"
+        );
+        assert_eq!(
+            cleaned
+                .matches("Item 1: Dual-Socket EPYC Chassis (Qty 2) - Subtotal $14,400")
+                .count(),
+            1,
+            "duplicate echo paragraph must be removed, got:\n{cleaned}"
+        );
+        assert_eq!(
+            cleaned
+                .matches("Item 2: Enterprise NVMe 7.68TB Drives (Qty 8) - Subtotal $9,600")
+                .count(),
+            1,
+            "duplicate echo paragraph must be removed, got:\n{cleaned}"
+        );
+    }
+
+    #[test]
+    fn sanitize_preserves_tightly_padded_table_separated_by_vertical_rules() {
+        let evidence = PageTableEvidence {
+            has_tagged_table: false,
+            has_ruled_table_grid: true,
+            has_unruled_tabular_rows: false,
+            visual_rows: vec![
+                visual_row(740.0, vec![(54.0, 210.0)], "Key Value"),
+                visual_row(720.0, vec![(54.0, 210.0)], "Region Tokyo"),
+            ],
+            vertical_dividers: vec![(120.0, 710.0, 755.0)],
+        };
+
+        let raw_md = "| Key | Value |\n|---|---|\n| Region | Tokyo |";
+        let cleaned = sanitize_spurious_markdown_tables(raw_md, &evidence);
+        assert_eq!(cleaned, raw_md);
+    }
+
+    #[test]
+    fn detect_aligned_multi_column_rows_rejects_single_column_and_accepts_aligned_columns() {
+        let single_col = vec![
+            visual_row(740.0, vec![(54.0, 380.0)], "Item 1: EPYC Chassis"),
+            visual_row(725.0, vec![(54.0, 375.0)], "Item 2: NVMe Drives"),
+        ];
+        assert!(!detect_aligned_multi_column_rows(&single_col));
+
+        let aligned_table = vec![
+            visual_row(
+                740.0,
+                vec![(54.0, 120.0), (280.0, 305.0), (380.0, 430.0)],
+                "Item Qty Price",
+            ),
+            visual_row(
+                720.0,
+                vec![(54.0, 130.0), (295.0, 305.0), (386.0, 430.0)],
+                "Chassis 2 $14,400",
+            ),
+        ];
+        assert!(detect_aligned_multi_column_rows(&aligned_table));
+    }
 }
