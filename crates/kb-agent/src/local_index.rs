@@ -13,10 +13,10 @@ use kb_sync::mcp_contract::SourceLocator;
 use kb_sync::paths::{detect_mime_type, is_allowed_attachment_mime, join_rel_path, normalize_rel_path};
 use kb_sync::protocol::{FileKind, IndexUpdateSummary, MAX_HEARTBEAT_INDEX_UPDATES, generate_update_event_id};
 use kb_sync::tunnel::{
-    ReadAssetResult, ReadFileResult, TunnelErrorPayload, TunnelFileSummary, TunnelFrontmatterFilter, TunnelHeading,
-    TunnelLinkInfo, TunnelParseWarning, TunnelPayload, TunnelReadNoteHeading, TunnelReadNoteOutlink,
-    TunnelReadNoteResult, TunnelRequest, TunnelRequestEnvelope, TunnelResponse, TunnelScope, TunnelToolResult,
-    VaultTreeResult, stable_file_id,
+    ReadAssetResult, ReadFileResult, SEARCH_FILTERS_APPLIED_METADATA_KEY, TunnelErrorPayload, TunnelFileSummary,
+    TunnelFrontmatterFilter, TunnelHeading, TunnelLinkInfo, TunnelParseWarning, TunnelPayload, TunnelReadNoteHeading,
+    TunnelReadNoteOutlink, TunnelReadNoteResult, TunnelRequest, TunnelRequestEnvelope, TunnelResponse, TunnelScope,
+    TunnelToolResult, VaultTreeResult, stable_file_id,
 };
 use kb_vault::{
     ExtractedLink, GrepFileRef, GrepOptions, HeadingSpan, LinkResolver, ParsedNote, VaultMapEntry, build_vault_map,
@@ -1148,6 +1148,13 @@ pub struct SearchFilters<'a> {
     pub frontmatter: &'a [TunnelFrontmatterFilter],
     pub as_of: Option<&'a str>,
     pub as_of_field: Option<&'a str>,
+}
+
+impl SearchFilters<'_> {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.frontmatter.is_empty() || self.as_of.is_some() || self.as_of_field.is_some()
+    }
 }
 
 /// Owned version of [`SearchFilters`] for crossing `spawn_blocking` boundaries in async MCP search.
@@ -4571,18 +4578,24 @@ impl LocalVaultIndex {
                 obj
             })
             .collect();
+        let mut metadata = json!({
+            "hits": total,
+            "returned": shown_count,
+            "paths": paths,
+            "hits_detail": hits_detail,
+            "ppr_related": ppr_related_meta,
+            "engine": engine,
+        });
+        if filters.is_active()
+            && let Some(map) = metadata.as_object_mut()
+        {
+            map.insert(SEARCH_FILTERS_APPLIED_METADATA_KEY.to_owned(), json!(true));
+        }
         TunnelPayload::ToolResult(TunnelToolResult {
             text_for_llm: text,
             hit_count: total as u32,
             truncated,
-            metadata: json!({
-                "hits": total,
-                "returned": shown_count,
-                "paths": paths,
-                "hits_detail": hits_detail,
-                "ppr_related": ppr_related_meta,
-                "engine": engine,
-            }),
+            metadata,
         })
     }
 
@@ -10333,6 +10346,111 @@ Actual visible finding on line 5.
                 );
             }
             other => panic!("expected ToolResult for semantic RRF filter test, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn search_notes_echoes_filters_applied_metadata_only_when_filters_are_active() {
+        let base = std::env::temp_dir().join(format!(
+            "kb_rag_search_filters_ack_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".obsidian")).unwrap();
+        std::fs::write(
+            base.join("aapl_2024.md"),
+            "---\ncompany: AAPL\nknown_at_ts: 2024-05-01\n---\n# AAPL 2024\nLiquidity schedule.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("aapl_2025.md"),
+            "---\ncompany: AAPL\nknown_at_ts: 2025-05-01\n---\n# AAPL 2025\nLiquidity schedule.\n",
+        )
+        .unwrap();
+
+        let index = LocalVaultIndex::load(&base, false).expect("load index");
+
+        // Unfiltered search omits filters_applied.
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "liquidity".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert!(!res.has_search_filters_applied());
+                assert!(res.metadata.get(SEARCH_FILTERS_APPLIED_METADATA_KEY).is_none());
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // Frontmatter-filtered search (with hits) echoes filters_applied: true.
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "liquidity".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: vec![TunnelFrontmatterFilter {
+                key: "company".to_owned(),
+                op: "eq".to_owned(),
+                value: Some(json!("AAPL")),
+            }],
+            as_of: None,
+            as_of_field: None,
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert!(res.has_search_filters_applied());
+                assert_eq!(res.hit_count, 2);
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // Frontmatter-filtered search with ZERO hits still echoes filters_applied: true.
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "liquidity".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: vec![TunnelFrontmatterFilter {
+                key: "company".to_owned(),
+                op: "eq".to_owned(),
+                value: Some(json!("NVDA")),
+            }],
+            as_of: None,
+            as_of_field: None,
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert!(res.has_search_filters_applied());
+                assert_eq!(res.hit_count, 0);
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // Point-in-time as_of search echoes filters_applied: true and excludes future notes.
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "liquidity".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: Some("2024-12-31".to_owned()),
+            as_of_field: Some("known_at_ts".to_owned()),
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert!(res.has_search_filters_applied());
+                assert_eq!(res.metadata["paths"], json!(["aapl_2024.md"]));
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&base);

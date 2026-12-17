@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,6 +9,48 @@ use crate::protocol::FileKind;
 
 /// Protocol version announced on tunnel connection handshakes.
 pub const TUNNEL_PROTOCOL_VERSION: u32 = 1;
+
+/// HTTP request header carrying comma-separated tunnel capability tokens advertised by
+/// `kb-rag-agent` when opening `GET /api/agent/v1/tunnel/events`.
+pub const TUNNEL_CAPABILITIES_HEADER: &str = "X-Agent-Capabilities";
+
+/// Tunnel capability token indicating the agent enforces `frontmatter`, `as_of`, and
+/// `as_of_field` filters on [`TunnelRequest::SearchNotes`] and echoes `filters_applied: true`
+/// in [`TunnelToolResult::metadata`].
+pub const TUNNEL_CAPABILITY_SEARCH_FILTERS: &str = "search_filters";
+
+/// Metadata key echoed as `true` in [`TunnelToolResult::metadata`] for
+/// [`TunnelRequest::SearchNotes`] whenever `frontmatter`, `as_of`, or `as_of_field` filters
+/// were validated and enforced.
+pub const SEARCH_FILTERS_APPLIED_METADATA_KEY: &str = "filters_applied";
+
+const MAX_TUNNEL_CAPABILITIES: usize = 64;
+const MAX_TUNNEL_CAPABILITY_LEN: usize = 64;
+
+/// Parse and strictly sanitize a comma-separated [`TUNNEL_CAPABILITIES_HEADER`] value into
+/// normalized lowercase capability tokens.
+#[must_use]
+pub fn parse_tunnel_capabilities(raw: Option<&str>) -> BTreeSet<String> {
+    let mut caps = BTreeSet::new();
+    let Some(header) = raw else {
+        return caps;
+    };
+    for part in header.split(',') {
+        if caps.len() >= MAX_TUNNEL_CAPABILITIES {
+            break;
+        }
+        let token = part.trim().to_ascii_lowercase();
+        if !token.is_empty()
+            && token.len() <= MAX_TUNNEL_CAPABILITY_LEN
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            caps.insert(token);
+        }
+    }
+    caps
+}
 
 /// Compute a deterministic, positive 53-bit stable `file_id` from a normalized vault-relative path.
 ///
@@ -270,6 +314,23 @@ impl TunnelRequest {
             Self::WriteStagingDraft { .. } => "write_staging_draft",
         }
     }
+
+    /// Returns the tunnel capability token required from `kb-rag-agent` to safely execute this
+    /// request without silent serde field stripping, if any.
+    #[must_use]
+    pub fn required_capability(&self) -> Option<&'static str> {
+        match self {
+            Self::SearchNotes {
+                frontmatter,
+                as_of,
+                as_of_field,
+                ..
+            } if !frontmatter.is_empty() || as_of.is_some() || as_of_field.is_some() => {
+                Some(TUNNEL_CAPABILITY_SEARCH_FILTERS)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Envelope returned from `kb-rag-agent` to `POST /api/agent/v1/tunnel/reply/{rpc_id}`.
@@ -413,6 +474,17 @@ pub struct TunnelToolResult {
     pub hit_count: u32,
     pub truncated: bool,
     pub metadata: Value,
+}
+
+impl TunnelToolResult {
+    /// Returns `true` iff the agent explicitly echoed `filters_applied: true` in tool metadata.
+    #[must_use]
+    pub fn has_search_filters_applied(&self) -> bool {
+        self.metadata
+            .get(SEARCH_FILTERS_APPLIED_METADATA_KEY)
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -787,5 +859,108 @@ mod tests {
             }
             other => panic!("expected StagingDraftWritten, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tunnel_capability_parsing_and_search_filter_gates_behave_strictly() {
+        assert!(parse_tunnel_capabilities(None).is_empty());
+        assert!(parse_tunnel_capabilities(Some("   , , ")).is_empty());
+
+        let parsed = parse_tunnel_capabilities(Some(
+            " Search_Filters, custom-cap.v2 , bad cap, ctrl\x07tok, search_filters ",
+        ));
+        assert_eq!(
+            parsed,
+            BTreeSet::from(["search_filters".to_owned(), "custom-cap.v2".to_owned()])
+        );
+
+        let too_long = "a".repeat(MAX_TUNNEL_CAPABILITY_LEN + 1);
+        assert!(parse_tunnel_capabilities(Some(&too_long)).is_empty());
+
+        let many = (0..(MAX_TUNNEL_CAPABILITIES + 10))
+            .map(|i| format!("cap_{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_tunnel_capabilities(Some(&many)).len(), MAX_TUNNEL_CAPABILITIES);
+
+        let unfiltered = TunnelRequest::SearchNotes {
+            query: "liquidity".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
+            limit: Some(5),
+            scope: TunnelScope::default(),
+        };
+        assert_eq!(unfiltered.required_capability(), None);
+
+        let with_fm = TunnelRequest::SearchNotes {
+            query: "liquidity".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: vec![TunnelFrontmatterFilter {
+                key: "company".to_owned(),
+                op: "eq".to_owned(),
+                value: Some(json!("AAPL")),
+            }],
+            as_of: None,
+            as_of_field: None,
+            limit: Some(5),
+            scope: TunnelScope::default(),
+        };
+        assert_eq!(with_fm.required_capability(), Some(TUNNEL_CAPABILITY_SEARCH_FILTERS));
+
+        let with_as_of = TunnelRequest::SearchNotes {
+            query: "liquidity".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: Some("2025-01-01".to_owned()),
+            as_of_field: None,
+            limit: Some(5),
+            scope: TunnelScope::default(),
+        };
+        assert_eq!(with_as_of.required_capability(), Some(TUNNEL_CAPABILITY_SEARCH_FILTERS));
+
+        let with_as_of_field = TunnelRequest::SearchNotes {
+            query: "liquidity".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: Some("known_at_ts".to_owned()),
+            limit: Some(5),
+            scope: TunnelScope::default(),
+        };
+        assert_eq!(
+            with_as_of_field.required_capability(),
+            Some(TUNNEL_CAPABILITY_SEARCH_FILTERS)
+        );
+        assert_eq!(TunnelRequest::VaultTree.required_capability(), None);
+
+        let acked = TunnelToolResult {
+            text_for_llm: String::new(),
+            hit_count: 0,
+            truncated: false,
+            metadata: json!({ "filters_applied": true }),
+        };
+        assert!(acked.has_search_filters_applied());
+
+        let legacy = TunnelToolResult {
+            text_for_llm: String::new(),
+            hit_count: 1,
+            truncated: false,
+            metadata: json!({ "hits": 1 }),
+        };
+        assert!(!legacy.has_search_filters_applied());
+
+        let false_flag = TunnelToolResult {
+            text_for_llm: String::new(),
+            hit_count: 1,
+            truncated: false,
+            metadata: json!({ "filters_applied": false }),
+        };
+        assert!(!false_flag.has_search_filters_applied());
     }
 }

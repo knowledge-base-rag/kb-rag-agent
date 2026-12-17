@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use kb_sync::tunnel::{
-    AgentLlmRelayMetadata, TunnelErrorPayload, TunnelPayload, TunnelRequest, TunnelRequestEnvelope, TunnelResponse,
-    TunnelUpdateStatusResult,
+    AgentLlmRelayMetadata, TUNNEL_CAPABILITIES_HEADER, TUNNEL_CAPABILITY_SEARCH_FILTERS, TunnelErrorPayload,
+    TunnelPayload, TunnelRequest, TunnelRequestEnvelope, TunnelResponse, TunnelUpdateStatusResult,
 };
 use rand::RngExt;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -27,6 +27,9 @@ const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_CONCURRENT_RPCS: usize = 8;
 /// Separate concurrency pool for outbound LLM relay calls so slow LLM turns never starve vault reads.
 const MAX_CONCURRENT_LLM_RPCS: usize = 4;
+
+/// Capabilities advertised by this `kb-rag-agent` build on tunnel registration (`X-Agent-Capabilities`).
+pub const AGENT_TUNNEL_CAPABILITIES: &[&str] = &[TUNNEL_CAPABILITY_SEARCH_FILTERS];
 
 /// Persistent outbound SSE command-stream + HTTP reply tunnel client.
 #[derive(Clone)]
@@ -134,6 +137,7 @@ impl TunnelClient {
             .bearer_auth(&self.token)
             .header("Accept", "text/event-stream")
             .header("X-Agent-Version", AGENT_VERSION)
+            .header(TUNNEL_CAPABILITIES_HEADER, AGENT_TUNNEL_CAPABILITIES.join(","))
             .header("X-Vault-Revision", snap.vault_revision.to_string())
             .header("X-Vault-File-Count", snap.file_count.to_string())
             .header("X-Vault-Staged-Note-Count", snap.staged_note_count.to_string())
@@ -710,5 +714,76 @@ mod tests {
         let (event_name, data) = parse_sse_frame(&frame_str).expect("parsed SSE event");
         assert_eq!(event_name, "rpc");
         assert_eq!(data, "{\"rel_path\":\"notes/中文筆記.md\",\"query\":\"繁體檢索\"}");
+    }
+
+    #[tokio::test]
+    async fn run_session_advertises_search_filters_capability_header() {
+        use kb_sync::tunnel::parse_tunnel_capabilities;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kb_rag_agent_caps_test_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(dir.join(".obsidian")).expect("create .obsidian");
+        std::fs::write(dir.join("note.md"), "# Note\nhello").expect("write note");
+        let index = SharedVaultIndex::load(&dir).expect("load shared index");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let captured_caps = Arc::new(Mutex::new(None::<String>));
+        let captured_clone = Arc::clone(&captured_caps);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+                let n = stream.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let headers = String::from_utf8_lossy(&buf);
+            for line in headers.lines() {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.trim().eq_ignore_ascii_case(TUNNEL_CAPABILITIES_HEADER)
+                {
+                    *captured_clone.lock().unwrap() = Some(value.trim().to_owned());
+                }
+            }
+            let body = "event: connected\ndata: {\"protocol_version\":1}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write response");
+            let _ = stream.shutdown().await;
+        });
+
+        let client = TunnelClient::new(format!("http://{addr}"), "test_token").expect("build tunnel client");
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handled = client
+            .run_session(&index, None, shutdown_rx)
+            .await
+            .expect("session completes cleanly on EOF");
+        assert_eq!(handled, 0);
+        server.await.expect("server join");
+
+        let raw_header = captured_caps.lock().unwrap().clone();
+        let caps = parse_tunnel_capabilities(raw_header.as_deref());
+        assert!(
+            caps.contains(TUNNEL_CAPABILITY_SEARCH_FILTERS),
+            "expected search_filters capability header, got {raw_header:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
