@@ -246,6 +246,9 @@ proptest! {
             query: "FRONTMATTER_ONLY_TOKEN_7721".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: scope.clone(),
         }) {
@@ -277,6 +280,9 @@ proptest! {
             query: "CSM攤銷 合約服務邊際".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope,
         }) {
@@ -305,6 +311,9 @@ proptest! {
             query: query.clone(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: scope.clone(),
         });

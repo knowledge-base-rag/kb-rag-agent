@@ -126,6 +126,12 @@ pub enum TunnelRequest {
         prefix: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        frontmatter: Vec<TunnelFrontmatterFilter>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of_field: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
         #[serde(default)]
@@ -637,12 +643,48 @@ mod tests {
         let legacy_search: TunnelRequest =
             serde_json::from_value(legacy_search_json).expect("decode legacy search_notes");
         match legacy_search {
-            TunnelRequest::SearchNotes { query, limit, .. } => {
+            TunnelRequest::SearchNotes {
+                query,
+                limit,
+                frontmatter,
+                as_of,
+                as_of_field,
+                ..
+            } => {
                 assert_eq!(query, "capital expenditure");
                 assert_eq!(limit, Some(10));
+                assert!(frontmatter.is_empty());
+                assert!(as_of.is_none());
+                assert!(as_of_field.is_none());
             }
             other => panic!("expected SearchNotes, got {other:?}"),
         }
+
+        // Universal RAG partitioned + point-in-time SearchNotes roundtrips cleanly.
+        let filtered_search = TunnelRequest::SearchNotes {
+            query: "material weakness".to_owned(),
+            prefix: Some("filings/".to_owned()),
+            tag: None,
+            frontmatter: vec![
+                TunnelFrontmatterFilter {
+                    key: "company".to_owned(),
+                    op: "eq".to_owned(),
+                    value: Some(json!("AAPL")),
+                },
+                TunnelFrontmatterFilter {
+                    key: "doc_type".to_owned(),
+                    op: "in".to_owned(),
+                    value: Some(json!(["10-K", "10-K/A"])),
+                },
+            ],
+            as_of: Some("2025-03-15".to_owned()),
+            as_of_field: Some("known_at_ts".to_owned()),
+            limit: Some(8),
+            scope: TunnelScope::default(),
+        };
+        let s_json = serde_json::to_string(&filtered_search).expect("serialize filtered search_notes");
+        let s_dec: TunnelRequest = serde_json::from_str(&s_json).expect("deserialize filtered search_notes");
+        assert_eq!(s_dec, filtered_search);
 
         let query_req = TunnelRequest::QueryNotes {
             prefix: Some("financebench/".to_owned()),

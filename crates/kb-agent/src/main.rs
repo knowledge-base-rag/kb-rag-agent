@@ -3503,6 +3503,9 @@ mod tests {
             query: "繁体中文检索".to_owned(),
             prefix: None,
             tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
