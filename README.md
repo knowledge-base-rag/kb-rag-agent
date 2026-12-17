@@ -183,7 +183,8 @@ Configure your LLM provider **once** on your machine so phones, tablets, and bro
 | --- | --- | --- |
 | **Global / ZDR** | `bailian-intl`, `openrouter`, `fireworks`, `openai`, `deepseek` | Alibaba Bailian Global (Singapore, no data retention; legacy alias `qwen`), OpenRouter (ZDR option), Fireworks AI (US/EU, no data retention), OpenAI, DeepSeek |
 | **China & Cross-Region ZDR** | `tencent-tokenhub`, `bailian-cn`, `volcano-ark`, `glm` | Tencent TokenHub (no data retention, China & Global), Alibaba Bailian China, Volcano Engine Ark, Zhipu GLM |
-| **100% Local (`127.0.0.1`)** | `ollama`, `lmstudio`, `vllm`, `custom` | Local OpenAI-compatible inference with no cloud API key |
+| **100% Local (`127.0.0.1`)** | `ollama`, `lmstudio`, `vllm` | Local OpenAI-compatible inference with no cloud API key |
+| **Custom OpenAI-Compatible** | `custom` | Any local or remote HTTPS OpenAI-compatible API endpoint (optional API key) |
 
 ```bash
 # Global / CN ZDR BYOK preset examples
@@ -265,8 +266,8 @@ This repository is a standalone Rust workspace with three crates and zero propri
 
 | Crate | Purpose |
 | --- | --- |
-| [`crates/kb-agent`](crates/kb-agent) | `kb-rag-agent` binary: multi-root scanner, file watcher, pure-Rust PDF/DOCX ingest & BLAKE3 cache, local hybrid BM25 + semantic index, stdio MCP server, outbound tunnel client, local Agent LLM Relay (CN/Global ZDR presets), background service installer, SHA-256 updater, `_staging/` initializer |
-| [`crates/kb-vault`](crates/kb-vault) | Pure-Rust Markdown parser, YAML frontmatter & `as_of` point-in-time filter engine, wikilink resolver, BM25 tokenizer, regex/literal grep, vault map |
+| [`crates/kb-agent`](crates/kb-agent) | `kb-rag-agent` binary: multi-root scanner, file watcher, pure-Rust PDF/DOCX ingest & BLAKE3 cache, local hybrid BM25 + semantic index, YAML frontmatter & `as_of` point-in-time filter engine, stdio MCP server, outbound tunnel client, local Agent LLM Relay (CN/Global ZDR presets), background service installer, SHA-256 updater, `_staging/` initializer |
+| [`crates/kb-vault`](crates/kb-vault) | Pure-Rust Markdown parser, YAML frontmatter & wikilink resolver, BM25 tokenizer, regex/literal grep, vault map |
 | [`crates/kb-sync`](crates/kb-sync) | Tunnel wire protocol (`search_filters` capability & `filters_applied` echoes), typed `SourceLocator` (`MarkdownLines`, `DocumentPage`, `DocumentSection`), SemVer comparison, path normalization, canonical symlink containment, hardcoded credential & `.kb-rag-ignore` rules, shared MCP contracts |
 
 ### Verify Release Binaries, SLSA Provenance & Container SBOM
