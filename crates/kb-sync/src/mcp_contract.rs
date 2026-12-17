@@ -425,7 +425,7 @@ pub const REMOTE_MCP_TOOLS: &[McpToolMetadata] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
-        description: "Search an EXTERNAL KB-RAG knowledge vault over the live zero-retention tunnel using bilingual BM25, heading/tag/alias matching, and wikilink ranking. Use ONLY for external knowledge vaults — NEVER as a replacement for native rg/grep inside the active git repository.",
+        description: "Search an EXTERNAL KB-RAG knowledge vault over the live zero-retention tunnel using bilingual BM25, quantized semantic embeddings + RRF, heading/tag/alias matching, and wikilink ranking, with optional structured frontmatter metadata partitioning and point-in-time as_of filtering. Use ONLY for external knowledge vaults — NEVER as a replacement for native rg/grep inside the active git repository.",
     },
     McpToolMetadata {
         name: TOOL_VAULT_GREP,
@@ -495,38 +495,9 @@ pub fn local_stdio_tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional tag filter (with or without leading '#', case-insensitive)."
                     },
-                    "frontmatter": {
-                        "type": "array",
-                        "description": "Optional structured YAML frontmatter metadata partition filters applied BEFORE BM25, semantic embeddings, RRF, and PPR (e.g. [{\"key\":\"company\",\"op\":\"eq\",\"value\":\"AAPL\"}]).",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "key": {
-                                    "type": "string",
-                                    "description": "Frontmatter field key (dot-notation supported for nested maps)."
-                                },
-                                "op": {
-                                    "type": "string",
-                                    "enum": ["eq", "ne", "contains", "in", "gt", "gte", "lt", "lte", "exists", "not_exists"],
-                                    "default": "eq",
-                                    "description": "Comparison operator (default 'eq')."
-                                },
-                                "value": {
-                                    "description": "Comparison value (required for all ops except 'exists' and 'not_exists')."
-                                }
-                            },
-                            "required": ["key"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "as_of": {
-                        "type": "string",
-                        "description": "Optional point-in-time cutoff timestamp (YYYY-MM-DD, YYYY-MM, YYYY, or RFC3339). Fail-closed: excludes undated notes, notes with timestamp > as_of (coarse note dates expand to end-of-period), notes with superseded_at <= as_of, and notes with valid_until < as_of (inclusive of valid_until) across BM25, semantic search, outlinks, and PPR."
-                    },
-                    "as_of_field": {
-                        "type": "string",
-                        "description": "Optional frontmatter timestamp key for as_of (requires as_of). Defaults to the first present key among known_at_ts, effective_date, published_at, date, updated, created, or file updated_at."
-                    },
+                    "frontmatter": search_frontmatter_property_schema(),
+                    "as_of": search_as_of_property_schema(),
+                    "as_of_field": search_as_of_field_property_schema(),
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -644,6 +615,9 @@ fn remote_tool_input_schema(tool_name: &str) -> Value {
                 "query": { "type": "string" },
                 "path_prefix": { "type": "string" },
                 "tag": { "type": "string" },
+                "frontmatter": search_frontmatter_property_schema(),
+                "as_of": search_as_of_property_schema(),
+                "as_of_field": search_as_of_field_property_schema(),
                 "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
             },
             "required": ["vault_id", "query"],
@@ -716,6 +690,47 @@ fn remote_tool_input_schema(tool_name: &str) -> Value {
         }),
         _ => json!({ "type": "object", "additionalProperties": false }),
     }
+}
+
+fn search_frontmatter_property_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "Optional structured YAML frontmatter metadata partition filters applied BEFORE BM25, semantic embeddings, RRF, and PPR (e.g. [{\"key\":\"company\",\"op\":\"eq\",\"value\":\"AAPL\"}]).",
+        "items": {
+            "type": "object",
+            "properties": {
+                "key": {
+                    "type": "string",
+                    "description": "Frontmatter field key (dot-notation supported for nested maps)."
+                },
+                "op": {
+                    "type": "string",
+                    "enum": ["eq", "ne", "contains", "in", "gt", "gte", "lt", "lte", "exists", "not_exists"],
+                    "default": "eq",
+                    "description": "Comparison operator (default 'eq')."
+                },
+                "value": {
+                    "description": "Comparison value (required for all ops except 'exists' and 'not_exists')."
+                }
+            },
+            "required": ["key"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn search_as_of_property_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Optional point-in-time cutoff timestamp (YYYY-MM-DD, YYYY-MM, YYYY, or RFC3339). Fail-closed: excludes undated notes, notes with timestamp > as_of (coarse note dates expand to end-of-period), notes with superseded_at <= as_of, and notes with valid_until < as_of (inclusive of valid_until) across BM25, semantic search, outlinks, and PPR."
+    })
+}
+
+fn search_as_of_field_property_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Optional frontmatter timestamp key for as_of (requires as_of). Defaults to the first present key among known_at_ts, effective_date, published_at, date, updated, created, or file updated_at."
+    })
 }
 
 #[cfg(test)]
@@ -848,5 +863,38 @@ mod tests {
             local_names,
             vec![TOOL_VAULT_SEARCH, TOOL_VAULT_READ_VERIFIED, TOOL_VAULT_STATUS]
         );
+    }
+
+    #[test]
+    fn remote_vault_search_schema_exposes_frontmatter_and_as_of_filters() {
+        let local_tools = local_stdio_tool_definitions();
+        let local_search = local_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == TOOL_VAULT_SEARCH)
+            .expect("local vault_search tool");
+
+        let remote_tools = remote_tool_definitions_for_scopes(&[ApiScope::NotesSearch]);
+        let remote_search = remote_tools
+            .iter()
+            .find(|t| t["name"] == TOOL_VAULT_SEARCH)
+            .expect("remote vault_search tool");
+
+        let local_props = &local_search["inputSchema"]["properties"];
+        let remote_props = &remote_search["inputSchema"]["properties"];
+
+        for key in ["frontmatter", "as_of", "as_of_field"] {
+            assert!(
+                remote_props.get(key).is_some(),
+                "remote vault_search schema missing '{key}'"
+            );
+            assert_eq!(
+                remote_props[key], local_props[key],
+                "remote and local vault_search schema drifted for '{key}'"
+            );
+        }
+        assert_eq!(remote_search["inputSchema"]["required"], json!(["vault_id", "query"]));
+        assert_eq!(remote_search["inputSchema"]["additionalProperties"], json!(false));
     }
 }
