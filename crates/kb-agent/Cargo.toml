@@ -39,7 +39,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-walkdir = "2"
+walkdir = "3"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
