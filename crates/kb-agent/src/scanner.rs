@@ -35,10 +35,10 @@ pub(crate) struct FileStamp {
 }
 
 impl FileStamp {
-    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+    pub(crate) fn from_metadata(metadata: &walkdir::Metadata) -> Self {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
+            use walkdir::os::unix::MetadataExt;
             Self {
                 size_bytes: metadata.len(),
                 mtime: metadata.modified().ok(),
@@ -432,7 +432,7 @@ where
                 }
             }
         } else {
-            match std::fs::metadata(&safe_abs_path) {
+            match walkdir::metadata(&safe_abs_path) {
                 Ok(m) => m,
                 Err(err) => {
                     warnings.push(format!("failed to stat '{virtual_rel_path}': {err}"));

@@ -3,7 +3,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::constants::{MASS_DELETE_MIN_ACTIVE, MASS_DELETE_THRESHOLD_RATIO};

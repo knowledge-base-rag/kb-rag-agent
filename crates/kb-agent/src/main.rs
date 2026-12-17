@@ -45,7 +45,7 @@ use kb_sync::semver::is_newer_version;
 use kb_sync::tunnel::{AgentLlmRelayMetadata, TunnelUpdateStatusResult};
 use notify::RecursiveMode;
 use notify_debouncer_full::new_debouncer;
-use rand::Rng;
+use rand::RngExt;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{error, info, warn};
 
