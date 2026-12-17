@@ -32,9 +32,10 @@ FIRST-RUN macOS GATEKEEPER TIP / 首次运行 macOS 安全提示:
    - Step 1/4 — Agent Token (`kbr_live_...` generated once in KB-RAG)
    - Step 2/4 — Obsidian Vault folder (drag-and-drop or type `~/path/to/vault`)
    - Step 3/4 — Optional local Zero-Knowledge Agent LLM Relay
-                (ChatGPT Codex OAuth, DeepSeek, Qwen, Zhipu GLM, OpenRouter,
-                 OpenAI, local Ollama, or Custom — stored in 0600 config.json,
-                 never sent to the KB-RAG server)
+                (DeepSeek, Alibaba Bailian Global/CN, Tencent TokenHub,
+                 Volcano Engine Ark, OpenRouter, Fireworks AI, Zhipu GLM,
+                 OpenAI, local Ollama, Custom, or optional ChatGPT Codex OAuth
+                 — stored in 0600 config.json, never sent to the KB-RAG server)
    - Step 4/4 — Zero-sudo background service auto-start on login:
                 * macOS: launchd (`~/Library/LaunchAgents/com.kbrag.agent.plist`)
                 * Linux: systemd --user (`~/.config/systemd/user/kb-rag-agent.service`)
@@ -76,8 +77,9 @@ Logs, Auto-Update & Privacy:
    向导将依次引导你完成：
    - 第 1/4 步 — 粘贴一次性客户端密钥（kbr_live_...）
    - 第 2/4 步 — 输入或拖入你的 Obsidian 笔记文件夹（支持 ~/...）
-   - 第 3/4 步 — 可选配置本地零知识 Agent LLM 中继（支持 ChatGPT Codex OAuth、
-                 DeepSeek、通义千问、智谱 GLM、OpenRouter、OpenAI、本地 Ollama 等；
+   - 第 3/4 步 — 可选配置本地零知识 Agent LLM 中继（支持 DeepSeek、阿里云百炼国际/国内、
+                 腾讯云 TokenHub、火山引擎方舟 Ark、OpenRouter、Fireworks AI、智谱 GLM、
+                 OpenAI、本地 Ollama、自定义地址或可选 ChatGPT Codex OAuth；
                  密钥仅存于 0600 权限的 config.json，绝不上传至服务器）
    - 第 4/4 步 — 安装零 sudo 开机自启后台服务：
                  * macOS：launchd（~/Library/LaunchAgents/com.kbrag.agent.plist）

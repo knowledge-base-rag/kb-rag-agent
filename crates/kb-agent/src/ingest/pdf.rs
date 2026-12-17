@@ -190,12 +190,6 @@ fn extract_pdf_inner(
         } else {
             Vec::new()
         };
-        let table_paths: Vec<PathContent> = doc
-            .extract_paths(page_idx)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(PathContent::is_table_primitive)
-            .collect();
 
         // Check raw extracted span text for secrets FIRST (catches secrets even in hidden/unverified text).
         let mut raw_span_text = String::new();
@@ -236,12 +230,25 @@ fn extract_pdf_inner(
             }
         }
 
-        let page_table_evidence = analyze_page_table_evidence(
-            tagged_table_pages.contains(&(page_idx as u32)),
-            &spans,
-            &chars,
-            &table_paths,
-        );
+        let has_tagged_table = tagged_table_pages.contains(&(page_idx as u32));
+        let page_table_evidence = if spans.is_empty() {
+            PageTableEvidence::default()
+        } else if has_tagged_table {
+            PageTableEvidence {
+                has_tagged_table: true,
+                ..PageTableEvidence::default()
+            }
+        } else {
+            let page_rotation = doc.get_page_rotation(page_idx).unwrap_or(0).rem_euclid(360);
+            let table_paths: Vec<PathContent> = doc
+                .extract_paths(page_idx)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(PathContent::is_table_primitive)
+                .collect();
+            let row_chars: &[TextChar] = if page_rotation == 0 { &chars } else { &[] };
+            analyze_page_table_evidence(false, page_rotation, &spans, row_chars, &table_paths)
+        };
         let page_md_options = ConversionOptions {
             detect_headings: true,
             include_images: false,
@@ -794,6 +801,9 @@ struct PageTableEvidence {
     has_tagged_table: bool,
     has_ruled_table_grid: bool,
     has_unruled_tabular_rows: bool,
+    /// True when the page has a non-zero `/Rotate` (90/180/270), so unrotated path coordinates
+    /// cannot be directly compared against rotated span bboxes.
+    paths_unrotated_relative_to_rows: bool,
     visual_rows: Vec<VisualPdfRow>,
     /// Vertical divider segments `(x, y_min, y_max)` derived from vertical ruling lines and cell rects.
     vertical_dividers: Vec<(f32, f32, f32)>,
@@ -805,6 +815,9 @@ impl PageTableEvidence {
     }
 
     fn row_has_vertical_rule_divider(&self, row: &VisualPdfRow) -> bool {
+        if self.paths_unrotated_relative_to_rows && !self.vertical_dividers.is_empty() {
+            return true;
+        }
         let inner_left = row.x_min + 2.0;
         let inner_right = row.x_max - 2.0;
         if inner_left >= inner_right {
@@ -821,6 +834,7 @@ impl PageTableEvidence {
 /// post-validate emitted Markdown pipe tables against spurious single-column word splitting.
 fn analyze_page_table_evidence(
     has_tagged_table: bool,
+    page_rotation: i32,
     spans: &[TextSpan],
     chars: &[TextChar],
     table_paths: &[PathContent],
@@ -835,20 +849,28 @@ fn analyze_page_table_evidence(
         if !bx.x.is_finite() || !bx.y.is_finite() || !bx.width.is_finite() || !bx.height.is_finite() {
             continue;
         }
-        let y0 = bx.y;
-        let y1 = bx.y + bx.height.max(0.0);
-        if path.is_rectangle() {
-            rects += 1;
-            if bx.height >= 4.0 {
-                vertical_dividers.push((bx.x, y0, y1));
-                vertical_dividers.push((bx.x + bx.width.max(0.0), y0, y1));
-            }
-        } else if path.is_horizontal_line(2.0) {
+        // Normalize potentially negative width/height (e.g. Y-flipped CTM or negative `re`).
+        let x0 = bx.x.min(bx.x + bx.width);
+        let x1 = bx.x.max(bx.x + bx.width);
+        let y0 = bx.y.min(bx.y + bx.height);
+        let y1 = bx.y.max(bx.y + bx.height);
+        let height = y1 - y0;
+
+        // Classify thin ruling lines before general rectangles so thin filled-rectangle bars
+        // (common in Chrome/Skia/Word PDFs) count accurately as horizontal/vertical rules.
+        if path.is_horizontal_line(2.0) {
             h_lines += 1;
         } else if path.is_vertical_line(2.0) {
             v_lines += 1;
-            let vx = bx.x + bx.width.max(0.0) * 0.5;
-            vertical_dividers.push((vx, y0, y1));
+            if height >= 4.0 {
+                vertical_dividers.push(((x0 + x1) * 0.5, y0, y1));
+            }
+        } else if path.is_rectangle() {
+            rects += 1;
+            if height >= 4.0 {
+                vertical_dividers.push((x0, y0, y1));
+                vertical_dividers.push((x1, y0, y1));
+            }
         }
     }
 
@@ -860,6 +882,7 @@ fn analyze_page_table_evidence(
         has_tagged_table,
         has_ruled_table_grid,
         has_unruled_tabular_rows,
+        paths_unrotated_relative_to_rows: page_rotation != 0,
         visual_rows,
         vertical_dividers,
     }
@@ -961,7 +984,9 @@ fn build_visual_pdf_rows(spans: &[TextSpan], chars: &[TextChar]) -> Vec<VisualPd
         let x_min = segment_bounds.first().map_or(0.0, |b| b.0);
         let x_max = segment_bounds.last().map_or(0.0, |b| b.1);
 
-        // Prefer exact span text for verbatim spacing when spans align to this baseline row.
+        // Prefer exact span text for verbatim spacing when spans align to this baseline row,
+        // inserting spaces between adjacent spans only when separated by a real word gap so
+        // touching/kerned spans like `"Dual-"` + `"Socket"` or `"$"` + `"14,400"` stay intact.
         let mut matching_spans: Vec<&TextSpan> = visible_spans
             .iter()
             .copied()
@@ -969,12 +994,7 @@ fn build_visual_pdf_rows(spans: &[TextSpan], chars: &[TextChar]) -> Vec<VisualPd
             .collect();
         let plain_text = if !matching_spans.is_empty() {
             matching_spans.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
-            let joined = matching_spans
-                .iter()
-                .map(|s| s.text.trim())
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let joined = join_row_spans_with_spacing(&matching_spans, word_space_threshold);
             if compact_match_key(&joined) == compact_match_key(&char_plain) {
                 joined
             } else {
@@ -1027,6 +1047,7 @@ fn build_visual_rows_from_spans(visible_spans: &[&TextSpan]) -> Vec<VisualPdfRow
             .unwrap_or(11.0)
             .clamp(6.0, 36.0);
         let col_gap_threshold = (row_font_size * TABLE_COLUMN_GAP_FONT_FACTOR).max(MIN_TABLE_COLUMN_GAP_PT);
+        let word_space_threshold = (row_font_size * 0.18).max(1.5);
 
         let mut segment_bounds: Vec<(f32, f32)> = Vec::new();
         let mut y_min = f32::INFINITY;
@@ -1050,12 +1071,7 @@ fn build_visual_rows_from_spans(visible_spans: &[&TextSpan]) -> Vec<VisualPdfRow
         }
         segment_bounds.push((seg_x0, seg_x1));
 
-        let plain_text = row_spans
-            .iter()
-            .map(|s| s.text.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let plain_text = join_row_spans_with_spacing(&row_spans, word_space_threshold);
         let compact_key = compact_match_key(&plain_text);
         if compact_key.is_empty() {
             continue;
@@ -1083,6 +1099,37 @@ fn effective_char_width(ch: &TextChar, row_font_size: f32) -> f32 {
     } else {
         row_font_size * 0.5
     }
+}
+
+/// Join baseline-aligned `TextSpan`s left-to-right while inserting an inter-word space ONLY when
+/// separated by an explicit whitespace boundary or a horizontal gap >= `word_space_threshold`.
+fn join_row_spans_with_spacing(sorted_spans: &[&TextSpan], word_space_threshold: f32) -> String {
+    let mut out = String::new();
+    let mut prev_end_x: Option<f32> = None;
+    let mut prev_ended_ws = false;
+
+    for &span in sorted_spans {
+        let raw = span.text.as_str();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let starts_ws = raw.chars().next().is_some_and(char::is_whitespace);
+        let ends_ws = raw.chars().last().is_some_and(char::is_whitespace);
+
+        if let Some(prev_x) = prev_end_x {
+            let gap = span.bbox.x - prev_x;
+            if prev_ended_ws || starts_ws || gap >= word_space_threshold {
+                out.push(' ');
+            }
+        }
+        out.push_str(trimmed);
+        let span_end = span.bbox.x + span.bbox.width.max(0.0);
+        prev_end_x = Some(prev_end_x.map_or(span_end, |p| p.max(span_end)));
+        prev_ended_ws = ends_ws;
+    }
+
+    out
 }
 
 /// Returns `true` when at least two visual rows each have >= 2 column-gutter-separated segments
@@ -1125,6 +1172,15 @@ fn compact_match_key(text: &str) -> String {
         .collect()
 }
 
+/// Build a compact match key from Markdown-formatted text by stripping inline emphasis wrappers
+/// (`**`, `__`, `*`, `_`, `` ` ``) that `pdf_oxide` may emit around bold/italic PDF runs.
+fn markdown_compact_match_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '*' | '_' | '`'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// Post-validate Markdown pipe tables emitted by `pdf_oxide` on mixed or ruled pages.
 ///
 /// Genuine multi-column tables (aligned column gutters or vertical cell borders) are preserved
@@ -1153,7 +1209,8 @@ fn sanitize_spurious_markdown_tables(markdown: &str, evidence: &PageTableEvidenc
             for &row_line in std::iter::once(&lines[i]).chain(lines[i + 2..end].iter()) {
                 let joined = join_markdown_table_cells(row_line);
                 let row_key = compact_match_key(&joined);
-                if let Some(matched) = find_matching_visual_row(&row_key, &evidence.visual_rows) {
+                let md_stripped_key = markdown_compact_match_key(&joined);
+                if let Some(matched) = find_matching_visual_row(&row_key, &md_stripped_key, &evidence.visual_rows) {
                     if matched.segment_bounds.len() <= 1 && !evidence.row_has_vertical_rule_divider(matched) {
                         plain_single_col_rows += 1;
                     }
@@ -1169,6 +1226,7 @@ fn sanitize_spurious_markdown_tables(markdown: &str, evidence: &PageTableEvidenc
 
             if is_spurious {
                 let combined_key = compact_match_key(&data_rows.join(" "));
+                let combined_md_key = markdown_compact_match_key(&data_rows.join(" "));
                 for plain in data_rows {
                     if !plain.trim().is_empty() {
                         out.push(plain);
@@ -1181,7 +1239,11 @@ fn sanitize_spurious_markdown_tables(markdown: &str, evidence: &PageTableEvidenc
                 while probe < lines.len() && lines[probe].trim().is_empty() {
                     probe += 1;
                 }
-                if probe < lines.len() && !combined_key.is_empty() && compact_match_key(lines[probe]) == combined_key {
+                if probe < lines.len()
+                    && !combined_key.is_empty()
+                    && (compact_match_key(lines[probe]) == combined_key
+                        || (!combined_md_key.is_empty() && markdown_compact_match_key(lines[probe]) == combined_md_key))
+                {
                     i = probe + 1;
                 }
                 continue;
@@ -1203,7 +1265,10 @@ fn sanitize_spurious_markdown_tables(markdown: &str, evidence: &PageTableEvidenc
 
 fn is_markdown_table_row(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 3
+    if !trimmed.starts_with('|') || !trimmed.ends_with('|') {
+        return false;
+    }
+    count_unescaped_pipes(trimmed) >= 3
 }
 
 fn is_markdown_table_separator(line: &str) -> bool {
@@ -1214,6 +1279,23 @@ fn is_markdown_table_separator(line: &str) -> bool {
     trimmed.contains('-') && trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
 }
 
+fn count_unescaped_pipes(s: &str) -> usize {
+    let mut count = 0usize;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            count += 1;
+        }
+    }
+    count
+}
+
 fn join_markdown_table_cells(line: &str) -> String {
     let trimmed = line.trim();
     let inner = trimmed
@@ -1221,28 +1303,71 @@ fn join_markdown_table_cells(line: &str) -> String {
         .unwrap_or(trimmed)
         .strip_suffix('|')
         .unwrap_or(trimmed);
-    inner
-        .split('|')
-        .map(str::trim)
-        .filter(|cell| !cell.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+
+    let mut cells: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+
+    for ch in inner.chars() {
+        if escaped {
+            if ch == '|' {
+                current.push('|');
+            } else {
+                current.push('\\');
+                current.push(ch);
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            let trimmed_cell = current.trim();
+            if !trimmed_cell.is_empty() {
+                cells.push(trimmed_cell.to_owned());
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    let trimmed_cell = current.trim();
+    if !trimmed_cell.is_empty() {
+        cells.push(trimmed_cell.to_owned());
+    }
+
+    cells.join(" ")
 }
 
-fn find_matching_visual_row<'a>(row_key: &str, visual_rows: &'a [VisualPdfRow]) -> Option<&'a VisualPdfRow> {
-    if row_key.is_empty() {
+fn find_matching_visual_row<'a>(
+    row_key: &str,
+    md_stripped_key: &str,
+    visual_rows: &'a [VisualPdfRow],
+) -> Option<&'a VisualPdfRow> {
+    if row_key.is_empty() && md_stripped_key.is_empty() {
         return None;
     }
     if let Some(exact) = visual_rows.iter().find(|r| r.compact_key == row_key) {
         return Some(exact);
     }
-    if row_key.len() < 8 {
+    if !md_stripped_key.is_empty()
+        && let Some(exact_md) = visual_rows
+            .iter()
+            .find(|r| markdown_compact_match_key(&r.plain_text) == md_stripped_key)
+    {
+        return Some(exact_md);
+    }
+    if md_stripped_key.len() < 8 {
         return None;
     }
     visual_rows.iter().find(|r| {
-        let min_len = r.compact_key.len().min(row_key.len());
-        let max_len = r.compact_key.len().max(row_key.len());
-        min_len * 10 >= max_len * 8 && (r.compact_key.contains(row_key) || row_key.contains(&r.compact_key))
+        let visual_md = markdown_compact_match_key(&r.plain_text);
+        let min_len = visual_md.len().min(md_stripped_key.len());
+        let max_len = visual_md.len().max(md_stripped_key.len());
+        min_len * 10 >= max_len * 8 && (visual_md.contains(md_stripped_key) || md_stripped_key.contains(&visual_md))
     })
 }
 
@@ -1270,6 +1395,7 @@ mod tests {
             has_tagged_table: false,
             has_ruled_table_grid: false,
             has_unruled_tabular_rows: true,
+            paths_unrotated_relative_to_rows: false,
             visual_rows: vec![
                 // Genuine 3-column table rows (wide gutters)
                 visual_row(
@@ -1341,6 +1467,7 @@ Item 1: Dual-Socket EPYC Chassis (Qty 2) - Subtotal $14,400 Item 2: Enterprise N
             has_tagged_table: false,
             has_ruled_table_grid: true,
             has_unruled_tabular_rows: false,
+            paths_unrotated_relative_to_rows: false,
             visual_rows: vec![
                 visual_row(740.0, vec![(54.0, 210.0)], "Key Value"),
                 visual_row(720.0, vec![(54.0, 210.0)], "Region Tokyo"),
@@ -1374,5 +1501,99 @@ Item 1: Dual-Socket EPYC Chassis (Qty 2) - Subtotal $14,400 Item 2: Enterprise N
             ),
         ];
         assert!(detect_aligned_multi_column_rows(&aligned_table));
+    }
+
+    #[test]
+    fn sanitize_handles_bold_markdown_and_escaped_pipes_in_spurious_tables() {
+        let evidence = PageTableEvidence {
+            has_tagged_table: false,
+            has_ruled_table_grid: true,
+            has_unruled_tabular_rows: false,
+            paths_unrotated_relative_to_rows: false,
+            visual_rows: vec![
+                visual_row(740.0, vec![(54.0, 340.0)], "Item 1: Mode A | Mode B - $14,400"),
+                visual_row(725.0, vec![(54.0, 330.0)], "Item 2: Backup | Archive - $9,600"),
+            ],
+            vertical_dividers: Vec::new(),
+        };
+
+        let raw_md = "\
+| **Item** | **1:** | Mode A \\| Mode B | - $14,400 |
+|---|---|---|---|
+| **Item** | **2:** | Backup \\| Archive | - $9,600 |";
+
+        let cleaned = sanitize_spurious_markdown_tables(raw_md, &evidence);
+        assert_eq!(
+            cleaned,
+            "Item 1: Mode A | Mode B - $14,400\nItem 2: Backup | Archive - $9,600"
+        );
+    }
+
+    #[test]
+    fn analyze_page_table_evidence_handles_negative_bbox_height_and_thin_filled_rect_dividers() {
+        use pdf_oxide::elements::PathOperation;
+        use pdf_oxide::geometry::Rect;
+
+        let mut h_bar = PathContent::new(Rect::new(50.0, 750.0, 300.0, -1.0));
+        h_bar.operations = vec![PathOperation::Rectangle(50.0, 750.0, 300.0, -1.0)];
+
+        let mut v_bar = PathContent::new(Rect::new(180.0, 750.0, 1.0, -60.0));
+        v_bar.operations = vec![PathOperation::Rectangle(180.0, 750.0, 1.0, -60.0)];
+
+        let evidence = analyze_page_table_evidence(false, 0, &[], &[], &[h_bar, v_bar]);
+        assert!(
+            evidence.has_ruled_table_grid,
+            "1 horizontal + 1 thin filled-rect vertical bar must be recognized as a ruled grid"
+        );
+        let row = visual_row(710.0, vec![(60.0, 300.0)], "Metric Value");
+        assert!(
+            evidence.row_has_vertical_rule_divider(&row),
+            "negative-height vertical bar must normalize to [690..750] and divide row at y=710"
+        );
+    }
+
+    #[test]
+    fn join_row_spans_with_spacing_preserves_touching_word_fragments() {
+        use pdf_oxide::geometry::Rect;
+        use pdf_oxide::layout::{Color, FontWeight};
+
+        let make_span = |text: &str, x: f32, width: f32| TextSpan {
+            artifact_type: None,
+            text: text.to_owned(),
+            bbox: Rect::new(x, 700.0, width, 11.0),
+            font_name: "Helvetica".to_owned(),
+            font_size: 11.0,
+            font_weight: FontWeight::Normal,
+            is_italic: false,
+            is_monospace: false,
+            color: Color::black(),
+            mcid: None,
+            mcid_scope: None,
+            sequence: 0,
+            split_boundary_before: false,
+            offset_semantic: false,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+            horizontal_scaling: 100.0,
+            primary_detected: false,
+            char_widths: Vec::new(),
+            char_x_offsets: Vec::new(),
+            heading_level: None,
+            wmode: 0,
+            text_rise: 0.0,
+            rtl_draw_logical: false,
+            mirrored: false,
+            page_rotation_applied: 0,
+            rotation_degrees: 0.0,
+            provenance: None,
+        };
+
+        let s1 = make_span("Dual-", 54.0, 26.0);
+        let s2 = make_span("Socket", 80.2, 34.0); // touching span (gap 0.2pt) -> no bogus space!
+        let s3 = make_span("$", 118.0, 6.0); // normal word gap (3.8pt) -> space before '$'
+        let s4 = make_span("14,400", 124.1, 34.0); // touching span (gap 0.1pt) -> no bogus space!
+
+        let joined = join_row_spans_with_spacing(&[&s1, &s2, &s3, &s4], 1.98);
+        assert_eq!(joined, "Dual-Socket $14,400");
     }
 }
