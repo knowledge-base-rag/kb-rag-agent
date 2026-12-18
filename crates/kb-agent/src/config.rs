@@ -1089,6 +1089,10 @@ pub struct AgentConfig {
     /// Local binary document (`.pdf`, `.docx`) ingestion mode (defaults to `Quarantine`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingest_mode: Option<IngestMode>,
+    /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter
+    /// timestamps instead of falling back to mutable filesystem mtime (`updated_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_no_mtime_fallback: Option<bool>,
 }
 
 impl fmt::Debug for AgentConfig {
@@ -1103,6 +1107,7 @@ impl fmt::Debug for AgentConfig {
             .field("embeddings", &self.embeddings)
             .field("auto_update", &self.auto_update)
             .field("ingest_mode", &self.ingest_mode)
+            .field("as_of_no_mtime_fallback", &self.as_of_no_mtime_fallback)
             .finish()
     }
 }
@@ -1164,6 +1169,12 @@ impl AgentConfig {
     #[must_use]
     pub fn effective_ingest_mode(&self) -> IngestMode {
         self.ingest_mode.unwrap_or_default()
+    }
+
+    /// Returns whether `as_of` filtering disables filesystem mtime fallback (defaults to `false`).
+    #[must_use]
+    pub fn as_of_no_mtime_fallback_enabled(&self) -> bool {
+        self.as_of_no_mtime_fallback.unwrap_or(false)
     }
 }
 

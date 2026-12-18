@@ -644,6 +644,7 @@ pub fn local_stdio_tool_definitions_for_scope(scope: McpVaultScope) -> Value {
                     "frontmatter": search_frontmatter_property_schema(),
                     "as_of": search_as_of_property_schema(),
                     "as_of_field": search_as_of_field_property_schema(),
+                    "strict_as_of": search_strict_as_of_property_schema(),
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -678,6 +679,7 @@ pub fn local_stdio_tool_definitions_for_scope(scope: McpVaultScope) -> Value {
                     "frontmatter": search_frontmatter_property_schema(),
                     "as_of": search_as_of_property_schema(),
                     "as_of_field": search_as_of_field_property_schema(),
+                    "strict_as_of": search_strict_as_of_property_schema(),
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -721,6 +723,7 @@ pub fn local_stdio_tool_definitions_for_scope(scope: McpVaultScope) -> Value {
                     "frontmatter": search_frontmatter_property_schema(),
                     "as_of": search_as_of_property_schema(),
                     "as_of_field": search_as_of_field_property_schema(),
+                    "strict_as_of": search_strict_as_of_property_schema(),
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -841,6 +844,7 @@ fn remote_tool_input_schema(tool_name: &str) -> Value {
                 "frontmatter": search_frontmatter_property_schema(),
                 "as_of": search_as_of_property_schema(),
                 "as_of_field": search_as_of_field_property_schema(),
+                "strict_as_of": search_strict_as_of_property_schema(),
                 "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
             },
             "required": ["vault_id", "query"],
@@ -952,7 +956,15 @@ fn search_as_of_property_schema() -> Value {
 fn search_as_of_field_property_schema() -> Value {
     json!({
         "type": "string",
-        "description": "Optional frontmatter timestamp key for as_of (requires as_of). Defaults to the first present key among known_at_ts, effective_date, published_at, date, updated, created, or file updated_at."
+        "description": "Optional frontmatter timestamp key for as_of (requires as_of). Defaults to the first present key among known_at_ts, effective_date, published_at, published, upload_date, date, updated, created, year, or file updated_at (unless strict_as_of or --as-of-no-mtime-fallback is enabled)."
+    })
+}
+
+fn search_strict_as_of_property_schema() -> Value {
+    json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Optional strict point-in-time flag (requires as_of). When true, fails closed and excludes notes lacking explicit frontmatter timestamps instead of falling back to mutable filesystem mtime (updated_at)."
     })
 }
 
@@ -1161,7 +1173,7 @@ mod tests {
         let local_props = &local_search["inputSchema"]["properties"];
         let remote_props = &remote_search["inputSchema"]["properties"];
 
-        for key in ["frontmatter", "as_of", "as_of_field"] {
+        for key in ["frontmatter", "as_of", "as_of_field", "strict_as_of"] {
             assert!(
                 remote_props.get(key).is_some(),
                 "remote vault_search schema missing '{key}'"

@@ -1125,6 +1125,7 @@ mod tests {
                 embeddings: None,
                 auto_update: Some(true),
                 ingest_mode: None,
+                as_of_no_mtime_fallback: None,
             },
         )
         .unwrap();

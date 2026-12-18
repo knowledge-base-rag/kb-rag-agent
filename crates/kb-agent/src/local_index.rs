@@ -48,8 +48,9 @@ use crate::ingest::{
 };
 use crate::query::{
     DateBoundKind, compare_optional_fm_sort, extract_note_date_ts, format_compact_frontmatter,
-    is_superseded_only_after_as_of, lookup_frontmatter_key, matches_as_of_filter, matches_frontmatter_filter,
-    matches_tag_boolean_filters, parse_as_of_cutoff, parse_flexible_timestamp, validate_frontmatter_filter,
+    is_superseded_only_after_as_of, lookup_frontmatter_key, matches_as_of_filter_with_strict,
+    matches_frontmatter_filter, matches_tag_boolean_filters, parse_as_of_cutoff_with_strict, parse_flexible_timestamp,
+    validate_frontmatter_filter,
 };
 #[cfg(test)]
 use crate::scanner::scan_vault_for_index;
@@ -1140,6 +1141,7 @@ pub struct LocalVaultIndex {
     ingest_mode: IngestMode,
     ingest_cache_dir: Option<PathBuf>,
     ingest_extraction_warnings: BTreeMap<String, String>,
+    as_of_no_mtime_fallback: bool,
 }
 
 /// Borrowed optional structured metadata and point-in-time `as_of` filters for hybrid search.
@@ -1148,12 +1150,13 @@ pub struct SearchFilters<'a> {
     pub frontmatter: &'a [TunnelFrontmatterFilter],
     pub as_of: Option<&'a str>,
     pub as_of_field: Option<&'a str>,
+    pub strict_as_of: bool,
 }
 
 impl SearchFilters<'_> {
     #[must_use]
     pub fn is_active(&self) -> bool {
-        !self.frontmatter.is_empty() || self.as_of.is_some() || self.as_of_field.is_some()
+        !self.frontmatter.is_empty() || self.as_of.is_some() || self.as_of_field.is_some() || self.strict_as_of
     }
 }
 
@@ -1163,6 +1166,7 @@ pub struct OwnedSearchFilters {
     pub frontmatter: Vec<TunnelFrontmatterFilter>,
     pub as_of: Option<String>,
     pub as_of_field: Option<String>,
+    pub strict_as_of: bool,
 }
 
 impl OwnedSearchFilters {
@@ -1172,17 +1176,23 @@ impl OwnedSearchFilters {
             frontmatter: &self.frontmatter,
             as_of: self.as_of.as_deref(),
             as_of_field: self.as_of_field.as_deref(),
+            strict_as_of: self.strict_as_of,
         }
     }
 }
 
-fn validate_search_filters(filters: &SearchFilters<'_>) -> Result<Option<i64>, TunnelErrorPayload> {
+fn validate_search_filters(
+    filters: &SearchFilters<'_>,
+    default_strict_as_of: bool,
+) -> Result<Option<i64>, TunnelErrorPayload> {
     for pred in filters.frontmatter {
         if let Err(msg) = validate_frontmatter_filter(pred) {
             return Err(TunnelErrorPayload::new("invalid_args", msg));
         }
     }
-    parse_as_of_cutoff(filters.as_of, filters.as_of_field).map_err(|msg| TunnelErrorPayload::new("invalid_args", msg))
+    let effective_strict = filters.strict_as_of || (filters.as_of.is_some() && default_strict_as_of);
+    parse_as_of_cutoff_with_strict(filters.as_of, filters.as_of_field, effective_strict)
+        .map_err(|msg| TunnelErrorPayload::new("invalid_args", msg))
 }
 
 fn matches_metadata_and_as_of(
@@ -1190,6 +1200,7 @@ fn matches_metadata_and_as_of(
     frontmatter: &[TunnelFrontmatterFilter],
     as_of_cutoff: Option<i64>,
     as_of_field: Option<&str>,
+    strict_as_of: bool,
 ) -> bool {
     for pred in frontmatter {
         if !matches_frontmatter_filter(&note.frontmatter, pred) {
@@ -1197,7 +1208,7 @@ fn matches_metadata_and_as_of(
         }
     }
     if let Some(cutoff_ts) = as_of_cutoff
-        && !matches_as_of_filter(&note.frontmatter, note.updated_at, as_of_field, cutoff_ts)
+        && !matches_as_of_filter_with_strict(&note.frontmatter, note.updated_at, as_of_field, cutoff_ts, strict_as_of)
     {
         return false;
     }
@@ -1271,10 +1282,22 @@ impl LocalVaultIndex {
             ingest_mode,
             ingest_cache_dir,
             ingest_extraction_warnings: BTreeMap::new(),
+            as_of_no_mtime_fallback: false,
         };
 
         index.reload_inner()?;
         Ok(index)
+    }
+
+    /// Configure default strict point-in-time `as_of` mode (fail closed without filesystem mtime fallback).
+    pub fn set_as_of_no_mtime_fallback(&mut self, enabled: bool) {
+        self.as_of_no_mtime_fallback = enabled;
+    }
+
+    /// Returns whether default `as_of` filtering disables filesystem mtime fallback.
+    #[must_use]
+    pub fn as_of_no_mtime_fallback(&self) -> bool {
+        self.as_of_no_mtime_fallback
     }
 
     fn configured_mounts(&self) -> Vec<VaultMount> {
@@ -3293,7 +3316,8 @@ impl LocalVaultIndex {
             return Err(TunnelErrorPayload::new("invalid_args", "query must not be empty"));
         }
 
-        let as_of_cutoff = validate_search_filters(&filters)?;
+        let as_of_cutoff = validate_search_filters(&filters, self.as_of_no_mtime_fallback)?;
+        let strict_as_of = filters.strict_as_of || self.as_of_no_mtime_fallback;
 
         let normalized_prefix = match path_prefix.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw_prefix) => {
@@ -3347,7 +3371,13 @@ impl LocalVaultIndex {
         };
 
         let matches_extra = |note: &IndexedNote| -> bool {
-            matches_metadata_and_as_of(note, filters.frontmatter, as_of_cutoff, filters.as_of_field)
+            matches_metadata_and_as_of(
+                note,
+                filters.frontmatter,
+                as_of_cutoff,
+                filters.as_of_field,
+                strict_as_of,
+            )
         };
 
         let ranking = self.rank_notes_for_search(
@@ -3850,6 +3880,7 @@ impl LocalVaultIndex {
                 frontmatter,
                 as_of,
                 as_of_field,
+                strict_as_of,
                 limit,
                 scope,
             } => self.handle_search_notes(
@@ -3860,6 +3891,7 @@ impl LocalVaultIndex {
                     frontmatter,
                     as_of: as_of.as_deref(),
                     as_of_field: as_of_field.as_deref(),
+                    strict_as_of: *strict_as_of,
                 },
                 *limit,
                 scope,
@@ -4376,10 +4408,11 @@ impl LocalVaultIndex {
             return TunnelPayload::Error(TunnelErrorPayload::new("invalid_args", "query must not be empty"));
         }
 
-        let as_of_cutoff = match validate_search_filters(&filters) {
+        let as_of_cutoff = match validate_search_filters(&filters, self.as_of_no_mtime_fallback) {
             Ok(ts) => ts,
             Err(err) => return TunnelPayload::Error(err),
         };
+        let strict_as_of = filters.strict_as_of || self.as_of_no_mtime_fallback;
 
         let limit = limit.unwrap_or(10).clamp(1, MAX_SEARCH_LIMIT) as usize;
 
@@ -4399,7 +4432,13 @@ impl LocalVaultIndex {
             scope_prefix.is_some() || arg_prefix.is_some() || scope_tag.is_some() || arg_tag.is_some();
 
         let matches_extra = |note: &IndexedNote| -> bool {
-            matches_metadata_and_as_of(note, filters.frontmatter, as_of_cutoff, filters.as_of_field)
+            matches_metadata_and_as_of(
+                note,
+                filters.frontmatter,
+                as_of_cutoff,
+                filters.as_of_field,
+                strict_as_of,
+            )
         };
 
         let matches_precomputed_scope = |note: &IndexedNote| -> bool {
@@ -5980,6 +6019,26 @@ impl SharedVaultIndex {
         self
     }
 
+    /// Configure default strict point-in-time `as_of` mode (fail closed without filesystem mtime fallback).
+    #[must_use]
+    pub fn with_as_of_no_mtime_fallback(self, enabled: bool) -> Self {
+        self.set_as_of_no_mtime_fallback(enabled);
+        self
+    }
+
+    /// Update default strict point-in-time `as_of` mode on this index.
+    pub fn set_as_of_no_mtime_fallback(&self, enabled: bool) {
+        let mut guard = self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.set_as_of_no_mtime_fallback(enabled);
+    }
+
+    /// Returns whether default `as_of` filtering disables filesystem mtime fallback.
+    #[must_use]
+    pub fn as_of_no_mtime_fallback(&self) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_of_no_mtime_fallback()
+    }
+
     /// Update the active [`EmbeddingRuntime`] (clearing in-memory vectors if disabled or model/prefix changed)
     /// and notify any background embedding worker.
     pub fn set_embeddings(&self, runtime: Option<EmbeddingRuntime>) {
@@ -6434,7 +6493,7 @@ impl SharedVaultIndex {
         filters: OwnedSearchFilters,
     ) -> Result<VaultSearchOutput, TunnelErrorPayload> {
         // Validate structured filters & as_of before spending an embedding call.
-        validate_search_filters(&filters.as_borrowed())?;
+        validate_search_filters(&filters.as_borrowed(), self.as_of_no_mtime_fallback())?;
         let (query_embedding, min_cosine) = self.embed_query_best_effort(query).await;
         let index = self.clone();
         let query_owned = query.to_owned();
@@ -6491,6 +6550,7 @@ impl SharedVaultIndex {
             frontmatter,
             as_of,
             as_of_field,
+            strict_as_of,
             ..
         } = &envelope.request
         {
@@ -6506,8 +6566,9 @@ impl SharedVaultIndex {
                 frontmatter,
                 as_of: as_of.as_deref(),
                 as_of_field: as_of_field.as_deref(),
+                strict_as_of: *strict_as_of,
             };
-            if let Err(err) = validate_search_filters(&filters) {
+            if let Err(err) = validate_search_filters(&filters, self.as_of_no_mtime_fallback()) {
                 let agent_local_ms = ((started.elapsed().as_secs_f64() * 1000.0) * 100.0).round() / 100.0;
                 return TunnelResponse {
                     rpc_id: envelope.rpc_id,
@@ -7566,6 +7627,7 @@ VFA 要求企业预期向保单持有人支付相当大部分基础项目公允�
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7618,6 +7680,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -7710,6 +7773,7 @@ Safe trailing context line.\n",
                     frontmatter: Vec::new(),
                     as_of: None,
                     as_of_field: None,
+                    strict_as_of: false,
                     limit: Some(10),
                     scope: TunnelScope::default(),
                 };
@@ -7838,6 +7902,7 @@ Safe trailing context line.\n",
                 frontmatter: Vec::new(),
                 as_of: None,
                 as_of_field: None,
+                strict_as_of: false,
                 limit: Some(5),
                 scope: TunnelScope::default(),
             },
@@ -7942,6 +8007,7 @@ Safe trailing context line.\n",
                 frontmatter: Vec::new(),
                 as_of: None,
                 as_of_field: None,
+                strict_as_of: false,
                 limit: Some(10),
                 scope: TunnelScope::default(),
             };
@@ -8087,6 +8153,7 @@ Safe trailing context line.\n",
                 frontmatter: Vec::new(),
                 as_of: None,
                 as_of_field: None,
+                strict_as_of: false,
                 limit: Some(10),
                 scope: TunnelScope::default(),
             }) {
@@ -8152,6 +8219,7 @@ Safe trailing context line.\n",
                 frontmatter: Vec::new(),
                 as_of: None,
                 as_of_field: None,
+                strict_as_of: false,
                 limit: Some(5),
                 scope: TunnelScope::default(),
             }) {
@@ -8177,6 +8245,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -8201,6 +8270,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -8225,6 +8295,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -8314,6 +8385,7 @@ Safe trailing context line.\n",
                 frontmatter: Vec::new(),
                 as_of: None,
                 as_of_field: None,
+                strict_as_of: false,
                 limit: Some(5),
                 scope: TunnelScope::default(),
             }) {
@@ -8366,6 +8438,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -8383,6 +8456,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -8433,6 +8507,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(1),
             scope: TunnelScope::default(),
         }) {
@@ -8523,6 +8598,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -8581,6 +8657,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -8607,6 +8684,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -8672,6 +8750,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope,
         }) {
@@ -8756,6 +8835,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(40),
             scope: TunnelScope::default(),
         }) {
@@ -9008,6 +9088,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope {
                 path_prefix: Some("graph/".to_owned()),
@@ -9234,6 +9315,7 @@ Safe trailing context line.\n",
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(10),
             scope: TunnelScope::default(),
         }) {
@@ -9537,6 +9619,7 @@ Safe trailing context line.\n",
                 frontmatter: Vec::new(),
                 as_of: None,
                 as_of_field: None,
+                strict_as_of: false,
                 limit: Some(5),
                 scope: TunnelScope::default(),
             },
@@ -10095,6 +10178,7 @@ Actual visible finding on line 5.
             frontmatter: aapl_filter.clone(),
             as_of: Some("2024-06-30".to_owned()),
             as_of_field: Some("known_at_ts".to_owned()),
+            strict_as_of: false,
             limit: Some(10),
             scope: TunnelScope::default(),
         }) {
@@ -10146,6 +10230,7 @@ Actual visible finding on line 5.
             frontmatter: aapl_filter.clone(),
             as_of: Some("2025-03-15".to_owned()),
             as_of_field: Some("known_at_ts".to_owned()),
+            strict_as_of: false,
             limit: Some(10),
             scope: TunnelScope::default(),
         }) {
@@ -10178,6 +10263,7 @@ Actual visible finding on line 5.
             }],
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -10192,6 +10278,7 @@ Actual visible finding on line 5.
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: Some("known_at_ts".to_owned()),
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -10206,6 +10293,7 @@ Actual visible finding on line 5.
             frontmatter: Vec::new(),
             as_of: Some("   ".to_owned()),
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -10294,6 +10382,7 @@ Actual visible finding on line 5.
             frontmatter: aapl_filter.clone(),
             as_of: Some("2024-06-30".to_owned()),
             as_of_field: Some("known_at_ts".to_owned()),
+            strict_as_of: false,
             limit: Some(10),
             scope: TunnelScope::default(),
         }) {
@@ -10334,6 +10423,7 @@ Actual visible finding on line 5.
             frontmatter: aapl_filter.clone(),
             as_of: Some("2024-06-30".to_owned()),
             as_of_field: Some("known_at_ts".to_owned()),
+            strict_as_of: false,
             limit: Some(10),
             scope: TunnelScope::default(),
         }) {
@@ -10384,6 +10474,7 @@ Actual visible finding on line 5.
                 frontmatter: aapl_filter,
                 as_of: Some("2024-06-30".to_owned()),
                 as_of_field: Some("known_at_ts".to_owned()),
+                strict_as_of: false,
                 limit: Some(10),
                 scope: TunnelScope::default(),
             },
@@ -10440,6 +10531,7 @@ Actual visible finding on line 5.
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(10),
             scope: TunnelScope::default(),
         }) {
@@ -10462,6 +10554,7 @@ Actual visible finding on line 5.
             }],
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(10),
             scope: TunnelScope::default(),
         }) {
@@ -10484,6 +10577,7 @@ Actual visible finding on line 5.
             }],
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(10),
             scope: TunnelScope::default(),
         }) {
@@ -10502,6 +10596,7 @@ Actual visible finding on line 5.
             frontmatter: Vec::new(),
             as_of: Some("2024-12-31".to_owned()),
             as_of_field: Some("known_at_ts".to_owned()),
+            strict_as_of: false,
             limit: Some(10),
             scope: TunnelScope::default(),
         }) {
@@ -10621,6 +10716,7 @@ Actual visible finding on line 5.
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -10787,6 +10883,186 @@ Actual visible finding on line 5.
             related_paths.contains(&"research/sources/unique_source.md"),
             "expected cross-mount citation PPR hit research/sources/unique_source.md, got: {related_paths:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn as_of_matches_year_and_upload_date_with_fresh_mtime_and_strict_pit_excludes_undated_notes() {
+        let base = std::env::temp_dir().join(format!("kb_agent_as_of_year_strict_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp vault");
+
+        // Freshly written files simulate a git clone whose filesystem mtime is "today" (e.g. 2026).
+        std::fs::write(
+            base.join("paper_2017.md"),
+            "---\ntitle: Momentum Factor Paper\nyear: 2017\n---\n# Momentum Factor Paper\nFactor alpha persistence across regimes. Related: [[undated_memo]].\n",
+        )
+        .expect("write paper_2017");
+        std::fs::write(
+            base.join("paper_2022.md"),
+            "---\ntitle: Post-2020 Factor Paper\nyear: 2022\n---\n# Post-2020 Factor Paper\nFactor alpha persistence in post-2020 regimes.\n",
+        )
+        .expect("write paper_2022");
+        std::fs::write(
+            base.join("video_2018.md"),
+            "---\ntitle: Conference Talk\nupload_date: \"2018-05-10\"\ncreated: \"2026-12-18\"\n---\n# Conference Talk\nFactor alpha persistence lecture notes.\n",
+        )
+        .expect("write video_2018");
+        std::fs::write(
+            base.join("undated_memo.md"),
+            "# Undated Memo\nFactor alpha persistence scratchpad with no frontmatter timestamp.\n",
+        )
+        .expect("write undated_memo");
+
+        let mut index = LocalVaultIndex::load(&base, false).expect("load index");
+
+        // 1. Default `as_of='2018-12-31'` (no explicit `as_of_field`) finds `year: 2017` and
+        //    `upload_date: 2018-05-10` notes despite fresh filesystem mtime, excluding 2022 & undated.
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "Factor alpha persistence".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: Some("2018-12-31".to_owned()),
+            as_of_field: None,
+            strict_as_of: false,
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert!(res.has_search_filters_applied());
+                let paths: Vec<&str> = res.metadata["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert!(
+                    paths.contains(&"paper_2017.md"),
+                    "expected paper_2017.md, got {paths:?}"
+                );
+                assert!(
+                    paths.contains(&"video_2018.md"),
+                    "expected video_2018.md, got {paths:?}"
+                );
+                assert!(!paths.contains(&"paper_2022.md"), "future 2022 paper leaked: {paths:?}");
+                assert!(!paths.contains(&"undated_memo.md"), "undated note leaked: {paths:?}");
+                assert!(!res.text_for_llm.contains("undated_memo.md"));
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // 2. With a future cutoff (2099-01-01), default mode falls back to mtime and includes undated_memo.md,
+        //    while per-request `strict_as_of: true` fails closed and excludes undated_memo.md from both hits & PPR.
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "Factor alpha persistence".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: Some("2099-01-01".to_owned()),
+            as_of_field: None,
+            strict_as_of: false,
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert!(
+                    res.text_for_llm.contains("undated_memo.md"),
+                    "default mode should preserve mtime fallback for undated notes"
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "Factor alpha persistence".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: Some("2099-01-01".to_owned()),
+            as_of_field: None,
+            strict_as_of: true,
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert!(res.has_search_filters_applied());
+                assert!(res.text_for_llm.contains("paper_2017.md"));
+                assert!(res.text_for_llm.contains("video_2018.md"));
+                assert!(res.text_for_llm.contains("paper_2022.md"));
+                assert!(
+                    !res.text_for_llm.contains("undated_memo.md"),
+                    "strict_as_of leaked undated note into hits/outlinks/PPR:\n{}",
+                    res.text_for_llm
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // 3. Index-level `--as-of-no-mtime-fallback` mode preserves normal non-as_of search,
+        //    enforces strict PIT when `as_of` is supplied, rejects explicit mtime `as_of_field`,
+        //    and survives `reload()`.
+        index.set_as_of_no_mtime_fallback(true);
+        assert!(index.as_of_no_mtime_fallback());
+        let _ = index.reload().expect("reload preserves flag");
+        assert!(index.as_of_no_mtime_fallback());
+
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "Factor alpha persistence".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
+            strict_as_of: false,
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert!(
+                    res.text_for_llm.contains("undated_memo.md"),
+                    "non-as_of search must still return undated notes under --as-of-no-mtime-fallback"
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "Factor alpha persistence".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: Some("2099-01-01".to_owned()),
+            as_of_field: None,
+            strict_as_of: false,
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert!(
+                    !res.text_for_llm.contains("undated_memo.md"),
+                    "index-level --as-of-no-mtime-fallback must exclude undated note"
+                );
+                assert!(res.text_for_llm.contains("paper_2017.md"));
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "Factor alpha persistence".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: Some("2099-01-01".to_owned()),
+            as_of_field: Some("mtime".to_owned()),
+            strict_as_of: false,
+            limit: Some(10),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::Error(err) => assert_eq!(err.code, "invalid_args"),
+            other => panic!("expected invalid_args for mtime as_of_field under strict index mode, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

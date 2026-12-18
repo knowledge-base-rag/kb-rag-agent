@@ -249,6 +249,9 @@ enum Commands {
         /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
         #[arg(long, env = "KB_RAG_INGEST_MODE")]
         ingest_mode: Option<IngestMode>,
+        /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
+        #[arg(long, default_value_t = false, env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK")]
+        as_of_no_mtime_fallback: bool,
     },
 
     /// Run continuously: maintain a fast local pure-Rust index, watch filesystem changes, and serve live tunnel RPCs.
@@ -272,6 +275,9 @@ enum Commands {
         /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
         #[arg(long, env = "KB_RAG_INGEST_MODE")]
         ingest_mode: Option<IngestMode>,
+        /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
+        #[arg(long, default_value_t = false, env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK")]
+        as_of_no_mtime_fallback: bool,
     },
 
     /// Check for and apply a SHA-256-verified self-update from the connected KB-RAG server.
@@ -321,6 +327,9 @@ enum Commands {
         /// Optional custom MCP server `instructions` string returned during `initialize` (overrides default scope instructions).
         #[arg(long, env = "KB_RAG_MCP_INSTRUCTIONS")]
         instructions: Option<String>,
+        /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
+        #[arg(long, default_value_t = false, env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK")]
+        as_of_no_mtime_fallback: bool,
     },
 }
 
@@ -579,15 +588,26 @@ async fn main() -> Result<()> {
         } => {
             let resolved_mounts = resolve_cli_mounts(path, vault)?;
             let normalized_server = normalize_server_url(&server);
-            let (existing_llm, existing_embeddings, existing_auto_update, existing_ingest_mode) =
-                if config_path.exists() {
-                    match load_config(&config_path).ok() {
-                        Some(c) => (c.llm, c.embeddings, c.auto_update, c.ingest_mode),
-                        None => (None, None, None, None),
-                    }
-                } else {
-                    (None, None, None, None)
-                };
+            let (
+                existing_llm,
+                existing_embeddings,
+                existing_auto_update,
+                existing_ingest_mode,
+                existing_as_of_no_mtime_fallback,
+            ) = if config_path.exists() {
+                match load_config(&config_path).ok() {
+                    Some(c) => (
+                        c.llm,
+                        c.embeddings,
+                        c.auto_update,
+                        c.ingest_mode,
+                        c.as_of_no_mtime_fallback,
+                    ),
+                    None => (None, None, None, None, None),
+                }
+            } else {
+                (None, None, None, None, None)
+            };
             let mut cfg = AgentConfig {
                 server: normalized_server,
                 token,
@@ -598,6 +618,7 @@ async fn main() -> Result<()> {
                 embeddings: existing_embeddings,
                 auto_update: existing_auto_update,
                 ingest_mode: existing_ingest_mode,
+                as_of_no_mtime_fallback: existing_as_of_no_mtime_fallback,
             };
             cfg.apply_mounts(resolved_mounts.clone())?;
             save_config(&config_path, &cfg)?;
@@ -866,6 +887,7 @@ async fn main() -> Result<()> {
             path,
             vault,
             ingest_mode,
+            as_of_no_mtime_fallback,
         } => {
             let cfg = resolve_config(&config_path, server, token, path, vault)?;
             let mounts = canonicalize_and_validate_mounts(&cfg.resolved_mounts()?)?;
@@ -873,10 +895,12 @@ async fn main() -> Result<()> {
             let relay_meta = relay.as_ref().map(|r| r.metadata()).unwrap_or_default();
             let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
             let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
+            let effective_as_of_no_mtime_fallback = as_of_no_mtime_fallback || cfg.as_of_no_mtime_fallback_enabled();
             let ingest_cache_dir = default_ingest_cache_dir().ok();
             let index = SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
                 .with_context(|| format!("failed to index vault(s): {}", format_mounts_summary(&mounts)))?
-                .with_embeddings(embeddings_runtime);
+                .with_embeddings(embeddings_runtime)
+                .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
             let client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
             let snap = index.heartbeat_snapshot();
             let sent_event_ids: Vec<String> = snap.pending_index_updates.iter().map(|u| u.event_id.clone()).collect();
@@ -929,6 +953,7 @@ async fn main() -> Result<()> {
             path,
             vault,
             ingest_mode,
+            as_of_no_mtime_fallback,
         } => {
             let cfg = resolve_config(&config_path, server, token, path, vault)?;
             let active_mounts = canonicalize_and_validate_mounts(&cfg.resolved_mounts()?)?;
@@ -936,11 +961,13 @@ async fn main() -> Result<()> {
             let relay = build_optional_llm_relay(cfg.llm.as_ref(), Some(&config_path))?;
             let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
             let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
+            let effective_as_of_no_mtime_fallback = as_of_no_mtime_fallback || cfg.as_of_no_mtime_fallback_enabled();
             let ingest_cache_dir = default_ingest_cache_dir().ok();
             let index =
                 SharedVaultIndex::load_mounts_with_ingest(&active_mounts, effective_ingest_mode, ingest_cache_dir)
                     .with_context(|| format!("failed to build local index for {mounts_summary}"))?
-                    .with_embeddings(embeddings_runtime);
+                    .with_embeddings(embeddings_runtime)
+                    .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
             let watch_paths = index.canonical_roots();
             let http_client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
             let inflight_tracker = InflightRpcTracker::new();
@@ -1591,6 +1618,7 @@ async fn main() -> Result<()> {
             ingest_mode,
             vault_scope,
             instructions,
+            as_of_no_mtime_fallback,
         } => {
             let instructions = match instructions {
                 Some(raw) => {
@@ -1617,6 +1645,10 @@ async fn main() -> Result<()> {
             let effective_ingest_mode = ingest_mode
                 .or_else(|| persisted_cfg.as_ref().and_then(|c| c.ingest_mode))
                 .unwrap_or_default();
+            let effective_as_of_no_mtime_fallback = as_of_no_mtime_fallback
+                || persisted_cfg
+                    .as_ref()
+                    .is_some_and(AgentConfig::as_of_no_mtime_fallback_enabled);
             let resolved_embeddings = resolve_embeddings_from_env(persisted_embeddings);
             let embeddings_runtime = match build_optional_embeddings_runtime(resolved_embeddings.as_ref()) {
                 Ok(rt) => rt,
@@ -1629,7 +1661,8 @@ async fn main() -> Result<()> {
             let ingest_cache_dir = default_ingest_cache_dir().ok();
             let index = SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
                 .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
-                .with_embeddings(embeddings_runtime);
+                .with_embeddings(embeddings_runtime)
+                .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
             let watch_paths = index.canonical_roots();
             let status = index.mcp_status();
             info!(
@@ -3142,6 +3175,7 @@ fn resolve_config(
     let previously_synced = persisted.as_ref().is_some_and(|c| c.previously_synced);
     let auto_update = persisted.as_ref().and_then(|c| c.auto_update);
     let ingest_mode = persisted.as_ref().and_then(|c| c.ingest_mode);
+    let as_of_no_mtime_fallback = persisted.as_ref().and_then(|c| c.as_of_no_mtime_fallback);
     let persisted_embeddings = persisted.as_ref().and_then(|c| c.embeddings.clone());
     let llm = resolve_llm_from_env(persisted.and_then(|c| c.llm));
     let embeddings = resolve_embeddings_from_env(persisted_embeddings);
@@ -3156,6 +3190,7 @@ fn resolve_config(
         embeddings,
         auto_update,
         ingest_mode,
+        as_of_no_mtime_fallback,
     })
 }
 
@@ -3550,6 +3585,7 @@ mod tests {
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         }) {
@@ -3779,6 +3815,7 @@ mod tests {
             embeddings: None,
             auto_update: None,
             ingest_mode: None,
+            as_of_no_mtime_fallback: None,
         };
         save_config(&cfg_path, &cfg).expect("save config");
 
@@ -3920,6 +3957,7 @@ mod tests {
                 embeddings: None,
                 auto_update: Some(false),
                 ingest_mode: None,
+                as_of_no_mtime_fallback: None,
             },
         )
         .expect("save config");
@@ -4346,6 +4384,7 @@ mod tests {
             embeddings: None,
             auto_update: Some(false),
             ingest_mode: None,
+            as_of_no_mtime_fallback: None,
         };
         save_config(&cfg_path, &cfg).expect("save initial config");
         let mut last_hash = read_config_file_hash(&cfg_path).expect("hash initial");
@@ -4564,6 +4603,7 @@ mod tests {
             embeddings: None,
             auto_update: Some(false),
             ingest_mode: None,
+            as_of_no_mtime_fallback: None,
         };
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -4935,5 +4975,75 @@ mod tests {
             Cli::try_parse_from(["kb-rag-agent", "mcp", "--vault-scope", "bogus"]).is_err(),
             "unknown --vault-scope must fail clap validation"
         );
+    }
+
+    #[test]
+    fn cli_parses_as_of_no_mtime_fallback_flag_and_config_default() {
+        use clap::Parser;
+        use kb_agent::config::{AgentConfig, load_config, save_config};
+
+        use super::{Cli, Commands};
+
+        let mcp_default = Cli::try_parse_from(["kb-rag-agent", "mcp"]).expect("parse mcp default");
+        match mcp_default.command {
+            Commands::Mcp {
+                as_of_no_mtime_fallback,
+                ..
+            } => assert!(!as_of_no_mtime_fallback),
+            other => panic!("expected Mcp, got {other:?}"),
+        }
+
+        let mcp_strict =
+            Cli::try_parse_from(["kb-rag-agent", "mcp", "--as-of-no-mtime-fallback"]).expect("parse mcp strict");
+        match mcp_strict.command {
+            Commands::Mcp {
+                as_of_no_mtime_fallback,
+                ..
+            } => assert!(as_of_no_mtime_fallback),
+            other => panic!("expected Mcp, got {other:?}"),
+        }
+
+        let run_strict =
+            Cli::try_parse_from(["kb-rag-agent", "run", "--as-of-no-mtime-fallback"]).expect("parse run strict");
+        match run_strict.command {
+            Commands::Run {
+                as_of_no_mtime_fallback,
+                ..
+            } => assert!(as_of_no_mtime_fallback),
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let serve_once_strict = Cli::try_parse_from(["kb-rag-agent", "serve-once", "--as-of-no-mtime-fallback"])
+            .expect("parse serve-once strict");
+        match serve_once_strict.command {
+            Commands::ServeOnce {
+                as_of_no_mtime_fallback,
+                ..
+            } => assert!(as_of_no_mtime_fallback),
+            other => panic!("expected ServeOnce, got {other:?}"),
+        }
+
+        let dir = make_temp_dir("as_of_no_mtime_cfg");
+        let cfg_path = dir.join("config.json");
+        let cfg = AgentConfig {
+            server: "https://kb.example.com".to_owned(),
+            token: "kbr_live_strict_cfg".to_owned(),
+            vault_path: dir.clone(),
+            mounts: Vec::new(),
+            previously_synced: false,
+            llm: None,
+            embeddings: None,
+            auto_update: None,
+            ingest_mode: None,
+            as_of_no_mtime_fallback: Some(true),
+        };
+        save_config(&cfg_path, &cfg).expect("save config");
+        let loaded = load_config(&cfg_path).expect("load config");
+        assert!(loaded.as_of_no_mtime_fallback_enabled());
+
+        let legacy_json = r#"{"server":"https://kb.example.com","token":"kbr_live_legacy","vault_path":"/tmp"}"#;
+        let legacy: AgentConfig = serde_json::from_str(legacy_json).expect("decode legacy config");
+        assert!(!legacy.as_of_no_mtime_fallback_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
