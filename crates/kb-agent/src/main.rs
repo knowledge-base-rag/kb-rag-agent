@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use kb_agent::cli_query::{format_search_human, format_status_human, parse_frontmatter_filter_specs};
+use kb_agent::cli_query::{
+    format_search_human, format_status_human, parse_exclude_globs, parse_frontmatter_filter_specs,
+};
 use kb_agent::client::{AGENT_VERSION, AgentClient};
 use kb_agent::codex_oauth::{CodexLoginOptions, run_codex_oauth_login};
 use kb_agent::config::{
@@ -241,6 +243,9 @@ struct SearchArgs {
         default_missing_value = "true"
     )]
     as_of_no_mtime_fallback: Option<bool>,
+    /// Repeatable vault-relative glob pattern(s) to exclude from indexing and search (e.g. `--exclude-glob '_templates/**' --exclude-glob 'archive/**'`) without modifying files inside the vault.
+    #[arg(long, action = clap::ArgAction::Append, value_name = "GLOB")]
+    exclude_glob: Vec<String>,
     /// Output machine-readable JSON matching the MCP `vault_search` payload schema.
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -275,6 +280,9 @@ struct StatusArgs {
         default_missing_value = "true"
     )]
     as_of_no_mtime_fallback: Option<bool>,
+    /// Repeatable vault-relative glob pattern(s) to exclude from indexing and status counts (e.g. `--exclude-glob '_templates/**' --exclude-glob 'archive/**'`) without modifying files inside the vault.
+    #[arg(long, action = clap::ArgAction::Append, value_name = "GLOB")]
+    exclude_glob: Vec<String>,
     /// Output machine-readable JSON matching the MCP `vault_status` payload schema.
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -1887,16 +1895,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                         }
                         None => None,
                     };
-                    let exclude_globs: Vec<String> = exclude_glob
-                        .into_iter()
-                        .map(|raw| {
-                            let trimmed = raw.trim();
-                            if trimmed.is_empty() {
-                                bail!("--exclude-glob must not be empty");
-                            }
-                            Ok(trimmed.to_owned())
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                    let exclude_globs = parse_exclude_globs(&exclude_glob)?;
                     let mcp_config = McpServerConfig {
                         vault_scope: vault_scope.into(),
                         instructions,
@@ -2113,6 +2112,7 @@ fn run_search_command(config_path: &std::path::Path, args: SearchArgs) -> Result
         limit,
         ingest_mode,
         as_of_no_mtime_fallback,
+        exclude_glob,
         json,
     } = args;
     let query_str = query_flag
@@ -2121,9 +2121,17 @@ fn run_search_command(config_path: &std::path::Path, args: SearchArgs) -> Result
         .filter(|q| !q.is_empty())
         .context("missing search query: pass positional QUERY or `--query <QUERY>`")?;
     let parsed_frontmatter = parse_frontmatter_filter_specs(&frontmatter)?;
+    let exclude_globs = parse_exclude_globs(&exclude_glob)?;
     parse_as_of_cutoff(as_of.as_deref(), as_of_field.as_deref())
         .map_err(|msg| anyhow::anyhow!("invalid_args: {msg}"))?;
-    let index = load_local_cli_index(config_path, path, vault, ingest_mode, as_of_no_mtime_fallback)?;
+    let index = load_local_cli_index(
+        config_path,
+        path,
+        vault,
+        ingest_mode,
+        as_of_no_mtime_fallback,
+        exclude_globs,
+    )?;
 
     let filters = SearchFilters {
         frontmatter: &parsed_frontmatter,
@@ -2154,12 +2162,21 @@ fn run_status_command(config_path: &std::path::Path, args: StatusArgs) -> Result
         as_of_field,
         ingest_mode,
         as_of_no_mtime_fallback,
+        exclude_glob,
         json,
     } = args;
     let parsed_frontmatter = parse_frontmatter_filter_specs(&frontmatter)?;
+    let exclude_globs = parse_exclude_globs(&exclude_glob)?;
     parse_as_of_cutoff(as_of.as_deref(), as_of_field.as_deref())
         .map_err(|msg| anyhow::anyhow!("invalid_args: {msg}"))?;
-    let index = load_local_cli_index(config_path, path, vault, ingest_mode, as_of_no_mtime_fallback)?;
+    let index = load_local_cli_index(
+        config_path,
+        path,
+        vault,
+        ingest_mode,
+        as_of_no_mtime_fallback,
+        exclude_globs,
+    )?;
 
     let filters = SearchFilters {
         frontmatter: &parsed_frontmatter,
@@ -2198,6 +2215,7 @@ fn load_local_cli_index(
     vault: Vec<String>,
     ingest_mode: Option<IngestMode>,
     as_of_no_mtime_fallback: Option<bool>,
+    exclude_globs: Vec<String>,
 ) -> Result<SharedVaultIndex> {
     let mounts = resolve_mcp_mounts(config_path, path, vault)?;
     let mounts_summary = format_mounts_summary(&mounts);
@@ -2215,9 +2233,10 @@ fn load_local_cli_index(
             .is_some_and(AgentConfig::as_of_no_mtime_fallback_enabled)
     });
     let ingest_cache_dir = default_ingest_cache_dir().ok();
-    let index = SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
-        .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
-        .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
+    let index =
+        SharedVaultIndex::load_mounts_with_options(&mounts, effective_ingest_mode, ingest_cache_dir, exclude_globs)
+            .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
+            .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
     Ok(index)
 }
 
@@ -5370,6 +5389,49 @@ mod tests {
             Cli::try_parse_from(["kb-rag-agent", "mcp", "--vault-scope", "bogus"]).is_err(),
             "unknown --vault-scope must fail clap validation"
         );
+
+        let search_cli = Cli::try_parse_from([
+            "kb-rag-agent",
+            "search",
+            "CR-008",
+            "--vault",
+            "/tmp/kb",
+            "--exclude-glob",
+            "_templates/**",
+            "--exclude-glob",
+            "archive/**",
+        ])
+        .expect("parse search with repeatable --exclude-glob");
+        match search_cli.command {
+            Commands::Search(args) => {
+                assert_eq!(
+                    args.exclude_glob,
+                    vec!["_templates/**".to_owned(), "archive/**".to_owned()]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let status_cli = Cli::try_parse_from([
+            "kb-rag-agent",
+            "status",
+            "--vault",
+            "/tmp/kb",
+            "--exclude-glob",
+            "_templates/**",
+            "--exclude-glob",
+            "archive/**",
+        ])
+        .expect("parse status with repeatable --exclude-glob");
+        match status_cli.command {
+            Commands::Status(args) => {
+                assert_eq!(
+                    args.exclude_glob,
+                    vec!["_templates/**".to_owned(), "archive/**".to_owned()]
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

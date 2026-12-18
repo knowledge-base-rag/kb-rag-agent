@@ -487,3 +487,200 @@ fn cli_status_json_and_human_expose_multi_mount_roots_and_filters() {
         .expect("run invalid status");
     assert!(!invalid_out.status.success());
 }
+
+#[test]
+fn cli_search_and_status_support_repeatable_exclude_glob_matching_mcp_semantics() {
+    let tmp = TempDirGuard::new("exclude_glob_parity");
+    let vault_dir = tmp.path().join("vault");
+    std::fs::create_dir_all(vault_dir.join(".obsidian")).expect("create .obsidian");
+    std::fs::create_dir_all(vault_dir.join("_templates")).expect("create _templates");
+    std::fs::create_dir_all(vault_dir.join("archive/2024")).expect("create archive/2024");
+    std::fs::create_dir_all(vault_dir.join("research")).expect("create research");
+
+    std::fs::write(
+        vault_dir.join("_templates/analyst-memo.md"),
+        "---\ntitle: Memo Template\nstatus: active\n---\n# Memo Template\n\nPassing template mention of CR-008.\n",
+    )
+    .expect("write template");
+    std::fs::write(
+        vault_dir.join("archive/2024/old-route.md"),
+        "---\ntitle: Archived Route\nstatus: active\n---\n# Archived Route\n\nArchived mention of CR-008.\n",
+    )
+    .expect("write archived");
+    std::fs::write(
+        vault_dir.join("research/CLOSED_ROUTES.md"),
+        "---\ntitle: Closed Routes\nstatus: active\n---\n# Closed Routes\n\n| **CR-008** | FX carry route | Closed |\n",
+    )
+    .expect("write closed routes");
+
+    let bin = env!("CARGO_BIN_EXE_kb-rag-agent");
+    let vault_arg = vault_dir.to_str().unwrap();
+
+    // 1. Baseline status & search without `--exclude-glob` see all 3 notes.
+    let base_status_out = Command::new(bin)
+        .args(["status", "--vault", vault_arg, "--json"])
+        .env_remove("KB_RAG_VAULT_PATH")
+        .env_remove("KB_RAG_AGENT_CONFIG")
+        .output()
+        .expect("run baseline status");
+    assert!(base_status_out.status.success());
+    let base_status: Value = serde_json::from_slice(&base_status_out.stdout).expect("parse baseline status JSON");
+    assert_eq!(base_status["indexed_note_count"], 3);
+
+    // 2. `status` with repeatable `--exclude-glob` excludes `_templates/**` and `archive/**` without creating `.kb-rag-ignore`.
+    let excl_status_out = Command::new(bin)
+        .args([
+            "status",
+            "--vault",
+            vault_arg,
+            "--exclude-glob",
+            "_templates/**",
+            "--exclude-glob",
+            "archive/**",
+            "--json",
+        ])
+        .env_remove("KB_RAG_VAULT_PATH")
+        .env_remove("KB_RAG_AGENT_CONFIG")
+        .output()
+        .expect("run excluded status");
+    assert!(
+        excl_status_out.status.success(),
+        "status --exclude-glob failed: {}",
+        String::from_utf8_lossy(&excl_status_out.stderr)
+    );
+    let excl_status: Value = serde_json::from_slice(&excl_status_out.stdout).expect("parse excluded status JSON");
+    assert_eq!(excl_status["indexed_note_count"], 1);
+    assert!(
+        !vault_dir.join(".kb-rag-ignore").exists(),
+        "--exclude-glob must never write .kb-rag-ignore into the vault"
+    );
+
+    // 3. `search` with repeatable `--exclude-glob` matches `research/CLOSED_ROUTES.md` only.
+    let excl_search_out = Command::new(bin)
+        .args([
+            "search",
+            "CR-008",
+            "--vault",
+            vault_arg,
+            "--exclude-glob",
+            "_templates/**",
+            "--exclude-glob",
+            "archive/**",
+            "--json",
+        ])
+        .env_remove("KB_RAG_VAULT_PATH")
+        .env_remove("KB_RAG_AGENT_CONFIG")
+        .output()
+        .expect("run excluded search");
+    assert!(
+        excl_search_out.status.success(),
+        "search --exclude-glob failed: {}",
+        String::from_utf8_lossy(&excl_search_out.stderr)
+    );
+    let excl_search: Value = serde_json::from_slice(&excl_search_out.stdout).expect("parse excluded search JSON");
+    assert_eq!(excl_search["total_matches"], 1);
+    assert_eq!(excl_search["returned"], 1);
+    assert_eq!(excl_search["hits"][0]["file_path"], "research/CLOSED_ROUTES.md");
+
+    // 4. Verify exact parity with `kb-rag-agent mcp --exclude-glob`.
+    let mut child = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "mcp",
+                "--vault",
+                vault_arg,
+                "--exclude-glob",
+                "_templates/**",
+                "--exclude-glob",
+                "archive/**",
+            ])
+            .env_remove("KB_RAG_VAULT_PATH")
+            .env_remove("KB_RAG_AGENT_CONFIG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kb-rag-agent mcp"),
+    );
+    let mut stdin = child.as_mut().stdin.take().expect("stdin");
+    let stdout = child.as_mut().stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+    });
+    writeln!(stdin, "{init_req}").expect("write init");
+    let search_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "vault_search", "arguments": { "query": "CR-008" } }
+    });
+    writeln!(stdin, "{search_req}").expect("write search");
+    let status_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": { "name": "vault_status", "arguments": {} }
+    });
+    writeln!(stdin, "{status_req}").expect("write status");
+    stdin.flush().expect("flush");
+
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read init");
+    line.clear();
+    reader.read_line(&mut line).expect("read mcp search");
+    let mcp_search_resp: Value = serde_json::from_str(&line).expect("parse mcp search resp");
+    let mcp_search: Value = serde_json::from_str(mcp_search_resp["result"]["content"][0]["text"].as_str().unwrap())
+        .expect("parse mcp search payload");
+    assert_eq!(mcp_search["total_matches"], excl_search["total_matches"]);
+    assert_eq!(mcp_search["hits"][0]["file_path"], excl_search["hits"][0]["file_path"]);
+
+    line.clear();
+    reader.read_line(&mut line).expect("read mcp status");
+    let mcp_status_resp: Value = serde_json::from_str(&line).expect("parse mcp status resp");
+    let mcp_status: Value = serde_json::from_str(mcp_status_resp["result"]["content"][0]["text"].as_str().unwrap())
+        .expect("parse mcp status payload");
+    assert_eq!(mcp_status["indexed_note_count"], excl_status["indexed_note_count"]);
+    drop(stdin);
+
+    // 5. Fail-closed on excluded `--path-prefix` and on empty/whitespace `--exclude-glob` for both `search` and `status`.
+    for bad_args in [
+        vec![
+            "search",
+            "CR-008",
+            "--vault",
+            vault_arg,
+            "--exclude-glob",
+            "_templates/**",
+            "--path-prefix",
+            "_templates",
+            "--json",
+        ],
+        vec![
+            "search",
+            "CR-008",
+            "--vault",
+            vault_arg,
+            "--exclude-glob",
+            "   ",
+            "--json",
+        ],
+        vec!["status", "--vault", vault_arg, "--exclude-glob", "   ", "--json"],
+    ] {
+        let res = Command::new(bin)
+            .args(&bad_args)
+            .env_remove("KB_RAG_VAULT_PATH")
+            .env_remove("KB_RAG_AGENT_CONFIG")
+            .output()
+            .expect("run invalid exclude-glob command");
+        assert!(
+            !res.status.success(),
+            "expected failure for args {bad_args:?}, got stdout={}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+    }
+}

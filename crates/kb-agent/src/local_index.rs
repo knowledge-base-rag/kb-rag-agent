@@ -92,6 +92,21 @@ const PPR_MIN_ACTIVE_MASS: f64 = 1e-5;
 const PPR_MAX_FRONTIER: usize = 512;
 const PPR_MIN_RESULT_SCORE: f64 = 0.015;
 const PPR_MAX_RESULTS: usize = 5;
+/// Maximum total multiplicative link-authority + query-PPR boost on primary hits (`+35%`),
+/// strictly bounded so irrelevant high-degree hub notes cannot crowd out genuinely matching notes.
+const PRIMARY_LINK_BOOST_MAX: f64 = 0.35;
+/// Maximum contribution from filtered distinct inbound link degree (`+15%`, log-saturated).
+const PRIMARY_INBOUND_AUTH_WEIGHT: f64 = 0.15;
+/// Distinct filtered inbound link count at which static inbound authority saturates.
+const PRIMARY_INBOUND_AUTH_SATURATION: f64 = 20.0;
+/// Maximum contribution from query-seeded PPR graph mass arriving from other notes (`+22%`).
+const PRIMARY_PPR_MASS_WEIGHT: f64 = 0.22;
+/// Half-saturation point for query-seeded graph PPR mass (`mass / (mass + half_sat)`).
+const PRIMARY_PPR_HALF_SAT: f64 = 0.05;
+/// Maximum length (chars) of a concise bold span or definition key prefix for definition-context boosts.
+const MAX_DEFINITION_SPAN_CHARS: usize = 48;
+/// Maximum whitespace-delimited word count of a concise bold span or definition key prefix.
+const MAX_DEFINITION_SPAN_WORDS: usize = 5;
 
 /// Relative cosine gap below the top semantic chunk allowed to enter RRF fusion.
 const SEMANTIC_RELATIVE_GAP: f32 = 0.08;
@@ -3082,12 +3097,20 @@ impl LocalVaultIndex {
         let primary_token_count = primary_query_tokens.len();
         let has_primary_tokens = primary_token_count > 0;
         let literal_needle = collapse_ascii_whitespace(&query_norm);
+        let spaced_query = normalize_stem_separators(&literal_needle);
         let check_exact_literal = is_phrase_or_literal_query(&literal_needle, &weighted_query_tokens);
         let asks_for_historical = query_asks_for_draft_or_historical(&query_norm);
 
         let (bm25_scores, total_query_idf) = self.bm25.score_query_weighted(&weighted_query_tokens);
-        // `(doc_idx, score, bm25_matched, idf_coverage, exact_literal, note)`
-        type Bm25Candidate<'b> = (usize, f64, bool, f64, ExactLiteralMatch, &'b IndexedNote);
+        struct Bm25Candidate<'b> {
+            doc_idx: usize,
+            score: f64,
+            bm25_matched: bool,
+            coverage: f64,
+            exact_literal: ExactLiteralMatch,
+            stem_matched: bool,
+            note: &'b IndexedNote,
+        }
         let mut bm25_candidates: Vec<Bm25Candidate<'_>> = Vec::new();
         let mut literal_scratch = String::new();
 
@@ -3114,8 +3137,14 @@ impl LocalVaultIndex {
                 matched_primary_count = primary_hits;
             }
 
+            let stem_match =
+                evaluate_filename_stem_match(note, &literal_needle, &spaced_query, &self.bm25, total_query_idf);
+            let stem_matched = !matches!(stem_match, StemMatch::None);
+
             if note.title_norm == query_norm {
                 score += 12.0;
+            } else if matches!(stem_match, StemMatch::Exact) {
+                score += 10.0;
             } else if contains_literal_with_boundaries(&note.title_norm, &literal_needle)
                 || contains_literal_with_boundaries(&note.rel_path_norm, &literal_needle)
             {
@@ -3137,6 +3166,9 @@ impl LocalVaultIndex {
                 if total_query_idf > 0.0 {
                     score *= 0.40 + 0.95 * coverage * coverage;
                 }
+                if let StemMatch::Phrase(stem_boost) = stem_match {
+                    score += stem_boost;
+                }
                 // A verbatim match of `literal_needle` must contain every primary query token,
                 // so skip full-body line scans in O(1) for partial-token matches.
                 let can_be_exact_literal = check_exact_literal
@@ -3147,6 +3179,9 @@ impl LocalVaultIndex {
                     ExactLiteralMatch::None
                 };
                 match exact_literal {
+                    ExactLiteralMatch::Definition => {
+                        score = score * 1.65 + (3.8 * total_query_idf).max(16.5);
+                    }
                     ExactLiteralMatch::Plain => {
                         score = score * 1.5 + (3.0 * total_query_idf).max(12.0);
                     }
@@ -3158,7 +3193,15 @@ impl LocalVaultIndex {
                 if !asks_for_historical {
                     score *= effective_status_multiplier(note, as_of_cutoff);
                 }
-                bm25_candidates.push((doc_idx, score, bm25_matched, coverage, exact_literal, note));
+                bm25_candidates.push(Bm25Candidate {
+                    doc_idx,
+                    score,
+                    bm25_matched,
+                    coverage,
+                    exact_literal,
+                    stem_matched,
+                    note,
+                });
             }
         }
 
@@ -3236,35 +3279,46 @@ impl LocalVaultIndex {
             }
         }
 
-        // `(score, bm25_matched, bm25_coverage, exact_literal, semantic_match, note)`
-        type FinalCandidate<'b> = (
-            f64,
-            bool,
-            f64,
-            ExactLiteralMatch,
-            Option<SemanticChunkMatch>,
-            &'b IndexedNote,
-        );
+        struct FusedEntry {
+            rrf_score: f64,
+            bm25_matched: bool,
+            coverage: f64,
+            exact_literal: ExactLiteralMatch,
+            stem_matched: bool,
+            sem_match: Option<SemanticChunkMatch>,
+        }
+        struct FinalCandidate<'b> {
+            score: f64,
+            bm25_matched: bool,
+            bm25_coverage: f64,
+            exact_literal: ExactLiteralMatch,
+            stem_matched: bool,
+            link_authority_boosted: bool,
+            sem_match: Option<SemanticChunkMatch>,
+            note: &'b IndexedNote,
+        }
         let mut engine = "local_bm25_t2s";
         let mut scored: Vec<FinalCandidate<'_>> = Vec::new();
 
         if !semantic_candidates.is_empty() {
             engine = "local_hybrid_bm25_vec";
             bm25_candidates.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
+                b.score
+                    .partial_cmp(&a.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.5.rel_path.cmp(&b.5.rel_path))
+                    .then_with(|| a.note.rel_path.cmp(&b.note.rel_path))
             });
 
             // Reciprocal Rank Fusion (`1 / (k + rank)`) across BM25 and pre-filtered dense semantic ranks.
-            let mut fused: HashMap<usize, (f64, bool, f64, ExactLiteralMatch, Option<SemanticChunkMatch>)> =
+            let mut fused: HashMap<usize, FusedEntry> =
                 HashMap::with_capacity(bm25_candidates.len() + semantic_candidates.len());
 
-            for (rank0, &(doc_idx, _bm25_score, bm25_matched, coverage, exact_literal, _note)) in
-                bm25_candidates.iter().enumerate()
-            {
+            for (rank0, cand) in bm25_candidates.iter().enumerate() {
                 let mut contrib = RRF_SCORE_SCALE / (RRF_K + (rank0 + 1) as f64);
-                match exact_literal {
+                match cand.exact_literal {
+                    ExactLiteralMatch::Definition => {
+                        contrib += 0.50 * RRF_SCORE_SCALE / (RRF_K + 1.0);
+                    }
                     ExactLiteralMatch::Plain => {
                         contrib += 0.35 * RRF_SCORE_SCALE / (RRF_K + 1.0);
                     }
@@ -3273,7 +3327,17 @@ impl LocalVaultIndex {
                     }
                     ExactLiteralMatch::None => {}
                 }
-                fused.insert(doc_idx, (contrib, bm25_matched, coverage, exact_literal, None));
+                fused.insert(
+                    cand.doc_idx,
+                    FusedEntry {
+                        rrf_score: contrib,
+                        bm25_matched: cand.bm25_matched,
+                        coverage: cand.coverage,
+                        exact_literal: cand.exact_literal,
+                        stem_matched: cand.stem_matched,
+                        sem_match: None,
+                    },
+                );
             }
 
             for (rank0, (doc_idx, sem_match)) in semantic_candidates.into_iter().enumerate() {
@@ -3281,29 +3345,50 @@ impl LocalVaultIndex {
                 fused
                     .entry(doc_idx)
                     .and_modify(|entry| {
-                        entry.0 += contrib;
-                        entry.4 = Some(sem_match.clone());
+                        entry.rrf_score += contrib;
+                        entry.sem_match = Some(sem_match.clone());
                     })
-                    .or_insert((contrib, false, 0.0, ExactLiteralMatch::None, Some(sem_match)));
+                    .or_insert(FusedEntry {
+                        rrf_score: contrib,
+                        bm25_matched: false,
+                        coverage: 0.0,
+                        exact_literal: ExactLiteralMatch::None,
+                        stem_matched: false,
+                        sem_match: Some(sem_match),
+                    });
             }
 
             scored = fused
                 .into_iter()
-                .filter_map(
-                    |(doc_idx, (mut rrf_score, bm25_matched, coverage, exact_literal, sem_match))| {
-                        let note = self.notes.get(doc_idx).and_then(Option::as_ref)?;
-                        if !asks_for_historical {
-                            rrf_score *= effective_status_multiplier(note, as_of_cutoff);
-                        }
-                        Some((rrf_score, bm25_matched, coverage, exact_literal, sem_match, note))
-                    },
-                )
+                .filter_map(|(doc_idx, mut entry)| {
+                    let note = self.notes.get(doc_idx).and_then(Option::as_ref)?;
+                    if !asks_for_historical {
+                        entry.rrf_score *= effective_status_multiplier(note, as_of_cutoff);
+                    }
+                    Some(FinalCandidate {
+                        score: entry.rrf_score,
+                        bm25_matched: entry.bm25_matched,
+                        bm25_coverage: entry.coverage,
+                        exact_literal: entry.exact_literal,
+                        stem_matched: entry.stem_matched,
+                        link_authority_boosted: false,
+                        sem_match: entry.sem_match,
+                        note,
+                    })
+                })
                 .collect();
         } else if !bm25_candidates.is_empty() {
             scored = bm25_candidates
                 .into_iter()
-                .map(|(_, score, bm25_matched, coverage, exact_literal, note)| {
-                    (score, bm25_matched, coverage, exact_literal, None, note)
+                .map(|cand| FinalCandidate {
+                    score: cand.score,
+                    bm25_matched: cand.bm25_matched,
+                    bm25_coverage: cand.coverage,
+                    exact_literal: cand.exact_literal,
+                    stem_matched: cand.stem_matched,
+                    link_authority_boosted: false,
+                    sem_match: None,
+                    note: cand.note,
                 })
                 .collect();
         } else {
@@ -3323,15 +3408,72 @@ impl LocalVaultIndex {
                     if !asks_for_historical {
                         score *= effective_status_multiplier(note, as_of_cutoff);
                     }
-                    scored.push((score, false, 0.0, ExactLiteralMatch::None, None, note));
+                    scored.push(FinalCandidate {
+                        score,
+                        bm25_matched: false,
+                        bm25_coverage: 0.0,
+                        exact_literal: ExactLiteralMatch::None,
+                        stem_matched: false,
+                        link_authority_boosted: false,
+                        sem_match: None,
+                        note,
+                    });
+                }
+            }
+        }
+
+        // Fuse bounded, deterministic in-memory link authority + query-seeded PPR graph mass
+        // strictly over notes passing `scope` and `matches_filter` (preserving strict PIT `as_of`
+        // and frontmatter invariance so excluded/future notes never influence primary rankings).
+        if self.total_links > 0 && !scored.is_empty() {
+            let mut seed_indices: Vec<usize> = (0..scored.len()).collect();
+            let seed_count = seed_indices.len().min(PPR_MAX_SEEDS);
+            let seed_cmp = |&a: &usize, &b: &usize| {
+                scored[b]
+                    .score
+                    .partial_cmp(&scored[a].score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| scored[a].note.rel_path.cmp(&scored[b].note.rel_path))
+            };
+            if seed_indices.len() > seed_count {
+                seed_indices.select_nth_unstable_by(seed_count, seed_cmp);
+                seed_indices.truncate(seed_count);
+            }
+            seed_indices.sort_by(seed_cmp);
+            let ppr_seeds: Vec<(&IndexedNote, f64)> = seed_indices
+                .into_iter()
+                .map(|idx| (scored[idx].note, scored[idx].score))
+                .collect();
+            let graph_ppr = self.compute_primary_ppr_graph_mass(&ppr_seeds, scope, &matches_filter);
+            let mut seen_sources: HashSet<&str> = HashSet::new();
+            let log_sat = (1.0 + PRIMARY_INBOUND_AUTH_SATURATION).ln();
+
+            for cand in &mut scored {
+                let note = cand.note;
+                let in_deg = self.filtered_inbound_degree(&note.rel_path, scope, &matches_filter, &mut seen_sources);
+                if in_deg == 0 {
+                    continue;
+                }
+                let inbound_term = PRIMARY_INBOUND_AUTH_WEIGHT * ((1.0 + in_deg as f64).ln() / log_sat).min(1.0);
+                let ppr_mass = graph_ppr.get(note.rel_path.as_str()).copied().unwrap_or(0.0);
+                let ppr_term = if ppr_mass >= PPR_MIN_RESULT_SCORE {
+                    PRIMARY_PPR_MASS_WEIGHT * (ppr_mass / (ppr_mass + PRIMARY_PPR_HALF_SAT))
+                } else {
+                    0.0
+                };
+                let link_boost = (inbound_term + ppr_term).min(PRIMARY_LINK_BOOST_MAX);
+                if link_boost > 0.0 {
+                    cand.score *= 1.0 + link_boost;
+                    cand.link_authority_boosted = true;
                 }
             }
         }
 
         let cmp = |a: &FinalCandidate<'_>, b: &FinalCandidate<'_>| {
-            b.0.partial_cmp(&a.0)
+            b.score
+                .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.5.rel_path.cmp(&b.5.rel_path))
+                .then_with(|| a.note.rel_path.cmp(&b.note.rel_path))
         };
 
         let total_matches = scored.len();
@@ -3351,7 +3493,8 @@ impl LocalVaultIndex {
         // Compute contextual snippet windows only for the top `limit` hits to avoid full-file scans on discarded matches.
         let hits: Vec<ScoredRankedNote<'_>> = scored
             .into_iter()
-            .map(|(score, bm25_matched, bm25_coverage, exact_literal, sem_match, note)| {
+            .map(|cand| {
+                let note = cand.note;
                 let lexical_window = best_matching_window(
                     &note.content,
                     note.frontmatter_end_line as usize,
@@ -3360,7 +3503,7 @@ impl LocalVaultIndex {
                     &token_idfs,
                     &query_norm,
                 );
-                let (window, semantic_chunk_matched, semantic_score) = match sem_match {
+                let (window, semantic_chunk_matched, semantic_score) = match cand.sem_match {
                     Some(sem) => {
                         let sem_start = sem.start_line as usize;
                         let sem_end = sem.end_line as usize;
@@ -3374,9 +3517,10 @@ impl LocalVaultIndex {
                                 .is_some_and(|l| l.len() > MAX_NEIGHBOR_CONTEXT_LINE_BYTES)
                         });
                         let prefer_semantic_span = lexical_window.is_none()
-                            || !bm25_matched
+                            || !cand.bm25_matched
                             || (!lexical_overlaps_sem
-                                && (bm25_coverage < SEMANTIC_WINDOW_COVERAGE_OVERRIDE || lexical_hit_is_giant_line));
+                                && (cand.bm25_coverage < SEMANTIC_WINDOW_COVERAGE_OVERRIDE
+                                    || lexical_hit_is_giant_line));
                         let chosen = if prefer_semantic_span {
                             build_semantic_chunk_window(
                                 &note.content,
@@ -3397,9 +3541,11 @@ impl LocalVaultIndex {
                 let status_label = effective_status_label(&note.frontmatter, as_of_cutoff);
                 let (outlinks, total_outlinks) = self.search_hit_outlinks(&note.rel_path, scope, &matches_filter);
                 ScoredRankedNote {
-                    score,
-                    bm25_matched,
-                    exact_literal,
+                    score: cand.score,
+                    bm25_matched: cand.bm25_matched,
+                    exact_literal: cand.exact_literal,
+                    stem_matched: cand.stem_matched,
+                    link_authority_boosted: cand.link_authority_boosted,
                     semantic_chunk_matched,
                     semantic_score,
                     note,
@@ -3627,6 +3773,9 @@ impl LocalVaultIndex {
             if contains_literal_with_boundaries(&note.rel_path_norm, &literal_needle) {
                 match_reasons.push("path_match".to_owned());
             }
+            if ranked.stem_matched {
+                match_reasons.push("stem_match".to_owned());
+            }
             if !matched_headings.is_empty() {
                 match_reasons.push("heading_match".to_owned());
             }
@@ -3647,6 +3796,12 @@ impl LocalVaultIndex {
             }
             if ranked.exact_literal != ExactLiteralMatch::None {
                 match_reasons.push("exact_literal".to_owned());
+                if ranked.exact_literal == ExactLiteralMatch::Definition {
+                    match_reasons.push("definition_match".to_owned());
+                }
+            }
+            if ranked.link_authority_boosted {
+                match_reasons.push("link_authority".to_owned());
             }
             if ranking.engine == "local_substring_fallback" {
                 match_reasons.push("substring_fallback".to_owned());
@@ -4843,6 +4998,18 @@ impl LocalVaultIndex {
             .iter()
             .map(|hit| {
                 let mut match_reasons: Vec<&'static str> = Vec::new();
+                if hit.stem_matched {
+                    match_reasons.push("stem_match");
+                }
+                if hit.exact_literal != ExactLiteralMatch::None {
+                    match_reasons.push("exact_literal");
+                    if hit.exact_literal == ExactLiteralMatch::Definition {
+                        match_reasons.push("definition_match");
+                    }
+                }
+                if hit.link_authority_boosted {
+                    match_reasons.push("link_authority");
+                }
                 if engine == "local_substring_fallback" {
                     match_reasons.push("substring_fallback");
                 } else if hit.bm25_matched {
@@ -5399,30 +5566,60 @@ impl LocalVaultIndex {
         normalized
     }
 
-    /// Runs lightweight zero-LLM HippoRAG-style Personalized PageRank over the resolved `[[wikilink]]`
-    /// graph seeded from top BM25 hits to surface multi-hop connected notes without GraphRAG LLM indexing.
-    #[allow(clippy::too_many_arguments)]
-    fn compute_wikilink_ppr<'a, F>(
+    /// Counts distinct in-filter notes that link into `rel_path` (excluding self-links, ignored
+    /// notes, out-of-scope notes, and notes excluded by `matches_filter` such as future `as_of` notes).
+    fn filtered_inbound_degree<'a, F>(
+        &'a self,
+        rel_path: &str,
+        scope: &TunnelScope,
+        matches_filter: &F,
+        seen_sources: &mut HashSet<&'a str>,
+    ) -> usize
+    where
+        F: Fn(&IndexedNote) -> bool,
+    {
+        let Some(backlinks) = self.backlinks_by_path.get(rel_path) else {
+            return 0;
+        };
+        seen_sources.clear();
+        for link in backlinks {
+            if link.src_path == rel_path {
+                continue;
+            }
+            let Some(&FileRef::Note(src_idx)) = self.path_to_ref.get(&link.src_path) else {
+                continue;
+            };
+            let src_note = self.note_at(src_idx);
+            if self.is_note_ignored(src_note)
+                || !Self::matches_scope(src_note, scope, None, None)
+                || !matches_filter(src_note)
+            {
+                continue;
+            }
+            seen_sources.insert(src_note.rel_path.as_str());
+        }
+        seen_sources.len()
+    }
+
+    /// Runs the shared damped Personalized PageRank random walk over the filtered link graph.
+    /// Every traversed node and edge strictly satisfies `scope` and `matches_extra` (including
+    /// PIT `as_of` / `strict_as_of` and frontmatter predicates).
+    fn run_wikilink_ppr_walk<'a, F>(
         &'a self,
         seed_notes: &[(&'a IndexedNote, f64)],
-        exclude_paths: &HashSet<&str>,
         scope: &TunnelScope,
-        arg_prefix: Option<&str>,
-        arg_tag: Option<&str>,
-        asks_for_historical: bool,
-        as_of_cutoff: Option<i64>,
         matches_extra: &F,
-    ) -> Vec<PprRelatedHit<'a>>
+    ) -> Option<PprWalkResult<'a>>
     where
         F: Fn(&IndexedNote) -> bool,
     {
         if seed_notes.is_empty() || self.total_links == 0 {
-            return Vec::new();
+            return None;
         }
 
         let seed_sum: f64 = seed_notes.iter().map(|(_, s)| s.max(0.0)).sum();
         if seed_sum <= 0.0 {
-            return Vec::new();
+            return None;
         }
 
         let mut seed_dist: HashMap<&'a str, f64> = HashMap::with_capacity(seed_notes.len());
@@ -5433,7 +5630,7 @@ impl LocalVaultIndex {
             }
         }
         if seed_dist.is_empty() {
-            return Vec::new();
+            return None;
         }
 
         let mut ranks: HashMap<&'a str, f64> = seed_dist.clone();
@@ -5488,8 +5685,62 @@ impl LocalVaultIndex {
             ranks = next_ranks;
         }
 
+        Some(PprWalkResult {
+            seed_dist,
+            ranks,
+            best_via,
+        })
+    }
+
+    /// Returns the graph-propagated PPR mass (`ranks[v] - teleport[v]`) arriving at each note
+    /// via links from other in-filter notes, subtracting self-teleportation so isolated seeds
+    /// never self-amplify.
+    fn compute_primary_ppr_graph_mass<'a, F>(
+        &'a self,
+        seed_notes: &[(&'a IndexedNote, f64)],
+        scope: &TunnelScope,
+        matches_filter: &F,
+    ) -> HashMap<&'a str, f64>
+    where
+        F: Fn(&IndexedNote) -> bool,
+    {
+        let Some(walk) = self.run_wikilink_ppr_walk(seed_notes, scope, matches_filter) else {
+            return HashMap::new();
+        };
+        let mut graph_mass: HashMap<&'a str, f64> = HashMap::with_capacity(walk.ranks.len());
+        for (path, rank) in walk.ranks {
+            let teleport = (1.0 - PPR_DAMPING) * walk.seed_dist.get(path).copied().unwrap_or(0.0);
+            let propagated = (rank - teleport).max(0.0);
+            if propagated >= PPR_MIN_RESULT_SCORE {
+                graph_mass.insert(path, propagated);
+            }
+        }
+        graph_mass
+    }
+
+    /// Runs lightweight zero-LLM HippoRAG-style Personalized PageRank over the resolved `[[wikilink]]`
+    /// graph seeded from top BM25 hits to surface multi-hop connected notes without GraphRAG LLM indexing.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_wikilink_ppr<'a, F>(
+        &'a self,
+        seed_notes: &[(&'a IndexedNote, f64)],
+        exclude_paths: &HashSet<&str>,
+        scope: &TunnelScope,
+        arg_prefix: Option<&str>,
+        arg_tag: Option<&str>,
+        asks_for_historical: bool,
+        as_of_cutoff: Option<i64>,
+        matches_extra: &F,
+    ) -> Vec<PprRelatedHit<'a>>
+    where
+        F: Fn(&IndexedNote) -> bool,
+    {
+        let Some(walk) = self.run_wikilink_ppr_walk(seed_notes, scope, matches_extra) else {
+            return Vec::new();
+        };
+
         let mut scored: Vec<(f64, &'a IndexedNote, Option<&'a str>)> = Vec::new();
-        for (path, raw_ppr) in ranks {
+        for (path, raw_ppr) in walk.ranks {
             if exclude_paths.contains(path) || raw_ppr < PPR_MIN_RESULT_SCORE {
                 continue;
             }
@@ -5511,7 +5762,7 @@ impl LocalVaultIndex {
             if adjusted < PPR_MIN_RESULT_SCORE {
                 continue;
             }
-            let via = best_via.get(path).map(|&(u, _)| u);
+            let via = walk.best_via.get(path).map(|&(u, _)| u);
             scored.push((adjusted, note, via));
         }
 
@@ -6064,12 +6315,28 @@ enum ExactLiteralMatch {
     None,
     CodeFence,
     Plain,
+    Definition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StemMatch {
+    None,
+    Exact,
+    Phrase(f64),
+}
+
+struct PprWalkResult<'a> {
+    seed_dist: HashMap<&'a str, f64>,
+    ranks: HashMap<&'a str, f64>,
+    best_via: HashMap<&'a str, (&'a str, f64)>,
 }
 
 struct ScoredRankedNote<'a> {
     score: f64,
     bm25_matched: bool,
     exact_literal: ExactLiteralMatch,
+    stem_matched: bool,
+    link_authority_boosted: bool,
     semantic_chunk_matched: bool,
     semantic_score: Option<f32>,
     note: &'a IndexedNote,
@@ -7645,9 +7912,245 @@ fn strip_html_comments_into(trimmed: &str, in_html_comment: &mut bool, out: &mut
     }
 }
 
+/// Normalizes ASCII whitespace and filename separators (`_`, `-`) into single spaces for
+/// deterministic filename-stem phrase matching (e.g. `closed_routes` -> `closed routes`).
+fn normalize_stem_separators(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch.is_ascii_whitespace() || matches!(ch, '_' | '-') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn normalized_file_stem(rel_path_norm: &str) -> &str {
+    let base = rel_path_norm.rsplit('/').next().unwrap_or(rel_path_norm);
+    match base.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => base,
+    }
+}
+
+/// Evaluates whether a note's filename stem matches the query either verbatim (`Exact`, e.g.
+/// `CLOSED_ROUTES.md` for `"closed routes"`) or as a named multi-token / compound-identifier
+/// topic inside a longer synthesis query (`Phrase`, e.g. `CLOSED_ROUTES.md` for
+/// `"Red-Team Referee blind audit checklist and closed routes governance"`).
+fn evaluate_filename_stem_match(
+    note: &IndexedNote,
+    literal_needle: &str,
+    spaced_query: &str,
+    bm25: &Bm25Index,
+    total_query_idf: f64,
+) -> StemMatch {
+    if literal_needle.is_empty() {
+        return StemMatch::None;
+    }
+    let raw_stem = normalized_file_stem(&note.rel_path_norm);
+    if raw_stem.chars().count() < 3 {
+        return StemMatch::None;
+    }
+    let spaced_stem = normalize_stem_separators(raw_stem);
+    if raw_stem == literal_needle || (!spaced_stem.is_empty() && spaced_stem == spaced_query) {
+        return StemMatch::Exact;
+    }
+    if is_compound_identifier(raw_stem)
+        && raw_stem.chars().count() >= 4
+        && contains_literal_with_boundaries(literal_needle, raw_stem)
+    {
+        return StemMatch::Phrase((1.5 * bm25.idf(raw_stem)).max(0.28 * total_query_idf).clamp(4.0, 12.0));
+    }
+    if spaced_stem.is_empty() {
+        return StemMatch::None;
+    }
+    let word_count = spaced_stem.split_whitespace().count();
+    let non_ascii_chars = spaced_stem.chars().filter(|c| !c.is_ascii()).count();
+    let qualifies = (word_count >= 2 && spaced_stem.chars().count() >= 6) || non_ascii_chars >= 3;
+    if !qualifies || !contains_literal_with_boundaries(spaced_query, &spaced_stem) {
+        return StemMatch::None;
+    }
+    let stem_tokens = tokenize_bilingual(&spaced_stem);
+    let min_tokens = if non_ascii_chars >= 3 { 1 } else { 2 };
+    if stem_tokens.len() < min_tokens || stem_tokens.iter().all(|t| t.bytes().all(|b| b.is_ascii_digit())) {
+        return StemMatch::None;
+    }
+    let stem_idf: f64 = stem_tokens.iter().map(|t| bm25.idf(t)).sum();
+    StemMatch::Phrase((1.5 * stem_idf).max(0.28 * total_query_idf).clamp(4.0, 12.0))
+}
+
+fn has_concise_bold_literal(text: &str, literal_needle: &str, scratch: &mut String) -> bool {
+    for delim in ["**", "__"] {
+        let check_ident_edges = delim == "__";
+        let bytes = text.as_bytes();
+        let mut offset = 0usize;
+        while let Some(rel_open) = text[offset..].find(delim) {
+            let open = offset + rel_open;
+            let open_ok = !check_ident_edges || open == 0 || !is_ascii_ident_byte(bytes[open - 1]);
+            let after_open = open + 2;
+            let Some(rel_close) = text[after_open..].find(delim) else {
+                break;
+            };
+            let close = after_open + rel_close;
+            let after_close = close + 2;
+            let close_ok = !check_ident_edges || after_close >= bytes.len() || !is_ascii_ident_byte(bytes[after_close]);
+            if open_ok && close_ok {
+                let inner = text[after_open..close].trim();
+                if !inner.is_empty()
+                    && inner.chars().count() <= MAX_DEFINITION_SPAN_CHARS
+                    && inner.split_whitespace().count() <= MAX_DEFINITION_SPAN_WORDS
+                    && line_matches_literal(inner, literal_needle, scratch)
+                {
+                    return true;
+                }
+            }
+            offset = after_close;
+        }
+    }
+    false
+}
+
+fn strip_list_item_prefix(trimmed: &str) -> &str {
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        return rest.trim_start();
+    }
+    let digit_count = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_count > 0 && digit_count <= 4 {
+        let after_digits = &trimmed[digit_count..];
+        if let Some(rest) = after_digits
+            .strip_prefix(". ")
+            .or_else(|| after_digits.strip_prefix(") "))
+        {
+            return rest.trim_start();
+        }
+    }
+    trimmed
+}
+
+/// Returns `true` when `visible` (an already-verified plain-body line matching `literal_needle`)
+/// presents `literal_needle` in a Markdown definition context:
+/// - a Markdown heading (`# ...` through `###### ...`),
+/// - a concise Markdown table key cell (column 0 or exact/bold key in columns 0..2),
+/// - a concise bold span (`**...**` / `__...__`), or
+/// - a concise definition/list key prefix before `:`, `：`, ` — `, ` – `, or ` - `.
+fn line_is_definition_context(visible: &str, literal_needle: &str, scratch: &mut String) -> bool {
+    // 1. Markdown heading (`# ...` .. `###### ...`)
+    let hash_count = visible.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hash_count) {
+        let rest = &visible[hash_count..];
+        if rest.is_empty() || rest.starts_with([' ', '\t']) {
+            let heading_text = rest.trim().trim_end_matches('#').trim();
+            if line_matches_literal(heading_text, literal_needle, scratch) {
+                return true;
+            }
+        }
+    }
+
+    // 2. Markdown table key cell (`| **CR-008** | ... |`, `| CR-008 | ... |`, `| 8 | **CR-008** | ... |`)
+    if visible.starts_with('|') && visible.bytes().filter(|&b| b == b'|').count() >= 2 {
+        let inner = visible.trim_matches('|');
+        let is_separator = !inner.is_empty() && inner.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'));
+        if !is_separator {
+            for (col_idx, raw_cell) in inner.split('|').take(2).enumerate() {
+                let cell = raw_cell.trim();
+                if cell.is_empty() {
+                    continue;
+                }
+                let stripped = cell.trim_matches(|c: char| matches!(c, '*' | '_' | '`') || c.is_whitespace());
+                if stripped.is_empty() {
+                    continue;
+                }
+                if stripped.chars().count() <= 64 {
+                    if literal_needle.is_ascii() && stripped.is_ascii() {
+                        collapse_ascii_ws_lowercase_into(stripped, scratch);
+                    } else {
+                        let norm = normalize_t2s(stripped);
+                        collapse_ascii_whitespace_into(&norm, scratch);
+                    }
+                    if scratch == literal_needle {
+                        return true;
+                    }
+                }
+                if col_idx == 0
+                    && stripped.chars().count() <= MAX_DEFINITION_SPAN_CHARS
+                    && stripped.split_whitespace().count() <= MAX_DEFINITION_SPAN_WORDS
+                    && line_matches_literal(stripped, literal_needle, scratch)
+                {
+                    return true;
+                }
+                if has_concise_bold_literal(cell, literal_needle, scratch) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    if visible.starts_with('>') {
+        return false;
+    }
+
+    // 3. Concise bold emphasis span (`**CR-008**`, `__CR-008__`)
+    if has_concise_bold_literal(visible, literal_needle, scratch) {
+        return true;
+    }
+
+    // 4. Concise key prefix before `:`, `：`, ` — `, ` – `, or ` - ` (excluding URL schemes `://`)
+    let rest = strip_list_item_prefix(visible);
+    let mut sep_pos: Option<usize> = None;
+    for (idx, ch) in rest.char_indices() {
+        if ch == ':' {
+            if rest[idx + 1..].starts_with("//") {
+                continue;
+            }
+            sep_pos = Some(idx);
+            break;
+        }
+        if ch == '：' {
+            sep_pos = Some(idx);
+            break;
+        }
+    }
+    for dash_sep in [" — ", " – ", " - "] {
+        if let Some(pos) = rest.find(dash_sep)
+            && sep_pos.is_none_or(|prev| pos < prev)
+        {
+            sep_pos = Some(pos);
+        }
+    }
+    if let Some(pos) = sep_pos {
+        let key = rest[..pos]
+            .trim()
+            .trim_matches(|c: char| matches!(c, '*' | '_' | '`') || c.is_whitespace());
+        if !key.is_empty()
+            && key.chars().count() <= MAX_DEFINITION_SPAN_CHARS
+            && key.split_whitespace().count() <= MAX_DEFINITION_SPAN_WORDS
+            && line_matches_literal(key, literal_needle, scratch)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Checks whether `note` contains `literal_needle` verbatim (case/T2S-normalized, ASCII-whitespace-collapsed,
 /// with ASCII identifier boundary checks) in its title, aliases, or searchable body (excluding YAML frontmatter,
-/// HTML comments — including mid-line comments and commented-out code fences — and non-factual ingest stubs).
+/// HTML comments — including mid-line comments and commented-out code fences — and non-factual ingest stubs),
+/// distinguishing canonical Markdown definition contexts (`Definition`) from plain prose (`Plain`) and fenced code (`CodeFence`).
 fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &mut String) -> ExactLiteralMatch {
     if literal_needle.is_empty() {
         return ExactLiteralMatch::None;
@@ -7655,15 +8158,16 @@ fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &
 
     collapse_ascii_whitespace_into(&note.title_norm, scratch);
     if contains_literal_with_boundaries(scratch, literal_needle) {
-        return ExactLiteralMatch::Plain;
+        return ExactLiteralMatch::Definition;
     }
     for alias_norm in &note.aliases_norm {
         collapse_ascii_whitespace_into(alias_norm, scratch);
         if contains_literal_with_boundaries(scratch, literal_needle) {
-            return ExactLiteralMatch::Plain;
+            return ExactLiteralMatch::Definition;
         }
     }
 
+    let mut found_in_plain = false;
     let mut found_in_fence = false;
     let mut in_html_comment = false;
     let mut active_fence: Option<(u8, usize)> = None;
@@ -7683,7 +8187,11 @@ fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &
                 active_fence = None;
                 continue;
             }
-            if !trimmed.is_empty() && line_matches_literal(trimmed, literal_needle, scratch) {
+            if !found_in_plain
+                && !found_in_fence
+                && !trimmed.is_empty()
+                && line_matches_literal(trimmed, literal_needle, scratch)
+            {
                 found_in_fence = true;
             }
             continue;
@@ -7706,11 +8214,16 @@ fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &
             continue;
         }
         if line_matches_literal(visible, literal_needle, scratch) {
-            return ExactLiteralMatch::Plain;
+            if line_is_definition_context(visible, literal_needle, scratch) {
+                return ExactLiteralMatch::Definition;
+            }
+            found_in_plain = true;
         }
     }
 
-    if found_in_fence {
+    if found_in_plain {
+        ExactLiteralMatch::Plain
+    } else if found_in_fence {
         ExactLiteralMatch::CodeFence
     } else {
         ExactLiteralMatch::None
@@ -11953,5 +12466,372 @@ Actual visible finding on line 5.
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_notes_primary_hits_fuse_definition_context_and_link_authority_for_cr_008_and_synthesis() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb-agent-ppr-def-boost-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("research/_templates")).expect("create templates");
+        std::fs::write(dir.join(".kb-rag-vault"), "test\n").expect("write sentinel");
+
+        // 1. Canonical long registry table `research/CLOSED_ROUTES.md` (~1800 words) defining `| **CR-008** |`
+        //    once inside a markdown table (NOT in title/heading), plus governance prose for synthesis query.
+        let mut table_rows = String::new();
+        for i in 1..=45 {
+            if i == 8 {
+                table_rows.push_str(
+                    "| **CR-008** | Unhedged overnight FX carry sleeve | Rejected after tail drawdown stress test and liquidity governance review |\n",
+                );
+            } else {
+                table_rows.push_str(&format!(
+                    "| **CR-{i:03}** | Historical route {i:03} | Archived hypothesis with detailed empirical slippage, turnover, capacity, and execution diagnostics across historical regimes |\n"
+                ));
+            }
+        }
+        std::fs::write(
+            dir.join("research/CLOSED_ROUTES.md"),
+            format!(
+                "---\ntitle: Closed Routes Registry\nstatus: active\n---\n# Closed Routes Registry\n\nCanonical governance ledger for closed routes and permanently rejected trading hypotheses.\n\n| Route ID | Strategy | Governance Disposition |\n| --- | --- | --- |\n{table_rows}"
+            ),
+        )
+        .expect("write CLOSED_ROUTES.md");
+
+        // 2. 10 short passing-mention notes (templates & memos) that cite CR-008 once in plain prose
+        //    and link to CLOSED_ROUTES.md (mirroring investment-58 id-05).
+        std::fs::write(
+            dir.join("research/_templates/analyst-memo.md"),
+            "---\ntitle: Analyst Memo Template\nstatus: active\n---\n# Analyst Memo Template\n\nTemplate reminder: cite closed routes (e.g. CR-008) from [Closed Routes](../CLOSED_ROUTES.md).\n",
+        )
+        .expect("write analyst-memo");
+        std::fs::write(
+            dir.join("research/1997-whalley.md"),
+            "---\ntitle: 1997 Whalley Currency Note\nstatus: active\n---\n# 1997 Whalley\n\nHistorical note with a passing mention of CR-008; see [Closed Routes](CLOSED_ROUTES.md).\n",
+        )
+        .expect("write whalley");
+        for i in 1..=8 {
+            std::fs::write(
+                dir.join(format!("research/memo-{i:02}.md")),
+                format!(
+                    "---\ntitle: Quick Memo {i:02}\nstatus: active\n---\n# Quick Memo {i:02}\n\nBrief check referencing CR-008 in passing; canonical ledger is [[CLOSED_ROUTES]].\n"
+                ),
+            )
+            .expect("write memo");
+        }
+
+        // 3. Synthesis-query notes (mirroring investment-58 syn-01):
+        //    2 canonical Red-Team Referee blind audit docs + 5 short partial governance memos
+        //    that would otherwise push long CLOSED_ROUTES.md outside top 5.
+        for i in 1..=2 {
+            std::fs::write(
+                dir.join(format!("research/red-team-audit-{i:02}.md")),
+                format!(
+                    "---\ntitle: Red-Team Referee Blind Audit Checklist {i:02}\nstatus: active\n---\n# Red-Team Referee Blind Audit Checklist {i:02}\n\nThe Red-Team Referee blind audit checklist requires governance sign-off against [Closed Routes](CLOSED_ROUTES.md).\n"
+                ),
+            )
+            .expect("write audit note");
+        }
+        for i in 1..=5 {
+            std::fs::write(
+                dir.join(format!("research/governance-memo-{i:02}.md")),
+                format!(
+                    "---\ntitle: Quarterly Governance Audit Note {i:02}\nstatus: active\n---\n# Quarterly Governance Audit Note {i:02}\n\nBrief blind audit governance reminder for quarterly committee sign-off; consult [[CLOSED_ROUTES]].\n"
+                ),
+            )
+            .expect("write governance memo");
+        }
+
+        // 4. Irrelevant high-degree hub (25 inbound links) + outlink-only MOC (25 outlinks, 0 inbound)
+        //    vs genuinely matching leaf note with 0 inbound links.
+        std::fs::write(
+            dir.join("research/MEGA_HUB.md"),
+            "---\ntitle: Workspace Glossary Hub\nstatus: active\n---\n# Workspace Glossary Hub\n\nCentral index covering general governance terminology across departments.\n",
+        )
+        .expect("write MEGA_HUB");
+        let mut moc_body = String::from(
+            "---\ntitle: Outlink Only MOC\nstatus: active\n---\n# Outlink Only MOC\n\nDirectory of governance notes:\n",
+        );
+        let filler_note = "Standard operating notes covering quarterly portfolio accounting, settlement verification, custody reconciliation, and benchmark reporting procedures across regional books. ".repeat(2);
+        for i in 1..=25 {
+            let rel = format!("research/hub-ref-{i:02}.md");
+            std::fs::write(
+                dir.join(&rel),
+                format!("# Ref {i:02}\n\n{filler_note}\nBacklink to [[MEGA_HUB]].\n"),
+            )
+            .expect("write hub ref");
+            moc_body.push_str(&format!("- [[hub-ref-{i:02}]]\n"));
+        }
+        std::fs::write(dir.join("research/OUTLINK_MOC.md"), moc_body).expect("write OUTLINK_MOC");
+
+        std::fs::write(
+            dir.join("research/quantum-buffer.md"),
+            "---\ntitle: Quantum Arbitrage Liquidity Buffer\nstatus: active\n---\n# Quantum Arbitrage Liquidity Buffer\n\nSpecifies the quantum arbitrage liquidity buffer thresholds and daily governance checks.\n",
+        )
+        .expect("write quantum-buffer");
+
+        let index = LocalVaultIndex::load(&dir, false).expect("load index");
+
+        // Assertion A (id-05): CLOSED_ROUTES.md must rank #1 for `CR-008` ahead of all 10 short templates/memos.
+        let cr_res = index.mcp_search("CR-008", None, None, Some(10)).expect("search CR-008");
+        assert_eq!(
+            cr_res.hits.first().map(|h| h.file_path.as_str()),
+            Some("research/CLOSED_ROUTES.md"),
+            "canonical table definition hub CLOSED_ROUTES.md must rank #1 for CR-008, got: {:?}",
+            cr_res
+                .hits
+                .iter()
+                .map(|h| (&h.file_path, h.score, &h.match_reasons))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            cr_res.hits[0].match_reasons.iter().any(|r| r == "exact_literal"),
+            "expected exact_literal on CLOSED_ROUTES.md: {:?}",
+            cr_res.hits[0].match_reasons
+        );
+        assert!(
+            cr_res.hits[0].match_reasons.iter().any(|r| r == "definition_match"),
+            "expected definition_match on CLOSED_ROUTES.md: {:?}",
+            cr_res.hits[0].match_reasons
+        );
+        assert!(
+            cr_res.hits[0].match_reasons.iter().any(|r| r == "link_authority"),
+            "expected link_authority on CLOSED_ROUTES.md: {:?}",
+            cr_res.hits[0].match_reasons
+        );
+
+        // Assertion B (syn-01): CLOSED_ROUTES.md must enter top 5 on synthesis query via filename stem + inbound links.
+        let syn_res = index
+            .mcp_search(
+                "Red-Team Referee blind audit checklist and closed routes governance",
+                None,
+                None,
+                Some(8),
+            )
+            .expect("search syn-01");
+        let syn_top5: Vec<&str> = syn_res.hits.iter().take(5).map(|h| h.file_path.as_str()).collect();
+        assert!(
+            syn_top5.contains(&"research/CLOSED_ROUTES.md"),
+            "CLOSED_ROUTES.md must rank in top 5 on synthesis query, got: {:?}",
+            syn_res
+                .hits
+                .iter()
+                .map(|h| (&h.file_path, h.score, &h.match_reasons))
+                .collect::<Vec<_>>()
+        );
+        let closed_syn = syn_res
+            .hits
+            .iter()
+            .find(|h| h.file_path == "research/CLOSED_ROUTES.md")
+            .expect("CLOSED_ROUTES hit in syn-01");
+        assert!(
+            closed_syn.match_reasons.iter().any(|r| r == "stem_match"),
+            "expected stem_match on CLOSED_ROUTES.md: {:?}",
+            closed_syn.match_reasons
+        );
+
+        // Assertion C (Boundedness): genuinely matching 0-link note must strictly outrank 25-backlink MEGA_HUB.md,
+        // and outlink-only OUTLINK_MOC.md must receive zero link_authority boost.
+        let bound_res = index
+            .mcp_search("quantum arbitrage liquidity buffer governance", None, None, Some(10))
+            .expect("search boundedness");
+        assert_eq!(
+            bound_res.hits.first().map(|h| h.file_path.as_str()),
+            Some("research/quantum-buffer.md"),
+            "genuinely matching 0-link note must beat high-degree hub MEGA_HUB.md, got: {:?}",
+            bound_res
+                .hits
+                .iter()
+                .map(|h| (&h.file_path, h.score, &h.match_reasons))
+                .collect::<Vec<_>>()
+        );
+        if let Some(moc_hit) = bound_res.hits.iter().find(|h| h.file_path == "research/OUTLINK_MOC.md") {
+            assert!(
+                !moc_hit.match_reasons.iter().any(|r| r == "link_authority"),
+                "outlink-only MOC with 0 inbound citations must not get link_authority boost: {:?}",
+                moc_hit.match_reasons
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_notes_primary_link_authority_and_ppr_enforce_strict_pit_as_of_and_frontmatter_invariance() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb-agent-pit-link-auth-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("research")).expect("create research");
+        std::fs::write(dir.join(".kb-rag-vault"), "test\n").expect("write sentinel");
+
+        // Two identical pre-2024 notes in sector=macro mentioning CR-042 once in plain prose.
+        // Without external links, alphabetical tie-break puts `alpha-note.md` ahead of `beta-note.md` with equal scores.
+        std::fs::write(
+            dir.join("research/alpha-note.md"),
+            "---\ntitle: Macro Note\nsector: macro\nstatus: active\npublished_at: 2023-06-01\n---\n# Macro Note\n\nObserved signal CR-042 during quarterly review.\n",
+        )
+        .expect("write alpha");
+        std::fs::write(
+            dir.join("research/beta-note.md"),
+            "---\ntitle: Macro Note\nsector: macro\nstatus: active\npublished_at: 2023-06-01\n---\n# Macro Note\n\nObserved signal CR-042 during quarterly review.\n",
+        )
+        .expect("write beta");
+
+        // 10 future notes (2025), 10 undated notes (fresh mtime), and 10 different-sector notes (2023, sector=biotech)
+        // that all cite CR-042 and link heavily into `research/beta-note.md`.
+        for i in 1..=10 {
+            std::fs::write(
+                dir.join(format!("research/future-{i:02}.md")),
+                format!(
+                    "---\ntitle: Future Review {i:02}\nsector: macro\nstatus: active\npublished_at: 2025-02-01\n---\n# Future Review {i:02}\n\nRetrospective on CR-042 citing [[research/beta-note]].\n"
+                ),
+            )
+            .expect("write future");
+            std::fs::write(
+                dir.join(format!("research/undated-{i:02}.md")),
+                format!(
+                    "---\ntitle: Undated Review {i:02}\nsector: macro\nstatus: active\n---\n# Undated Review {i:02}\n\nUndated mention of CR-042 citing [[research/beta-note]].\n"
+                ),
+            )
+            .expect("write undated");
+            std::fs::write(
+                dir.join(format!("research/biotech-{i:02}.md")),
+                format!(
+                    "---\ntitle: Biotech Review {i:02}\nsector: biotech\nstatus: active\npublished_at: 2023-05-01\n---\n# Biotech Review {i:02}\n\nCross-sector mention of CR-042 citing [[research/beta-note]].\n"
+                ),
+            )
+            .expect("write biotech");
+        }
+
+        let index = LocalVaultIndex::load(&dir, false).expect("load index");
+        let sector_filter = [TunnelFrontmatterFilter {
+            key: "sector".to_owned(),
+            op: "eq".to_owned(),
+            value: Some(json!("macro")),
+        }];
+
+        // 1. Strict PIT `as_of=2024-01-01` + `strict_as_of=true` + `sector=macro`:
+        //    Future, undated, and biotech links MUST NOT boost `beta-note.md` or leak into hits/PPR.
+        let pit_res = index
+            .mcp_search_with_filters(
+                "CR-042",
+                None,
+                None,
+                Some(10),
+                SearchFilters {
+                    frontmatter: &sector_filter,
+                    as_of: Some("2024-01-01"),
+                    as_of_field: None,
+                    strict_as_of: true,
+                },
+                None,
+                DEFAULT_EMBEDDINGS_MIN_COSINE,
+            )
+            .expect("PIT search CR-042");
+
+        let pit_paths: Vec<&str> = pit_res.hits.iter().map(|h| h.file_path.as_str()).collect();
+        assert_eq!(
+            pit_paths,
+            vec!["research/alpha-note.md", "research/beta-note.md"],
+            "PIT filter must exclude future/undated/biotech notes AND prevent them from boosting beta-note.md: {:?}",
+            pit_res
+                .hits
+                .iter()
+                .map(|h| (&h.file_path, h.score, &h.match_reasons))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            pit_res.hits[0].score, pit_res.hits[1].score,
+            "beta-note.md must receive zero link-authority boost from future/undated/biotech backlinks"
+        );
+        assert!(
+            !pit_res.hits[1].match_reasons.iter().any(|r| r == "link_authority"),
+            "beta-note.md must not report link_authority under strict PIT filter: {:?}",
+            pit_res.hits[1].match_reasons
+        );
+        assert!(
+            pit_res.related_via_wikilinks.is_empty(),
+            "no filtered-out notes may leak into related_via_wikilinks: {:?}",
+            pit_res.related_via_wikilinks
+        );
+
+        // 2. Unfiltered (present-day) view: all 30 backlinks are now visible, so `beta-note.md`
+        //    receives bounded link-authority/PPR boost and ranks strictly ahead of `alpha-note.md`.
+        let present_res = index
+            .mcp_search("CR-042", None, None, Some(10))
+            .expect("present search CR-042");
+        let beta_rank = present_res
+            .hits
+            .iter()
+            .position(|h| h.file_path == "research/beta-note.md")
+            .expect("beta-note in present search");
+        let alpha_rank = present_res
+            .hits
+            .iter()
+            .position(|h| h.file_path == "research/alpha-note.md");
+        assert_eq!(
+            beta_rank,
+            0,
+            "with visible backlinks, beta-note.md must outrank unlinked notes: {:?}",
+            present_res
+                .hits
+                .iter()
+                .map(|h| (&h.file_path, h.score, &h.match_reasons))
+                .collect::<Vec<_>>()
+        );
+        if let Some(a_rank) = alpha_rank {
+            assert!(beta_rank < a_rank);
+        }
+        assert!(
+            present_res.hits[0].match_reasons.iter().any(|r| r == "link_authority"),
+            "expected link_authority on beta-note.md in present view: {:?}",
+            present_res.hits[0].match_reasons
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_is_definition_context_distinguishes_definitions_from_passing_mentions() {
+        let mut scratch = String::new();
+        for def_line in [
+            "## CR-008 Leverage Cap",
+            "| **CR-008** | FX carry | Closed |",
+            "| CR-008 | FX carry | Closed |",
+            "| 8 | **CR-008** | Closed |",
+            "| 8 | `CR-008` | Closed |",
+            "- **CR-008**: Prohibits unhedged FX carry.",
+            "- CR-008: Prohibits unhedged FX carry.",
+            "1. CR-008 — Closed leverage route",
+            "See **CR-008** for canonical rule.",
+            "See __CR-008__ for canonical rule.",
+        ] {
+            assert!(
+                line_is_definition_context(def_line, "cr-008", &mut scratch),
+                "expected definition context for: {def_line}"
+            );
+        }
+
+        for non_def_line in [
+            "Use this template (e.g. cite CR-008 when noting a closed route).",
+            "Reference: CR-008",
+            "Example: see CR-008 in appendix",
+            "| Notes | See CR-008 in appendix for additional historical context |",
+            "| --- | --- |",
+            "> **CR-008** quoted inside a blockquote",
+            "Identifier foo__CR-008__bar inside underscore token",
+            "**This entire long bolded sentence casually mentions CR-008 among many other unrelated words**",
+        ] {
+            assert!(
+                !line_is_definition_context(non_def_line, "cr-008", &mut scratch),
+                "expected non-definition context for: {non_def_line}"
+            );
+        }
     }
 }
