@@ -2338,6 +2338,7 @@ mod tests {
                 auto_update: Some(true),
                 ingest_mode: None,
                 as_of_no_mtime_fallback: None,
+                adaptation: None,
             },
         )
         .expect("save initial config");
@@ -2693,6 +2694,7 @@ mod tests {
                 auto_update: None,
                 ingest_mode: None,
                 as_of_no_mtime_fallback: None,
+                adaptation: None,
             },
         )
         .expect("save initial config");
@@ -2796,6 +2798,7 @@ mod tests {
                 auto_update: Some(false),
                 ingest_mode: None,
                 as_of_no_mtime_fallback: None,
+                adaptation: None,
             },
         )
         .expect("save codex config");
@@ -2879,6 +2882,7 @@ mod tests {
                 auto_update: Some(true),
                 ingest_mode: None,
                 as_of_no_mtime_fallback: None,
+                adaptation: None,
             },
         )
         .expect("save deepseek config");

@@ -1221,6 +1221,19 @@ impl std::str::FromStr for IngestMode {
     }
 }
 
+/// Optional local-only vault adaptation settings stored strictly in local `config.json`.
+///
+/// Adaptation is OFF by default (`enabled: false`). All per-vault state stays strictly on-device
+/// under `~/.cache/kb-rag-agent/adaptation/<vault-fingerprint>.json` (or `state_dir`) and is NEVER
+/// transmitted to the KB-RAG server or included in tunnel/MCP wire payloads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAdaptationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
+}
+
 /// Persisted configuration for `kb-rag-agent` stored at `~/.config/kb-rag-agent/config.json`
 /// (or `%APPDATA%\kb-rag-agent\config.json` on Windows).
 #[derive(Clone, Serialize, Deserialize)]
@@ -1247,6 +1260,9 @@ pub struct AgentConfig {
     /// timestamps instead of falling back to mutable filesystem mtime (`updated_at`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of_no_mtime_fallback: Option<bool>,
+    /// Optional opt-in local-only vault adaptation configuration (defaults to disabled; NEVER sent to server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptation: Option<AgentAdaptationConfig>,
 }
 
 impl fmt::Debug for AgentConfig {
@@ -1262,6 +1278,7 @@ impl fmt::Debug for AgentConfig {
             .field("auto_update", &self.auto_update)
             .field("ingest_mode", &self.ingest_mode)
             .field("as_of_no_mtime_fallback", &self.as_of_no_mtime_fallback)
+            .field("adaptation", &self.adaptation)
             .finish()
     }
 }
@@ -1329,6 +1346,18 @@ impl AgentConfig {
     #[must_use]
     pub fn as_of_no_mtime_fallback_enabled(&self) -> bool {
         self.as_of_no_mtime_fallback.unwrap_or(false)
+    }
+
+    /// Returns whether opt-in local-only vault adaptation is enabled in config (defaults to `false`).
+    #[must_use]
+    pub fn adaptation_enabled(&self) -> bool {
+        self.adaptation.as_ref().is_some_and(|a| a.enabled)
+    }
+
+    /// Returns an optional configured override directory for local vault adaptation state files.
+    #[must_use]
+    pub fn adaptation_state_dir(&self) -> Option<&Path> {
+        self.adaptation.as_ref().and_then(|a| a.state_dir.as_deref())
     }
 }
 

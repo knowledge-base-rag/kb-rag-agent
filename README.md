@@ -200,6 +200,28 @@ kb-rag-agent mcp --local-embed --vault /Users/you/Documents/ObsidianVault
 - **Automatic idle RAM unloading:** Loaded model weights are dropped from RAM after `300s` of inactivity by default (`--idle-unload-secs` / `KB_RAG_AGENT_EMBEDDINGS_IDLE_UNLOAD_SECS`, set `0` to keep resident) and reloaded transparently on the next query.
 - **Same privacy guarantees:** Vectors are quantized to scalar `i8` and cached strictly on your machine (`0600` file permissions) with **zero note text persisted** and **0 bytes of vault text or embeddings ever leaving your device**.
 
+### Opt-In Local Vault Adaptation (`kb-rag-agent adaptation`)
+
+Keep personal acronyms, synonyms, and confirmed citation hubs strictly on your machine (`0600` JSON under `~/.cache/kb-rag-agent/adaptation/<vault-fingerprint>.json`, **OFF by default**, **0 B uploaded** over the tunnel or MCP wire, never mutating vault files):
+
+```bash
+# Add vault-local acronym/synonym expansions (bounded, deterministic, single-hop)
+kb-rag-agent adaptation glossary-add K8S kubernetes --vault ~/Documents/ObsidianVault
+kb-rag-agent adaptation glossary-add NISA jp_new_nisa --vault ~/Documents/ObsidianVault
+kb-rag-agent adaptation glossary-add CR "closed route" --vault ~/Documents/ObsidianVault
+
+# Pin a confirmed local citation hub note (strictly respects scope, frontmatter & as_of PIT filters)
+kb-rag-agent adaptation hub-pin architecture/overview.md --weight 1.0 --vault ~/Documents/ObsidianVault
+
+# Opt in, inspect, disable, or reset cleanly at any time
+kb-rag-agent adaptation enable --vault ~/Documents/ObsidianVault
+kb-rag-agent adaptation inspect --vault ~/Documents/ObsidianVault --json
+kb-rag-agent adaptation disable --vault ~/Documents/ObsidianVault
+kb-rag-agent adaptation reset --vault ~/Documents/ObsidianVault
+```
+
+Override storage or disable per-process via `KB_RAG_ADAPTATION_DIR` and `KB_RAG_ADAPTATION_ENABLED=false` (or `kb-rag-agent adaptation status|glossary-remove|hub-unpin`).
+
 ---
 
 ## 2. Zero-Trust Local PDF & DOCX Ingestion

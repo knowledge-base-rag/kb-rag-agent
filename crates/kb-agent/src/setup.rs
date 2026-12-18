@@ -371,6 +371,7 @@ pub async fn run_setup_wizard<R: SetupInput, W: Write>(
         auto_update: existing_cfg.as_ref().and_then(|c| c.auto_update),
         ingest_mode: existing_cfg.as_ref().and_then(|c| c.ingest_mode),
         as_of_no_mtime_fallback: existing_cfg.as_ref().and_then(|c| c.as_of_no_mtime_fallback),
+        adaptation: existing_cfg.as_ref().and_then(|c| c.adaptation.clone()),
     };
     cfg.apply_mounts(resolved_mounts.clone())?;
     save_config(&layout.config_path, &cfg)?;
