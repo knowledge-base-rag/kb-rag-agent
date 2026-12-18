@@ -667,14 +667,14 @@ mod candle_backend {
 
     /// Safe-Rust streaming safetensors [`SimpleBackend`] that reads only requested tensors directly
     /// from disk one at a time (zero `unsafe` mmap, zero duplicate full-file `Vec<u8>` buffer).
-    struct StreamingSafetensorsBackend {
+    pub(super) struct StreamingSafetensorsBackend {
         file: Mutex<File>,
         data_start: u64,
         tensors: HashMap<String, SafetensorEntry>,
     }
 
     impl StreamingSafetensorsBackend {
-        fn open(path: &Path) -> Result<Self> {
+        pub(super) fn open(path: &Path) -> Result<Self> {
             let mut file =
                 File::open(path).with_context(|| format!("failed to open model weights '{}'", path.display()))?;
             let file_len = file
@@ -777,15 +777,18 @@ mod candle_backend {
             dtype: DType,
             dev: &Device,
         ) -> candle_core::Result<Tensor> {
-            let tensor = self.get_unchecked(name, dtype, dev)?;
-            if tensor.shape() != &s {
+            let entry = self
+                .tensors
+                .get(name)
+                .ok_or_else(|| candle_core::Error::CannotFindTensor { path: name.to_owned() })?;
+            if entry.shape.as_slice() != s.dims() {
                 return Err(candle_core::Error::UnexpectedShape {
                     msg: format!("shape mismatch for safetensors tensor '{name}'"),
                     expected: s,
-                    got: tensor.shape().clone(),
+                    got: Shape::from_dims(&entry.shape),
                 });
             }
-            Ok(tensor)
+            self.get_unchecked(name, dtype, dev)
         }
 
         fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> candle_core::Result<Tensor> {
@@ -1126,10 +1129,11 @@ mod candle_backend {
             let q = (q * self.scale)?;
             let kt = k.transpose(2, 3)?.contiguous()?;
             drop(k);
-            let scores = q.matmul(&kt)?;
+            let raw_scores = q.matmul(&kt)?;
             drop(q);
             drop(kt);
-            let scores = scores.broadcast_add(extended_mask)?;
+            let scores = raw_scores.broadcast_add(extended_mask)?;
+            drop(raw_scores);
             let probs = candle_nn::ops::softmax_last_dim(&scores)?;
             drop(scores);
             let ctx = probs
@@ -2624,6 +2628,114 @@ mod tests {
             std::fs::write(&weights_path, &bad_file).unwrap();
             let err = provider.embed_query("rust").await.expect_err("oob offsets must fail");
             assert!(err.to_string().contains("out-of-bounds offsets"), "got: {err:#}");
+
+            // 4. Header length exceeding total file size (`data_start > file_len`)
+            let mut trunc_hdr = Vec::new();
+            trunc_hdr.extend_from_slice(&128u64.to_le_bytes());
+            trunc_hdr.extend_from_slice(b"{}");
+            std::fs::write(&weights_path, &trunc_hdr).unwrap();
+            let err = provider
+                .embed_query("rust")
+                .await
+                .expect_err("truncated header must fail");
+            assert!(err.to_string().contains("exceeds file size"), "got: {err:#}");
+
+            // 5. Byte-length mismatch (`actual_bytes != expected_bytes`) with matching shape `[16, 8]`
+            let mismatch_header =
+                br#"{"embeddings.word_embeddings.weight":{"dtype":"F32","shape":[16,8],"data_offsets":[0,8]}}"#;
+            let mut mismatch_file = Vec::new();
+            mismatch_file.extend_from_slice(&(mismatch_header.len() as u64).to_le_bytes());
+            mismatch_file.extend_from_slice(mismatch_header);
+            mismatch_file.extend_from_slice(&[0u8; 8]);
+            std::fs::write(&weights_path, &mismatch_file).unwrap();
+            let err = provider
+                .embed_query("rust")
+                .await
+                .expect_err("byte-length mismatch must fail");
+            assert!(format!("{err:#}").contains("byte length mismatch"), "got: {err:#}");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn streaming_safetensors_backend_streams_multichunk_f32_converts_f16_and_checks_shape_early() {
+            use super::super::candle_backend::StreamingSafetensorsBackend;
+            use candle_core::{DType, Device, Shape};
+            use candle_nn::var_builder::SimpleBackend;
+            use safetensors::tensor::{Dtype, TensorView};
+            use std::collections::BTreeMap;
+
+            let root = temp_test_dir("candle_stream_multichunk_f16");
+            let path = root.join("weights.safetensors");
+
+            // > 256 KiB F32 tensor (70,000 floats = 280,000 bytes -> exercises multi-chunk streaming loop)
+            let big_f32: Vec<f32> = (0..70_000).map(|i| (i as f32) * 0.125 - 100.0).collect();
+            let mut big_bytes = Vec::with_capacity(big_f32.len() * 4);
+            for v in &big_f32 {
+                big_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+
+            // IEEE-754 half-precision (F16) tensor: [1.0, -2.0, 0.5, 4.0]
+            let f16_bits: [u16; 4] = [0x3c00, 0xc000, 0x3800, 0x4400];
+            let mut f16_bytes = Vec::with_capacity(8);
+            for b in f16_bits {
+                f16_bytes.extend_from_slice(&b.to_le_bytes());
+            }
+
+            let mut views = BTreeMap::new();
+            views.insert(
+                "big_f32",
+                TensorView::new(Dtype::F32, vec![70_000], &big_bytes).expect("big f32 view"),
+            );
+            views.insert(
+                "small_f16",
+                TensorView::new(Dtype::F16, vec![2, 2], &f16_bytes).expect("f16 view"),
+            );
+            let serialized = safetensors::serialize(views, None).expect("serialize safetensors");
+            std::fs::write(&path, serialized).expect("write safetensors");
+
+            let backend = StreamingSafetensorsBackend::open(&path).expect("open streaming backend");
+            assert!(backend.contains_tensor("big_f32"));
+            assert!(backend.contains_tensor("small_f16"));
+
+            // 1. Multi-chunk F32 streaming matches input bit-for-bit
+            let loaded_big = backend
+                .get(
+                    Shape::from_dims(&[70_000]),
+                    "big_f32",
+                    candle_nn::Init::Const(0.0),
+                    DType::F32,
+                    &Device::Cpu,
+                )
+                .expect("load multi-chunk f32");
+            assert_eq!(loaded_big.to_vec1::<f32>().unwrap(), big_f32);
+
+            // 2. Non-F32 (F16) converts cleanly to F32
+            let loaded_f16 = backend
+                .get(
+                    Shape::from_dims(&[2, 2]),
+                    "small_f16",
+                    candle_nn::Init::Const(0.0),
+                    DType::F32,
+                    &Device::Cpu,
+                )
+                .expect("load f16 as f32");
+            assert_eq!(
+                loaded_f16.to_vec2::<f32>().unwrap(),
+                vec![vec![1.0, -2.0], vec![0.5, 4.0]]
+            );
+
+            // 3. Shape mismatch fails fast before allocating/streaming
+            let shape_err = backend
+                .get(
+                    Shape::from_dims(&[3, 3]),
+                    "small_f16",
+                    candle_nn::Init::Const(0.0),
+                    DType::F32,
+                    &Device::Cpu,
+                )
+                .expect_err("wrong shape must fail");
+            assert!(shape_err.to_string().contains("shape mismatch"), "got: {shape_err}");
 
             let _ = std::fs::remove_dir_all(&root);
         }
