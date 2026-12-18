@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, info, warn};
 
+use crate::adaptation::{VaultAdaptationState, vault_adaptation_fingerprint_from_pairs};
 use crate::client::AGENT_VERSION;
 use crate::config::{
     IngestMode, VaultMount, clean_canonical_vault_path, validate_mount_names, validate_non_overlapping_canonical_roots,
@@ -1210,6 +1211,7 @@ pub struct LocalVaultIndex {
     extra_exclude_globs: Vec<String>,
     ingest_extraction_warnings: BTreeMap<String, String>,
     as_of_no_mtime_fallback: bool,
+    adaptation: Option<VaultAdaptationState>,
 }
 
 /// Borrowed optional structured metadata and point-in-time `as_of` filters for hybrid search.
@@ -1365,6 +1367,7 @@ impl LocalVaultIndex {
             extra_exclude_globs,
             ingest_extraction_warnings: BTreeMap::new(),
             as_of_no_mtime_fallback: false,
+            adaptation: None,
         };
 
         index.reload_inner()?;
@@ -1380,6 +1383,28 @@ impl LocalVaultIndex {
     #[must_use]
     pub fn as_of_no_mtime_fallback(&self) -> bool {
         self.as_of_no_mtime_fallback
+    }
+
+    /// Attach or clear opt-in local-only vault adaptation state (strictly on-device; 0 B uploaded).
+    pub fn set_adaptation(&mut self, adaptation: Option<VaultAdaptationState>) {
+        self.adaptation = adaptation.filter(|a| a.enabled);
+    }
+
+    /// Inspect active local-only vault adaptation state, if enabled.
+    #[must_use]
+    pub fn adaptation(&self) -> Option<&VaultAdaptationState> {
+        self.adaptation.as_ref().filter(|a| a.enabled)
+    }
+
+    /// Compute the stable local adaptation fingerprint for this index's canonicalized mounts.
+    #[must_use]
+    pub fn adaptation_fingerprint(&self) -> String {
+        let pairs: Vec<(&str, &Path)> = self
+            .mounts
+            .iter()
+            .map(|m| (m.name.as_str(), m.canonical_root.as_path()))
+            .collect();
+        vault_adaptation_fingerprint_from_pairs(&pairs)
     }
 
     /// Runtime `--exclude-glob` patterns active on this index.
@@ -3095,6 +3120,12 @@ impl LocalVaultIndex {
             stripped_query.as_deref().unwrap_or(&query_norm)
         };
         let weighted_query_tokens = build_weighted_query_tokens(effective_query, &query_tokens, &self.bm25);
+        let expanded_query_tokens: Vec<(String, f64)> = self
+            .adaptation
+            .as_ref()
+            .filter(|a| a.enabled && !a.glossary.is_empty())
+            .map(|a| a.expand_query_tokens(effective_query, &query_tokens, |tok| self.bm25.has_postings(tok)))
+            .unwrap_or_default();
         let primary_query_tokens: Vec<String> = weighted_query_tokens
             .iter()
             .filter(|(_, w)| *w >= 0.99)
@@ -3108,6 +3139,11 @@ impl LocalVaultIndex {
         let asks_for_historical = query_asks_for_draft_or_historical(&query_norm);
 
         let (bm25_scores, total_query_idf) = self.bm25.score_query_weighted(&weighted_query_tokens);
+        let exp_bm25_scores = if expanded_query_tokens.is_empty() {
+            Vec::new()
+        } else {
+            self.bm25.score_query_weighted(&expanded_query_tokens).0
+        };
         struct Bm25Candidate<'b> {
             doc_idx: usize,
             score: f64,
@@ -3141,6 +3177,14 @@ impl LocalVaultIndex {
                 matched_idf = m_idf;
                 bm25_matched = true;
                 matched_primary_count = primary_hits;
+            }
+
+            if let Some(&(exp_bm25_val, exp_m_idf, _)) = exp_bm25_scores.get(doc_idx)
+                && exp_m_idf > 0.0
+            {
+                score += exp_bm25_val;
+                matched_idf = (matched_idf + exp_m_idf).min(total_query_idf.max(exp_m_idf));
+                bm25_matched = true;
             }
 
             let stem_match =
@@ -3480,6 +3524,28 @@ impl LocalVaultIndex {
             }
         }
 
+        // Apply opt-in local citation-hub weighting strictly to surviving matched candidates
+        // (which already passed scope, path_prefix, tag, frontmatter, as_of, strict_as_of,
+        // ignore/exclude-glob, secret-file, and source-freshness checks).
+        if let Some(adaptation) = self
+            .adaptation
+            .as_ref()
+            .filter(|a| a.enabled && !a.hub_notes.is_empty())
+            && !scored.is_empty()
+        {
+            let boost_scale = if engine == "local_hybrid_bm25_vec" {
+                PRIMARY_RRF_LINK_BOOST_MAX / PRIMARY_LINK_BOOST_MAX
+            } else {
+                1.0
+            };
+            for cand in &mut scored {
+                let hub_boost = adaptation.hub_boost_for_path(&cand.note.rel_path) * boost_scale;
+                if hub_boost > 0.0 {
+                    cand.score *= 1.0 + hub_boost;
+                }
+            }
+        }
+
         let cmp = |a: &FinalCandidate<'_>, b: &FinalCandidate<'_>| {
             b.score
                 .partial_cmp(&a.score)
@@ -3496,10 +3562,15 @@ impl LocalVaultIndex {
         scored.sort_by(cmp);
 
         // Precompute weighted token IDFs once for snippet scoring across the final top `limit` hits.
-        let token_idfs: Vec<f64> = weighted_query_tokens
+        let mut snippet_tokens = query_tokens.clone();
+        let mut token_idfs: Vec<f64> = weighted_query_tokens
             .iter()
             .map(|(tok, weight)| self.bm25.idf(tok) * *weight)
             .collect();
+        for (tok, weight) in &expanded_query_tokens {
+            snippet_tokens.push(tok.clone());
+            token_idfs.push(self.bm25.idf(tok) * *weight);
+        }
 
         // Compute contextual snippet windows only for the top `limit` hits to avoid full-file scans on discarded matches.
         let hits: Vec<ScoredRankedNote<'_>> = scored
@@ -3510,7 +3581,7 @@ impl LocalVaultIndex {
                     &note.content,
                     note.frontmatter_end_line as usize,
                     &note.outline,
-                    &query_tokens,
+                    &snippet_tokens,
                     &token_idfs,
                     &query_norm,
                 );
@@ -6623,6 +6694,26 @@ impl SharedVaultIndex {
         guard.as_of_no_mtime_fallback()
     }
 
+    /// Attach opt-in local-only vault adaptation state (strictly on-device; 0 B uploaded).
+    #[must_use]
+    pub fn with_adaptation(self, adaptation: Option<VaultAdaptationState>) -> Self {
+        self.set_adaptation(adaptation);
+        self
+    }
+
+    /// Update or clear opt-in local-only vault adaptation state on this index.
+    pub fn set_adaptation(&self, adaptation: Option<VaultAdaptationState>) {
+        let mut guard = self.inner.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.set_adaptation(adaptation);
+    }
+
+    /// Compute the stable local adaptation fingerprint for this index's canonicalized mounts.
+    #[must_use]
+    pub fn adaptation_fingerprint(&self) -> String {
+        let guard = self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.adaptation_fingerprint()
+    }
+
     /// Update the active [`EmbeddingRuntime`] (clearing in-memory vectors if disabled or model/prefix changed)
     /// and notify any background embedding worker.
     pub fn set_embeddings(&self, runtime: Option<EmbeddingRuntime>) {
@@ -6866,8 +6957,13 @@ impl SharedVaultIndex {
         if trimmed.is_empty() {
             return (None, runtime.min_cosine);
         }
+        let expanded_query = {
+            let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            guard.adaptation().map(|a| a.expand_query_for_embedding(trimmed))
+        };
+        let embed_input = expanded_query.as_deref().unwrap_or(trimmed);
 
-        match tokio::time::timeout(runtime.query_timeout, runtime.provider.embed_query(trimmed)).await {
+        match tokio::time::timeout(runtime.query_timeout, runtime.provider.embed_query(embed_input)).await {
             Ok(Ok(vec)) => (Some(vec), runtime.min_cosine),
             Ok(Err(err)) => {
                 debug!(error = %err, "query embedding failed; falling back silently to pure BM25");

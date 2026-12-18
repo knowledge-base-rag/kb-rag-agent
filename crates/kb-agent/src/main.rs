@@ -8,13 +8,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use kb_agent::adaptation::{
+    AdaptationStore, VaultAdaptationState, build_status_report, config_matches_vault_mounts,
+    format_adaptation_inspect_human, format_adaptation_status_human, load_effective_adaptation, parse_env_bool,
+    resolve_adaptation_dir, vault_adaptation_fingerprint,
+};
 use kb_agent::cli_query::{
     format_search_human, format_status_human, parse_exclude_globs, parse_frontmatter_filter_specs,
 };
 use kb_agent::client::{AGENT_VERSION, AgentClient};
 use kb_agent::codex_oauth::{CodexLoginOptions, run_codex_oauth_login};
 use kb_agent::config::{
-    AgentConfig, AgentEmbeddingsConfig, AgentLlmConfig, DEFAULT_LOCAL_EMBED_IDLE_UNLOAD_SECS,
+    AgentAdaptationConfig, AgentConfig, AgentEmbeddingsConfig, AgentLlmConfig, DEFAULT_LOCAL_EMBED_IDLE_UNLOAD_SECS,
     DEFAULT_LOCAL_EMBED_MODEL, EMBEDDING_PROVIDER_PRESETS, EmbeddingPrefixMode, IngestMode, LLM_PROVIDER_PRESETS,
     LOCAL_EMBED_PROVIDER_ID, OPENAI_CODEX_DEFAULT_BASE_URL, OPENAI_CODEX_DEFAULT_MODEL,
     OPENAI_CODEX_DEFAULT_REASONING_EFFORT, OPENAI_CODEX_PROVIDER_ID, VaultMount, canonical_embedding_provider_id,
@@ -530,6 +535,91 @@ enum Commands {
 
     /// Inspect zero-content local vault status, active mounts, and optional filtered note count without starting MCP stdio.
     Status(Box<StatusArgs>),
+
+    /// Manage opt-in, 100% on-device local vault adaptation (acronym/synonym glossary & citation-hub weights; 0 B uploaded).
+    Adaptation {
+        #[command(subcommand)]
+        action: AdaptationCommands,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+struct AdaptationTargetArgs {
+    /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2` (defaults to config.json).
+    #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
+    vault: Vec<String>,
+    /// Single local folder path (alias for single-root `--vault`; also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
+    #[arg(long, conflicts_with = "vault")]
+    path: Option<PathBuf>,
+    /// Override local adaptation state directory (defaults to ~/.cache/kb-rag-agent/adaptation).
+    #[arg(long, env = "KB_RAG_ADAPTATION_DIR")]
+    adaptation_dir: Option<PathBuf>,
+    /// Output machine-readable JSON.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum AdaptationCommands {
+    /// Show whether local vault adaptation is enabled/disabled and summary counts (0 B uploaded).
+    Status(Box<AdaptationTargetArgs>),
+    /// Inspect all stored local glossary entries and pinned citation-hub notes for a vault.
+    Inspect(Box<AdaptationTargetArgs>),
+    /// Opt in to local vault adaptation for this vault (persisted strictly on-device with 0600 permissions).
+    Enable(Box<AdaptationTargetArgs>),
+    /// Immediately disable local vault adaptation without deleting stored entries or touching vault files.
+    Disable(Box<AdaptationTargetArgs>),
+    /// Delete local adaptation state for this vault and disable adaptation (never touches vault files).
+    Reset(Box<AdaptationTargetArgs>),
+    /// Add one or more deterministic acronym/synonym expansion targets for a vault-local term.
+    GlossaryAdd {
+        /// Source acronym or alias (e.g. `K8S`, `NISA`, `CR`).
+        term: String,
+        /// One or more expansion phrases (e.g. `kubernetes`, `jp_new_nisa`, `"closed route"`).
+        #[arg(required = true)]
+        expansions: Vec<String>,
+        /// Also enable local adaptation immediately if currently disabled.
+        #[arg(long, default_value_t = false)]
+        enable: bool,
+        #[command(flatten)]
+        target: Box<AdaptationTargetArgs>,
+    },
+    /// Remove a single expansion target or an entire glossary entry for a term.
+    GlossaryRemove {
+        /// Source acronym or alias to remove.
+        term: String,
+        /// Optional specific expansion target to remove (omit to remove the entire term).
+        #[arg(long)]
+        expansion: Option<String>,
+        #[command(flatten)]
+        target: Box<AdaptationTargetArgs>,
+    },
+    /// Pin or update a vault-relative note path as a confirmed local citation hub.
+    HubPin {
+        /// Vault-relative path to the note (e.g. `architecture/k8s_overview.md`).
+        rel_path: String,
+        /// Bounded pin weight in `0.0..=1.0` (defaults to `1.0`).
+        #[arg(long)]
+        weight: Option<f64>,
+        /// Optional local citation count (log-saturated boost).
+        #[arg(long)]
+        citations: Option<u32>,
+        /// Optional short local annotation explaining why this hub note was pinned.
+        #[arg(long)]
+        note: Option<String>,
+        /// Also enable local adaptation immediately if currently disabled.
+        #[arg(long, default_value_t = false)]
+        enable: bool,
+        #[command(flatten)]
+        target: Box<AdaptationTargetArgs>,
+    },
+    /// Unpin and remove a hub note entry from local adaptation state.
+    HubUnpin {
+        /// Vault-relative path to unpin.
+        rel_path: String,
+        #[command(flatten)]
+        target: Box<AdaptationTargetArgs>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -644,7 +734,10 @@ fn main() -> Result<()> {
 
 fn main_entry() -> Result<()> {
     let cli = Cli::parse();
-    let default_log_level = if matches!(cli.command, Commands::Search(_) | Commands::Status(_)) {
+    let default_log_level = if matches!(
+        cli.command,
+        Commands::Search(_) | Commands::Status(_) | Commands::Adaptation { .. }
+    ) {
         "warn"
     } else {
         "info"
@@ -653,7 +746,7 @@ fn main_entry() -> Result<()> {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_log_level));
     if matches!(
         cli.command,
-        Commands::Mcp(_) | Commands::Search(_) | Commands::Status(_)
+        Commands::Mcp(_) | Commands::Search(_) | Commands::Status(_) | Commands::Adaptation { .. }
     ) {
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
@@ -672,6 +765,7 @@ fn main_entry() -> Result<()> {
     match cli.command {
         Commands::Search(args) => run_search_command(&config_path, *args),
         Commands::Status(args) => run_status_command(&config_path, *args),
+        Commands::Adaptation { action } => run_adaptation_command(&config_path, action),
         other => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -831,6 +925,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 existing_auto_update,
                 existing_ingest_mode,
                 existing_as_of_no_mtime_fallback,
+                existing_adaptation,
             ) = if config_path.exists() {
                 match load_config(&config_path).ok() {
                     Some(c) => (
@@ -839,11 +934,12 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                         c.auto_update,
                         c.ingest_mode,
                         c.as_of_no_mtime_fallback,
+                        c.adaptation,
                     ),
-                    None => (None, None, None, None, None),
+                    None => (None, None, None, None, None, None),
                 }
             } else {
-                (None, None, None, None, None)
+                (None, None, None, None, None, None)
             };
             let mut cfg = AgentConfig {
                 server: normalized_server,
@@ -856,6 +952,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 auto_update: existing_auto_update,
                 ingest_mode: existing_ingest_mode,
                 as_of_no_mtime_fallback: existing_as_of_no_mtime_fallback,
+                adaptation: existing_adaptation,
             };
             cfg.apply_mounts(resolved_mounts.clone())?;
             save_config(&config_path, &cfg)?;
@@ -1290,11 +1387,13 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                     let effective_as_of_no_mtime_fallback =
                         as_of_no_mtime_fallback.unwrap_or_else(|| cfg.as_of_no_mtime_fallback_enabled());
                     let ingest_cache_dir = default_ingest_cache_dir().ok();
+                    let local_adaptation = load_runtime_adaptation(&mounts, Some(&cfg));
                     let index =
                         SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
                             .with_context(|| format!("failed to index vault(s): {}", format_mounts_summary(&mounts)))?
                             .with_embeddings(embeddings_runtime)
-                            .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
+                            .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback)
+                            .with_adaptation(local_adaptation);
                     let client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
                     let snap = index.heartbeat_snapshot();
                     let sent_event_ids: Vec<String> =
@@ -1388,6 +1487,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                     let effective_as_of_no_mtime_fallback =
                         as_of_no_mtime_fallback.unwrap_or_else(|| cfg.as_of_no_mtime_fallback_enabled());
                     let ingest_cache_dir = default_ingest_cache_dir().ok();
+                    let local_adaptation = load_runtime_adaptation(&active_mounts, Some(&cfg));
                     let index = SharedVaultIndex::load_mounts_with_ingest(
                         &active_mounts,
                         effective_ingest_mode,
@@ -1395,7 +1495,8 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                     )
                     .with_context(|| format!("failed to build local index for {mounts_summary}"))?
                     .with_embeddings(embeddings_runtime)
-                    .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
+                    .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback)
+                    .with_adaptation(local_adaptation);
                     let watch_paths = index.canonical_roots();
                     let http_client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
                     let inflight_tracker = InflightRpcTracker::new();
@@ -2130,6 +2231,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                     };
 
                     let ingest_cache_dir = default_ingest_cache_dir().ok();
+                    let local_adaptation = load_runtime_adaptation(&mounts, persisted_cfg.as_ref());
                     let index = SharedVaultIndex::load_mounts_with_options(
                         &mounts,
                         effective_ingest_mode,
@@ -2138,7 +2240,8 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                     )
                     .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
                     .with_embeddings(embeddings_runtime)
-                    .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
+                    .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback)
+                    .with_adaptation(local_adaptation);
                     let watch_paths = index.canonical_roots();
                     let status = index.mcp_status();
                     info!(
@@ -2297,7 +2400,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
             .await
         }
 
-        Commands::Search(_) | Commands::Status(_) => {
+        Commands::Search(_) | Commands::Status(_) | Commands::Adaptation { .. } => {
             unreachable!("sync CLI commands are dispatched directly in main()")
         }
     }
@@ -2438,11 +2541,309 @@ fn load_local_cli_index(
             .is_some_and(AgentConfig::as_of_no_mtime_fallback_enabled)
     });
     let ingest_cache_dir = default_ingest_cache_dir().ok();
+    let local_adaptation = load_runtime_adaptation(&mounts, persisted_cfg.as_ref());
     let index =
         SharedVaultIndex::load_mounts_with_options(&mounts, effective_ingest_mode, ingest_cache_dir, exclude_globs)
             .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
-            .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
+            .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback)
+            .with_adaptation(local_adaptation);
     Ok(index)
+}
+
+fn load_runtime_adaptation(mounts: &[VaultMount], persisted_cfg: Option<&AgentConfig>) -> Option<VaultAdaptationState> {
+    let target_fp = vault_adaptation_fingerprint(mounts);
+    let matching_cfg_adaptation = persisted_cfg
+        .filter(|cfg| config_matches_vault_mounts(cfg, &target_fp))
+        .and_then(|cfg| cfg.adaptation.as_ref());
+    let state_dir = matching_cfg_adaptation.and_then(|a| a.state_dir.as_deref());
+    let adaptation_dir = resolve_adaptation_dir(None, state_dir).ok()?;
+    load_effective_adaptation(mounts, matching_cfg_adaptation, &adaptation_dir)
+}
+
+fn update_matching_config_adaptation(
+    config_path: &std::path::Path,
+    target_fingerprint: &str,
+    enabled: bool,
+    explicit_state_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    if !config_path.exists() {
+        return Ok(());
+    }
+    let Ok(mut cfg) = load_config(config_path) else {
+        return Ok(());
+    };
+    if !config_matches_vault_mounts(&cfg, target_fingerprint) {
+        return Ok(());
+    }
+    let next_state_dir = explicit_state_dir
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| cfg.adaptation.as_ref().and_then(|a| a.state_dir.clone()));
+    cfg.adaptation = Some(AgentAdaptationConfig {
+        enabled,
+        state_dir: next_state_dir,
+    });
+    save_config(config_path, &cfg)?;
+    Ok(())
+}
+
+fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationCommands) -> Result<()> {
+    let persisted_cfg = if config_path.exists() {
+        load_config(config_path).ok()
+    } else {
+        None
+    };
+
+    let resolve_target =
+        |target: &AdaptationTargetArgs| -> Result<(String, AdaptationStore, PathBuf, Option<AgentAdaptationConfig>)> {
+            let mounts = resolve_mcp_mounts(config_path, target.path.clone(), target.vault.clone())?;
+            let fingerprint = vault_adaptation_fingerprint(&mounts);
+            let matching_cfg_adaptation = persisted_cfg
+                .as_ref()
+                .filter(|cfg| config_matches_vault_mounts(cfg, &fingerprint))
+                .and_then(|cfg| cfg.adaptation.clone());
+            let dir = resolve_adaptation_dir(
+                target.adaptation_dir.as_deref(),
+                matching_cfg_adaptation.as_ref().and_then(|a| a.state_dir.as_deref()),
+            )?;
+            let store = AdaptationStore::new(dir);
+            let state_path = store.state_path(&fingerprint)?;
+            Ok((fingerprint, store, state_path, matching_cfg_adaptation))
+        };
+
+    let env_override = parse_env_bool(std::env::var("KB_RAG_ADAPTATION_ENABLED").ok().as_deref());
+
+    match action {
+        AdaptationCommands::Status(target) => {
+            let (fp, store, state_path, cfg_adapt) = resolve_target(&target)?;
+            let state = store.load(&fp);
+            let report = build_status_report(&fp, &state_path, state.as_ref(), cfg_adapt.as_ref(), env_override);
+            if target.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_adaptation_status_human(&report));
+            }
+            Ok(())
+        }
+        AdaptationCommands::Inspect(target) => {
+            let (fp, store, state_path, cfg_adapt) = resolve_target(&target)?;
+            let state = store.load(&fp);
+            let report = build_status_report(&fp, &state_path, state.as_ref(), cfg_adapt.as_ref(), env_override);
+            if target.json {
+                let payload = serde_json::json!({
+                    "status": report,
+                    "state": state,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print!("{}", format_adaptation_inspect_human(&report, state.as_ref()));
+            }
+            Ok(())
+        }
+        AdaptationCommands::Enable(target) => {
+            let (fp, store, state_path, _) = resolve_target(&target)?;
+            let mut state = store.load(&fp).unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
+            state.enabled = true;
+            state.touch();
+            store.save_atomic(&state)?;
+            update_matching_config_adaptation(config_path, &fp, true, target.adaptation_dir.as_deref())?;
+            let next_cfg_adapt = Some(AgentAdaptationConfig {
+                enabled: true,
+                state_dir: target.adaptation_dir.clone(),
+            });
+            let report = build_status_report(&fp, &state_path, Some(&state), next_cfg_adapt.as_ref(), env_override);
+            if target.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Enabled opt-in local vault adaptation (100% on-device, 0 B uploaded).");
+                print!("{}", format_adaptation_status_human(&report));
+            }
+            Ok(())
+        }
+        AdaptationCommands::Disable(target) => {
+            let (fp, store, state_path, _) = resolve_target(&target)?;
+            let mut state = store.load(&fp);
+            if let Some(ref mut existing) = state {
+                existing.enabled = false;
+                existing.touch();
+                store.save_atomic(existing)?;
+            }
+            update_matching_config_adaptation(config_path, &fp, false, target.adaptation_dir.as_deref())?;
+            let next_cfg_adapt = Some(AgentAdaptationConfig {
+                enabled: false,
+                state_dir: target.adaptation_dir.clone(),
+            });
+            let report = build_status_report(&fp, &state_path, state.as_ref(), next_cfg_adapt.as_ref(), env_override);
+            if target.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Disabled local vault adaptation (vault files untouched; stored entries preserved).");
+                print!("{}", format_adaptation_status_human(&report));
+            }
+            Ok(())
+        }
+        AdaptationCommands::Reset(target) => {
+            let (fp, store, state_path, _) = resolve_target(&target)?;
+            let removed = store.reset(&fp)?;
+            update_matching_config_adaptation(config_path, &fp, false, target.adaptation_dir.as_deref())?;
+            let next_cfg_adapt = Some(AgentAdaptationConfig {
+                enabled: false,
+                state_dir: target.adaptation_dir.clone(),
+            });
+            let report = build_status_report(&fp, &state_path, None, next_cfg_adapt.as_ref(), env_override);
+            if target.json {
+                let payload = serde_json::json!({
+                    "reset": true,
+                    "state_file_removed": removed,
+                    "status": report,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Reset local vault adaptation ({}; vault files untouched).",
+                    if removed {
+                        "state file deleted"
+                    } else {
+                        "no state file existed"
+                    }
+                );
+                print!("{}", format_adaptation_status_human(&report));
+            }
+            Ok(())
+        }
+        AdaptationCommands::GlossaryAdd {
+            term,
+            expansions,
+            enable,
+            target,
+        } => {
+            let (fp, store, state_path, mut cfg_adapt) = resolve_target(&target)?;
+            let mut state = store.load(&fp).unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
+            let (canonical_term, added) = state.add_glossary_expansions(&term, &expansions)?;
+            if enable {
+                state.enabled = true;
+                state.touch();
+                update_matching_config_adaptation(config_path, &fp, true, target.adaptation_dir.as_deref())?;
+                cfg_adapt = Some(AgentAdaptationConfig {
+                    enabled: true,
+                    state_dir: target.adaptation_dir.clone(),
+                });
+            }
+            store.save_atomic(&state)?;
+            let report = build_status_report(&fp, &state_path, Some(&state), cfg_adapt.as_ref(), env_override);
+            if target.json {
+                let payload = serde_json::json!({
+                    "term": canonical_term,
+                    "added": added,
+                    "expansions": state.glossary.get(&canonical_term),
+                    "status": report,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                let list = state
+                    .glossary
+                    .get(&canonical_term)
+                    .map(|v| v.join(", "))
+                    .unwrap_or_default();
+                println!("Updated local glossary: {canonical_term} -> {list} ({added} added)");
+                if !report.enabled {
+                    println!(
+                        "Note: local adaptation is currently disabled; run `kb-rag-agent adaptation enable` to activate."
+                    );
+                }
+            }
+            Ok(())
+        }
+        AdaptationCommands::GlossaryRemove {
+            term,
+            expansion,
+            target,
+        } => {
+            let (fp, store, state_path, cfg_adapt) = resolve_target(&target)?;
+            let mut state = store.load(&fp).unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
+            let removed = state.remove_glossary(&term, expansion.as_deref())?;
+            if removed {
+                store.save_atomic(&state)?;
+            }
+            let report = build_status_report(&fp, &state_path, Some(&state), cfg_adapt.as_ref(), env_override);
+            if target.json {
+                let payload = serde_json::json!({
+                    "removed": removed,
+                    "status": report,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if removed {
+                println!("Removed local glossary entry for '{term}'.");
+            } else {
+                println!("No matching local glossary entry found for '{term}'.");
+            }
+            Ok(())
+        }
+        AdaptationCommands::HubPin {
+            rel_path,
+            weight,
+            citations,
+            note,
+            enable,
+            target,
+        } => {
+            let (fp, store, state_path, mut cfg_adapt) = resolve_target(&target)?;
+            let mut state = store.load(&fp).unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
+            let canonical_path = state.pin_hub_note(&rel_path, weight, citations, note)?;
+            if enable {
+                state.enabled = true;
+                state.touch();
+                update_matching_config_adaptation(config_path, &fp, true, target.adaptation_dir.as_deref())?;
+                cfg_adapt = Some(AgentAdaptationConfig {
+                    enabled: true,
+                    state_dir: target.adaptation_dir.clone(),
+                });
+            }
+            store.save_atomic(&state)?;
+            let report = build_status_report(&fp, &state_path, Some(&state), cfg_adapt.as_ref(), env_override);
+            if target.json {
+                let payload = serde_json::json!({
+                    "rel_path": canonical_path,
+                    "entry": state.hub_notes.get(&canonical_path),
+                    "status": report,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                let entry = state.hub_notes.get(&canonical_path);
+                println!(
+                    "Pinned local hub note: {canonical_path} (weight={:.2}, citations={})",
+                    entry.map_or(1.0, |e| e.weight),
+                    entry.map_or(0, |e| e.citation_count)
+                );
+                if !report.enabled {
+                    println!(
+                        "Note: local adaptation is currently disabled; run `kb-rag-agent adaptation enable` to activate."
+                    );
+                }
+            }
+            Ok(())
+        }
+        AdaptationCommands::HubUnpin { rel_path, target } => {
+            let (fp, store, state_path, cfg_adapt) = resolve_target(&target)?;
+            let mut state = store.load(&fp).unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
+            let removed = state.unpin_hub_note(&rel_path)?;
+            if removed {
+                store.save_atomic(&state)?;
+            }
+            let report = build_status_report(&fp, &state_path, Some(&state), cfg_adapt.as_ref(), env_override);
+            if target.json {
+                let payload = serde_json::json!({
+                    "removed": removed,
+                    "status": report,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if removed {
+                println!("Unpinned local hub note '{rel_path}'.");
+            } else {
+                println!("No pinned local hub note found for '{rel_path}'.");
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -2744,6 +3145,12 @@ async fn sync_llm_config_hot_reload(
     let mut relay_changed = false;
     match outcome {
         Ok(eval) => {
+            let config_hash_changed = eval.next_hash != *last_seen_config_hash;
+            if config_hash_changed {
+                let refreshed_cfg = load_config(config_path).ok();
+                let next_adaptation = load_runtime_adaptation(active_mounts, refreshed_cfg.as_ref());
+                index.set_adaptation(next_adaptation);
+            }
             match eval.mounts_status {
                 ConfigMountsReloadStatus::Changed(new_mounts) => {
                     let status = ConfigMountsReloadStatus::Changed(new_mounts);
@@ -3910,6 +4317,7 @@ fn resolve_config(
     let auto_update = persisted.as_ref().and_then(|c| c.auto_update);
     let ingest_mode = persisted.as_ref().and_then(|c| c.ingest_mode);
     let as_of_no_mtime_fallback = persisted.as_ref().and_then(|c| c.as_of_no_mtime_fallback);
+    let adaptation = persisted.as_ref().and_then(|c| c.adaptation.clone());
     let persisted_embeddings = persisted.as_ref().and_then(|c| c.embeddings.clone());
     let llm = resolve_llm_from_env(persisted.and_then(|c| c.llm));
     let embeddings = resolve_embeddings_from_env(persisted_embeddings);
@@ -3925,6 +4333,7 @@ fn resolve_config(
         auto_update,
         ingest_mode,
         as_of_no_mtime_fallback,
+        adaptation,
     })
 }
 
@@ -4550,6 +4959,7 @@ mod tests {
             auto_update: None,
             ingest_mode: None,
             as_of_no_mtime_fallback: None,
+            adaptation: None,
         };
         save_config(&cfg_path, &cfg).expect("save config");
 
@@ -4692,6 +5102,7 @@ mod tests {
                 auto_update: Some(false),
                 ingest_mode: None,
                 as_of_no_mtime_fallback: None,
+                adaptation: None,
             },
         )
         .expect("save config");
@@ -5104,6 +5515,7 @@ mod tests {
             auto_update: Some(false),
             ingest_mode: None,
             as_of_no_mtime_fallback: None,
+            adaptation: None,
         };
         save_config(&cfg_path, &cfg).expect("save initial config");
         let mut last_hash = read_config_file_hash(&cfg_path).expect("hash initial");
@@ -5323,6 +5735,7 @@ mod tests {
             auto_update: Some(false),
             ingest_mode: None,
             as_of_no_mtime_fallback: None,
+            adaptation: None,
         };
         save_config(&cfg_path, &cfg).unwrap();
 
@@ -5954,6 +6367,7 @@ mod tests {
             auto_update: None,
             ingest_mode: None,
             as_of_no_mtime_fallback: Some(true),
+            adaptation: None,
         };
         save_config(&cfg_path, &cfg).expect("save config");
         let loaded = load_config(&cfg_path).expect("load config");
