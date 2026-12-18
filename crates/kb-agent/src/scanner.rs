@@ -278,6 +278,7 @@ where
         prev_scan_started_at,
         prev_cache,
         false,
+        &[],
         on_updated_markdown,
     )
 }
@@ -285,9 +286,11 @@ where
 /// Per-mount incremental scanner used by [`crate::local_index::LocalVaultIndex`] in both legacy
 /// single-root (`mount_name == ""`) and multi-root (`mount_name != ""`) modes.
 ///
-/// All ignore rules (`.kb-rag-ignore`, credential/secret exclusions, `_staging/`, `_inbox/`) and
-/// symlink-escape checks (`verify_allowed_target`) are evaluated strictly against this mount's
-/// `canonical_root` and mount-local relative path before applying the virtual `<mount_name>/` prefix.
+/// All ignore rules (`.kb-rag-ignore`, CLI `--exclude-glob`, credential/secret exclusions,
+/// `_staging/`, `_inbox/`) and symlink-escape checks (`verify_allowed_target`) are evaluated
+/// strictly against this mount's `canonical_root` and mount-local relative path before applying
+/// the virtual `<mount_name>/` prefix.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_mount_for_index<F>(
     mount_name: &str,
     root: &Path,
@@ -295,6 +298,7 @@ pub(crate) fn scan_mount_for_index<F>(
     prev_scan_started_at: Option<SystemTime>,
     prev_cache: &HashMap<String, CachedScanMeta>,
     auto_ingest_binary_docs: bool,
+    extra_exclude_globs: &[String],
     mut on_updated_file: F,
 ) -> Result<IndexScanResult, ScanError>
 where
@@ -319,13 +323,14 @@ where
     let has_obsidian = canonical_root.join(".obsidian").exists();
     let has_kb_sentinel = canonical_root.join(".kb-rag-vault").exists();
 
-    let ignore_rules = IgnoreRules::from_vault_root(&canonical_root).map_err(|err| {
-        if mount_name.is_empty() {
-            ScanError::IgnoreRules(err.to_string())
-        } else {
-            ScanError::IgnoreRules(format!("mount '{mount_name}': {err}"))
-        }
-    })?;
+    let ignore_rules =
+        IgnoreRules::from_vault_root_with_extra(&canonical_root, extra_exclude_globs).map_err(|err| {
+            if mount_name.is_empty() {
+                ScanError::IgnoreRules(err.to_string())
+            } else {
+                ScanError::IgnoreRules(format!("mount '{mount_name}': {err}"))
+            }
+        })?;
 
     let mut files: Vec<IndexedScanEntry> = Vec::with_capacity(prev_cache.len());
     let mut warnings: Vec<String> = Vec::new();

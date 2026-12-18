@@ -996,3 +996,157 @@ fn compiled_binary_mcp_exits_cleanly_within_1s_on_sigterm_and_sigint_while_stdin
         );
     }
 }
+
+#[test]
+fn compiled_binary_mcp_stdio_repeatable_exclude_glob_and_exact_identifier_ranking() {
+    let temp = TempDirGuard::new("exclude_glob_ranking");
+    let vault_dir = temp.path().join("vault");
+    std::fs::create_dir_all(vault_dir.join("_templates")).expect("create _templates");
+    std::fs::create_dir_all(vault_dir.join("archive")).expect("create archive");
+    std::fs::create_dir_all(vault_dir.join("research")).expect("create research");
+    std::fs::write(vault_dir.join(".kb-rag-vault"), "test\n").expect("write sentinel");
+
+    std::fs::write(
+        vault_dir.join("_templates/analyst-memo.md"),
+        "# Analyst Memo Template\n\nCR-019 TEMPLATE_CANARY_EXCLUDE\n",
+    )
+    .expect("write template");
+    std::fs::write(
+        vault_dir.join("archive/legacy.md"),
+        "# Legacy Note\n\nCR-019 ARCHIVE_CANARY_EXCLUDE\n",
+    )
+    .expect("write legacy");
+    std::fs::write(
+        vault_dir.join("research/CLOSED_ROUTES.md"),
+        "---\ntitle: Closed Routes\nstatus: active\n---\n# Closed Routes\n\n## 2019 Review\nBaseline.\n\n## CR-019\nCR-019 closed the route.\n",
+    )
+    .expect("write closed routes");
+    std::fs::write(
+        vault_dir.join("research/other-cr.md"),
+        "---\ntitle: Other CR\nstatus: active\n---\n# Other CR\n\n## 2019 Notes\nSee CR-008 and V_floor guidance.\n",
+    )
+    .expect("write other cr");
+    std::fs::write(
+        vault_dir.join("research/params.md"),
+        "---\ntitle: Model Parameters\nstatus: active\n---\n# Model Parameters\n\nPrimary setting: V_floor = 0.120 in production.\n",
+    )
+    .expect("write params");
+
+    let bin = env!("CARGO_BIN_EXE_kb-rag-agent");
+    let mut child = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "mcp",
+                "--vault",
+                vault_dir.to_str().expect("utf8 vault path"),
+                "--exclude-glob",
+                "_templates/**",
+                "--exclude-glob",
+                "archive/**",
+            ])
+            .env("RUST_LOG", "warn")
+            .env_remove("KB_RAG_VAULT_PATH")
+            .env_remove("KB_RAG_AGENT_CONFIG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kb-rag-agent mcp with --exclude-glob"),
+    );
+
+    let mut stdin = child.as_mut().stdin.take().expect("take stdin");
+    let stdout = child.as_mut().stdout.take().expect("take stdout");
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut raw_lines = Vec::new();
+
+    // 1. vault_status reports only the 3 non-excluded notes and never creates .kb-rag-ignore.
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "vault_status", "arguments": {} }
+        }),
+    );
+    let (is_err, status) = parse_tool_payload(&read_json_line(&mut stdout_reader, &mut raw_lines));
+    assert!(!is_err);
+    assert_eq!(status["indexed_note_count"], 3);
+    assert!(
+        !vault_dir.join(".kb-rag-ignore").exists(),
+        "kb-rag-agent mcp --exclude-glob must never write .kb-rag-ignore into the vault"
+    );
+
+    // 2. vault_search for CR-019 returns only research/CLOSED_ROUTES.md (no template, no archive, no CR-008 flood).
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "vault_search", "arguments": { "query": "CR-019" } }
+        }),
+    );
+    let (is_err, cr_res) = parse_tool_payload(&read_json_line(&mut stdout_reader, &mut raw_lines));
+    assert!(!is_err);
+    assert_eq!(cr_res["total_matches"], 1);
+    assert_eq!(cr_res["hits"][0]["file_path"], "research/CLOSED_ROUTES.md");
+
+    // 3. vault_search for 'V_floor = 0.120' ranks verbatim params.md strictly #1 ahead of V_floor-only other-cr.md.
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "vault_search", "arguments": { "query": "V_floor = 0.120" } }
+        }),
+    );
+    let (is_err, vf_res) = parse_tool_payload(&read_json_line(&mut stdout_reader, &mut raw_lines));
+    assert!(!is_err);
+    assert_eq!(vf_res["hits"][0]["file_path"], "research/params.md");
+
+    // 4. vault_list, vault_grep, and vault_read_verified all enforce --exclude-glob.
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "vault_list", "arguments": { "path_prefix": "_templates" } }
+        }),
+    );
+    let (is_err, list_err) = parse_tool_payload(&read_json_line(&mut stdout_reader, &mut raw_lines));
+    assert!(is_err, "vault_list on excluded _templates prefix must fail");
+    assert_eq!(list_err["error"], "excluded_path");
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "vault_grep", "arguments": { "pattern": "CANARY_EXCLUDE", "literal": true } }
+        }),
+    );
+    let (is_err, grep_res) = parse_tool_payload(&read_json_line(&mut stdout_reader, &mut raw_lines));
+    assert!(!is_err);
+    assert_eq!(grep_res["returned"], 0);
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "vault_read_verified", "arguments": { "path": "_templates/analyst-memo.md" } }
+        }),
+    );
+    let (is_err, read_err) = parse_tool_payload(&read_json_line(&mut stdout_reader, &mut raw_lines));
+    assert!(is_err, "vault_read_verified on excluded template must fail");
+    assert_eq!(read_err["error"], "excluded_path");
+
+    drop(stdin);
+    let status = child.into_inner().wait().expect("wait mcp child");
+    assert!(status.success(), "mcp child must exit cleanly on EOF");
+}

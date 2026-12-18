@@ -89,6 +89,12 @@ impl IgnoreRules {
 
     /// Build ignore rules combining defaults, strict credential exclusions, and the lines of a `.kb-rag-ignore` file.
     pub fn from_ignore_content(content: &str) -> Result<Self, SyncError> {
+        Self::from_ignore_content_with_extra(content, &[])
+    }
+
+    /// Build ignore rules combining defaults, strict credential exclusions, `.kb-rag-ignore` lines,
+    /// and additional CLI/runtime exclude glob patterns (e.g. `--exclude-glob '_templates/**'`).
+    pub fn from_ignore_content_with_extra(content: &str, extra_patterns: &[String]) -> Result<Self, SyncError> {
         let mut builder = GlobSetBuilder::new();
         let mut cred_builder = GlobSetBuilder::new();
 
@@ -103,40 +109,11 @@ impl IgnoreRules {
         }
 
         for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
+            add_ignore_pattern(&mut builder, raw_line, true)?;
+        }
 
-            let normalized = line.replace('\\', "/");
-            let trimmed = normalized.trim_start_matches('/');
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            if let Some(dir) = trimmed.strip_suffix('/') {
-                if dir.is_empty() {
-                    continue;
-                }
-                add_glob(&mut builder, dir, false)?;
-                add_glob(&mut builder, &format!("{dir}/**"), false)?;
-                if !dir.contains('/') {
-                    add_glob(&mut builder, &format!("**/{dir}"), false)?;
-                    add_glob(&mut builder, &format!("**/{dir}/**"), false)?;
-                }
-            } else if !trimmed.contains('/') {
-                add_glob(&mut builder, trimmed, false)?;
-                add_glob(&mut builder, &format!("**/{trimmed}"), false)?;
-                if !trimmed.contains('*') && !trimmed.contains('?') && !trimmed.contains('[') {
-                    add_glob(&mut builder, &format!("{trimmed}/**"), false)?;
-                    add_glob(&mut builder, &format!("**/{trimmed}/**"), false)?;
-                }
-            } else {
-                add_glob(&mut builder, trimmed, false)?;
-                if !trimmed.ends_with('*') {
-                    add_glob(&mut builder, &format!("{trimmed}/**"), false)?;
-                }
-            }
+        for raw_pattern in extra_patterns {
+            add_ignore_pattern(&mut builder, raw_pattern, false)?;
         }
 
         let matcher = builder.build().map_err(|err| SyncError::IgnoreRule(err.to_string()))?;
@@ -152,13 +129,21 @@ impl IgnoreRules {
 
     /// Load default + credential rules plus `<root>/.kb-rag-ignore` if the file exists.
     pub fn from_vault_root(root: &Path) -> Result<Self, SyncError> {
+        Self::from_vault_root_with_extra(root, &[])
+    }
+
+    /// Load default + credential rules, `<root>/.kb-rag-ignore` if it exists (read-only), and
+    /// additional CLI/runtime exclude glob patterns without creating or modifying files inside `root`.
+    pub fn from_vault_root_with_extra(root: &Path, extra_patterns: &[String]) -> Result<Self, SyncError> {
         let ignore_path = root.join(".kb-rag-ignore");
         if ignore_path.exists() {
             verify_no_symlink_escape(root, &ignore_path)?;
             let content = std::fs::read_to_string(&ignore_path)?;
-            Self::from_ignore_content(&content)
-        } else {
+            Self::from_ignore_content_with_extra(&content, extra_patterns)
+        } else if extra_patterns.is_empty() {
             Ok(Self::default_rules())
+        } else {
+            Self::from_ignore_content_with_extra("", extra_patterns)
         }
     }
 
@@ -212,6 +197,69 @@ impl IgnoreRules {
         }
         Ok(safe_abs)
     }
+}
+
+fn add_ignore_pattern(builder: &mut GlobSetBuilder, raw_pattern: &str, allow_comments: bool) -> Result<(), SyncError> {
+    let line = raw_pattern.trim();
+    if line.is_empty() {
+        return if allow_comments {
+            Ok(())
+        } else {
+            Err(SyncError::IgnoreRule(
+                "exclude glob pattern must not be empty".to_owned(),
+            ))
+        };
+    }
+    if allow_comments && line.starts_with('#') {
+        return Ok(());
+    }
+
+    let normalized = line.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return if allow_comments {
+            Ok(())
+        } else {
+            Err(SyncError::IgnoreRule(format!(
+                "invalid exclude glob pattern '{raw_pattern}'"
+            )))
+        };
+    }
+
+    if let Some(dir) = trimmed.strip_suffix('/') {
+        if dir.is_empty() {
+            return if allow_comments {
+                Ok(())
+            } else {
+                Err(SyncError::IgnoreRule(format!(
+                    "invalid exclude glob pattern '{raw_pattern}'"
+                )))
+            };
+        }
+        add_glob(builder, dir, false)?;
+        add_glob(builder, &format!("{dir}/**"), false)?;
+        if !dir.contains('/') {
+            add_glob(builder, &format!("**/{dir}"), false)?;
+            add_glob(builder, &format!("**/{dir}/**"), false)?;
+        }
+    } else if !trimmed.contains('/') {
+        add_glob(builder, trimmed, false)?;
+        add_glob(builder, &format!("**/{trimmed}"), false)?;
+        if !trimmed.contains('*') && !trimmed.contains('?') && !trimmed.contains('[') {
+            add_glob(builder, &format!("{trimmed}/**"), false)?;
+            add_glob(builder, &format!("**/{trimmed}/**"), false)?;
+        }
+    } else {
+        add_glob(builder, trimmed, false)?;
+        if let Some(dir) = trimmed.strip_suffix("/**") {
+            if !dir.is_empty() {
+                add_glob(builder, dir, false)?;
+            }
+        } else if !trimmed.ends_with('*') {
+            add_glob(builder, &format!("{trimmed}/**"), false)?;
+        }
+    }
+    Ok(())
 }
 
 fn add_glob(builder: &mut GlobSetBuilder, pattern: &str, case_insensitive: bool) -> Result<(), SyncError> {

@@ -973,6 +973,39 @@ fn is_cjk_split_particle(ch: char) -> bool {
     matches!(ch, '的' | '了' | '吗' | '呢' | '吧' | '啊')
 }
 
+/// Returns `true` if `tok` is a pure single-dot ASCII decimal number (e.g. `"0.120"`, `"3.14"`),
+/// which should stay atomic rather than splitting fractional digits into spurious sub-tokens like `"120"`.
+#[inline]
+#[must_use]
+fn is_pure_decimal_number(tok: &str) -> bool {
+    let mut dot_count = 0usize;
+    let mut has_digit = false;
+    for b in tok.bytes() {
+        if b == b'.' {
+            dot_count += 1;
+            if dot_count > 1 {
+                return false;
+            }
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+        } else {
+            return false;
+        }
+    }
+    dot_count == 1 && has_digit
+}
+
+/// Returns `true` if `tok` is a compound ASCII identifier (e.g. `"cr-019"`, `"v_floor"`,
+/// `"jp_new_nisa"`, `"sa-east-1"`, `"credentials.json"`) that emits sub-tokens alongside the full
+/// atomic token during tokenization. Excludes dotfiles (`.env`) and pure decimal numbers (`0.120`).
+#[inline]
+#[must_use]
+pub fn is_compound_identifier(tok: &str) -> bool {
+    let is_dotfile =
+        tok.starts_with('.') && tok.len() >= 2 && tok[1..].chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    !is_dotfile && tok.is_ascii() && tok.contains(['-', '_', '.']) && !is_pure_decimal_number(tok)
+}
+
 /// Tokenizes normalized bilingual EN + CJK text preserving term frequency duplicates for BM25 indexing.
 #[must_use]
 pub fn tokenize_bilingual_with_dups(normalized: &str) -> Vec<String> {
@@ -995,8 +1028,11 @@ pub fn tokenize_bilingual_with_dups(normalized: &str) -> Vec<String> {
         };
         if cleaned.len() >= 2 && !is_stopword(cleaned) {
             out.push(cleaned.to_owned());
-            // Emit sub-tokens for compound hyphenated/underscored/dotted identifiers (e.g. `lrc-lc` -> `lrc`, `lc`).
-            if !is_dotfile && cleaned.contains(['-', '_', '.']) {
+            // Emit sub-tokens for compound hyphenated/underscored/dotted identifiers
+            // (e.g. `lrc-lc` -> `lrc`, `lc`; `cr-019` -> `cr`, `019`; `v_floor` -> `floor`;
+            // `jp_new_nisa` -> `jp`, `new`, `nisa`), while keeping pure decimal numbers
+            // (e.g. `0.120`) atomic so fractional digits never emit noisy sub-tokens (`120`).
+            if is_compound_identifier(cleaned) {
                 for part in cleaned.split(['-', '_', '.']) {
                     if part.len() >= 2 && part != cleaned && !is_stopword(part) {
                         out.push(part.to_owned());
@@ -1110,6 +1146,26 @@ mod tests {
         assert!(t6.contains(&"中文".to_string()));
         assert!(t6.contains(&"有效".to_string()));
         assert!(t6.contains(&"参与".to_string()));
+    }
+
+    #[test]
+    fn preserves_atomic_identifiers_alongside_subtokens_and_keeps_decimals_atomic() {
+        let cr = tokenize_bilingual(&normalize_t2s("CR-019"));
+        assert_eq!(cr, vec!["cr-019", "cr", "019"]);
+        assert!(is_compound_identifier("cr-019"));
+
+        let vfloor = tokenize_bilingual(&normalize_t2s("V_floor = 0.120"));
+        assert_eq!(vfloor, vec!["v_floor", "floor", "0.120"]);
+        assert!(is_compound_identifier("v_floor"));
+        assert!(!is_compound_identifier("0.120"));
+        assert!(!vfloor.contains(&"120".to_string()));
+
+        let nisa = tokenize_bilingual(&normalize_t2s("jp_new_nisa"));
+        assert_eq!(nisa, vec!["jp_new_nisa", "jp", "new", "nisa"]);
+        assert!(is_compound_identifier("jp_new_nisa"));
+
+        assert!(!is_compound_identifier(".env"));
+        assert!(!is_compound_identifier("plain"));
     }
 
     #[test]

@@ -16,8 +16,8 @@ pub use parser::{
     parse_markdown,
 };
 pub use text::{
-    is_cjk, is_cjk_stop_char, is_stopword, normalize_t2s, strip_cjk_question_boilerplate, token_matches_line,
-    tokenize_bilingual, tokenize_bilingual_with_dups, tokenize_line_set,
+    is_cjk, is_cjk_stop_char, is_compound_identifier, is_stopword, normalize_t2s, strip_cjk_question_boilerplate,
+    token_matches_line, tokenize_bilingual, tokenize_bilingual_with_dups, tokenize_line_set,
 };
 pub use vault_map::{VaultMapEntry, build_vault_map};
 

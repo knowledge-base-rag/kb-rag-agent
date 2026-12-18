@@ -1427,6 +1427,7 @@ fn validate_mcp_path_prefix(
 
     let status = index.mcp_status();
     let roots = index.canonical_roots();
+    let extra_excludes = index.extra_exclude_globs();
 
     let check_rules = |rules: &IgnoreRules, local_path: &str| -> Result<(), (&'static str, String)> {
         if rules.is_credential_file(local_path) {
@@ -1444,13 +1445,22 @@ fn validate_mcp_path_prefix(
         Ok(())
     };
 
+    let fallback_rules = || -> Result<IgnoreRules, (&'static str, String)> {
+        if extra_excludes.is_empty() {
+            Ok(default_ignore_rules().clone())
+        } else {
+            IgnoreRules::from_ignore_content_with_extra("", &extra_excludes)
+                .map_err(|err| ("ignore_rules_error", format!("invalid vault ignore rules: {err}")))
+        }
+    };
+
     let check_mount_root = |root: &Path, local_path: &str| -> Result<(), (&'static str, String)> {
-        let rules = match IgnoreRules::from_vault_root(root) {
+        let rules = match IgnoreRules::from_vault_root_with_extra(root, &extra_excludes) {
             Ok(r) => r,
             Err(kb_sync::SyncError::IgnoreRule(msg)) => {
                 return Err(("ignore_rules_error", format!("invalid vault ignore rules: {msg}")));
             }
-            Err(_) => default_ignore_rules().clone(),
+            Err(_) => fallback_rules()?,
         };
         check_rules(&rules, local_path)
     };
@@ -1470,16 +1480,16 @@ fn validate_mcp_path_prefix(
                 if let Some(root) = roots.get(mount_idx) {
                     check_mount_root(root, inner)?;
                 } else {
-                    check_rules(default_ignore_rules(), inner)?;
+                    check_rules(&fallback_rules()?, inner)?;
                 }
             }
         } else {
-            check_rules(default_ignore_rules(), &norm)?;
+            check_rules(&fallback_rules()?, &norm)?;
         }
     } else if let Some(root) = roots.first() {
         check_mount_root(root, &norm)?;
     } else {
-        check_rules(default_ignore_rules(), &norm)?;
+        check_rules(&fallback_rules()?, &norm)?;
     }
 
     let dir_prefix = format!("{norm}/");

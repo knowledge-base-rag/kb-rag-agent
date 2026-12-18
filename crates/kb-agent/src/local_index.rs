@@ -20,8 +20,8 @@ use kb_sync::tunnel::{
 };
 use kb_vault::{
     ExtractedLink, GrepFileRef, GrepOptions, HeadingSpan, LinkKind, LinkResolver, ParsedNote, VaultMapEntry,
-    build_vault_map, grep_text_refs, parse_markdown, strip_cjk_question_boilerplate, token_matches_line,
-    tokenize_bilingual_with_dups, tokenize_line_set,
+    build_vault_map, grep_text_refs, is_compound_identifier, parse_markdown, strip_cjk_question_boilerplate,
+    token_matches_line, tokenize_bilingual_with_dups, tokenize_line_set,
 };
 pub use kb_vault::{normalize_t2s, tokenize_bilingual};
 use serde::Serialize;
@@ -60,7 +60,7 @@ use crate::scanner::{
 };
 
 const BM25_K1: f64 = 0.9;
-const BM25_B: f64 = 0.75;
+const BM25_B: f64 = 0.55;
 const MAX_SNIPPET_CHARS: usize = 160;
 const MAX_CONTEXT_NEIGHBOR_CHARS: usize = 90;
 const MAX_WINDOW_LINES: usize = 5;
@@ -330,8 +330,9 @@ struct ResolvedLink {
 #[derive(Debug, Default)]
 struct Bm25Index {
     doc_count: usize,
-    total_doc_len: f64,
-    avg_doc_len: f64,
+    /// Robust median-based reference document length (harmonic midpoint for even `doc_count`)
+    /// so outlier 400KB+ transcripts do not inflate length normalization for concise notes.
+    ref_doc_len: f64,
     /// Indexed by note slot (`doc_idx`). Vacant slots hold `0.0`.
     doc_lens: Vec<f64>,
     /// token -> Vec<(note_slot, weighted_tf)>
@@ -339,6 +340,39 @@ struct Bm25Index {
     /// Term weights are exact half-integers (`4.0, 2.0, 2.5, 3.5, 1.0`), so `f32` preserves exact
     /// sums up to `8,388,608` while halving posting-list memory compared to `(usize, f64)`.
     postings: HashMap<String, Vec<(u32, f32)>>,
+}
+
+/// Minimum normalized length ratio (`dl / ref_doc_len`) applied in BM25 so tiny stub/template
+/// notes cannot unfairly outrank substantive documents with higher term frequency, while
+/// preserving full length-normalization pressure on giant 400KB+ transcripts.
+const BM25_MIN_LEN_RATIO: f64 = 0.75;
+
+fn compute_ref_doc_len(doc_lens: &[f64]) -> f64 {
+    let mut live: Vec<f64> = doc_lens.iter().copied().filter(|&len| len > 0.0).collect();
+    let n = live.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return live[0].max(1.0);
+    }
+    let mid = n / 2;
+    let (_, hi_ref, _) = live.select_nth_unstable_by(mid, f64::total_cmp);
+    let hi = *hi_ref;
+    let ref_len = if n % 2 == 1 {
+        hi
+    } else {
+        let lo = live[..mid].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        // Harmonic mean of the two middle elements prevents a 50/50 split with a 400KB+
+        // transcript from dragging the reference length up by 100x while staying close to
+        // the arithmetic midpoint for similar-length notes.
+        if lo > 0.0 && hi > 0.0 {
+            (2.0 * lo * hi) / (lo + hi)
+        } else {
+            0.5 * (lo + hi)
+        }
+    };
+    ref_len.max(1.0)
 }
 
 fn compute_note_terms(note: &IndexedNote) -> (f64, HashMap<String, f32>) {
@@ -484,7 +518,6 @@ impl Bm25Index {
         let mut doc_count = 0usize;
         let mut doc_lens = vec![0.0_f64; notes.len()];
         let mut postings: HashMap<String, Vec<(u32, f32)>> = HashMap::new();
-        let mut total_doc_len = 0.0_f64;
 
         for (doc_idx, slot) in notes.iter().enumerate() {
             let Some(note) = slot.as_ref() else {
@@ -492,7 +525,6 @@ impl Bm25Index {
             };
             let (effective_len, tf_map) = compute_note_terms(note);
             doc_lens[doc_idx] = effective_len;
-            total_doc_len += effective_len;
             doc_count += 1;
 
             let doc_id = doc_idx as u32;
@@ -510,11 +542,10 @@ impl Bm25Index {
         }
         postings.shrink_to_fit();
 
-        let avg_doc_len = (total_doc_len / doc_count as f64).max(1.0);
+        let ref_doc_len = compute_ref_doc_len(&doc_lens);
         Self {
             doc_count,
-            total_doc_len,
-            avg_doc_len,
+            ref_doc_len,
             doc_lens,
             postings,
         }
@@ -546,13 +577,8 @@ impl Bm25Index {
         }
 
         self.doc_lens[doc_idx] = 0.0;
-        self.total_doc_len = (self.total_doc_len - stored_len).max(0.0);
         self.doc_count = self.doc_count.saturating_sub(1);
-        self.avg_doc_len = if self.doc_count == 0 {
-            0.0
-        } else {
-            (self.total_doc_len / self.doc_count as f64).max(1.0)
-        };
+        self.ref_doc_len = compute_ref_doc_len(&self.doc_lens);
     }
 
     fn add_doc(&mut self, doc_idx: usize, note: &IndexedNote) {
@@ -561,9 +587,8 @@ impl Bm25Index {
             self.doc_lens.resize(doc_idx + 1, 0.0);
         }
         self.doc_lens[doc_idx] = effective_len;
-        self.total_doc_len += effective_len;
         self.doc_count += 1;
-        self.avg_doc_len = (self.total_doc_len / self.doc_count as f64).max(1.0);
+        self.ref_doc_len = compute_ref_doc_len(&self.doc_lens);
 
         let doc_id = doc_idx as u32;
         for (tok, tf) in tf_map {
@@ -575,19 +600,25 @@ impl Bm25Index {
         self.postings.get(tok).is_some_and(|p| !p.is_empty())
     }
 
-    fn score_query_weighted(&self, weighted_tokens: &[(String, f64)]) -> (Vec<(f64, f64)>, f64) {
+    /// Returns `(per_doc_scores, total_query_idf)` where each entry is `(bm25_score, matched_idf, matched_primary)`.
+    /// `matched_primary` is `true` iff at least one primary query token (`weight >= 0.99`) matched the document,
+    /// preventing redundant sub-tokens of an already-indexed atomic identifier (e.g. `cr`/`019` from `CR-019`)
+    /// from OR-flooding unrelated notes.
+    fn score_query_weighted(&self, weighted_tokens: &[(String, f64)]) -> (Vec<(f64, f64, bool)>, f64) {
         if self.doc_count == 0 || weighted_tokens.is_empty() {
             return (Vec::new(), 0.0);
         }
 
-        let mut scores = vec![(0.0_f64, 0.0_f64); self.doc_lens.len()];
+        let mut scores = vec![(0.0_f64, 0.0_f64, false); self.doc_lens.len()];
         let mut total_query_idf = 0.0_f64;
         let n = self.doc_count as f64;
+        let ref_doc_len = self.ref_doc_len.max(1.0);
         for (tok, q_weight) in weighted_tokens {
             let weight = *q_weight;
             if weight <= 0.0 {
                 continue;
             }
+            let is_primary = weight >= 0.99;
             let Some(posting_list) = self.postings.get(tok) else {
                 // Count unmatched query tokens in the coverage denominator so missing rare terms
                 // still lower IDF coverage for partial matches.
@@ -604,11 +635,15 @@ impl Bm25Index {
                 let doc_idx = doc_idx_u32 as usize;
                 let tf = f64::from(tf_f32);
                 let dl = self.doc_lens[doc_idx];
-                let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / self.avg_doc_len));
+                let len_ratio = (dl / ref_doc_len).max(BM25_MIN_LEN_RATIO);
+                let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * len_ratio);
                 let term_score = weighted_idf * ((tf * (BM25_K1 + 1.0)) / denom);
                 let entry = &mut scores[doc_idx];
                 entry.0 += term_score;
                 entry.1 += weighted_idf;
+                if is_primary {
+                    entry.2 = true;
+                }
             }
         }
 
@@ -1140,6 +1175,7 @@ pub struct LocalVaultIndex {
     vector_index: VectorIndex,
     ingest_mode: IngestMode,
     ingest_cache_dir: Option<PathBuf>,
+    extra_exclude_globs: Vec<String>,
     ingest_extraction_warnings: BTreeMap<String, String>,
     as_of_no_mtime_fallback: bool,
 }
@@ -1240,6 +1276,19 @@ impl LocalVaultIndex {
         ingest_mode: IngestMode,
         ingest_cache_dir: Option<PathBuf>,
     ) -> Result<Self, ScanError> {
+        Self::load_mounts_with_options(mounts, previously_loaded, ingest_mode, ingest_cache_dir, Vec::new())
+    }
+
+    /// Scan and build a fresh in-memory index with explicit [`IngestMode`], optional local
+    /// BLAKE3 ingest cache directory, and repeatable CLI/runtime `--exclude-glob` patterns
+    /// (evaluated in-memory without writing `.kb-rag-ignore` inside mounted folders).
+    pub fn load_mounts_with_options(
+        mounts: &[VaultMount],
+        previously_loaded: bool,
+        ingest_mode: IngestMode,
+        ingest_cache_dir: Option<PathBuf>,
+        extra_exclude_globs: Vec<String>,
+    ) -> Result<Self, ScanError> {
         let validated = validate_mount_names(mounts).map_err(|err| ScanError::MountUnavailable(err.to_string()))?;
         let resolved_mounts: Vec<ResolvedMount> = validated.iter().map(ResolvedMount::from_configured).collect();
 
@@ -1281,6 +1330,7 @@ impl LocalVaultIndex {
             vector_index: VectorIndex::default(),
             ingest_mode,
             ingest_cache_dir,
+            extra_exclude_globs,
             ingest_extraction_warnings: BTreeMap::new(),
             as_of_no_mtime_fallback: false,
         };
@@ -1298,6 +1348,12 @@ impl LocalVaultIndex {
     #[must_use]
     pub fn as_of_no_mtime_fallback(&self) -> bool {
         self.as_of_no_mtime_fallback
+    }
+
+    /// Runtime `--exclude-glob` patterns active on this index.
+    #[must_use]
+    pub fn extra_exclude_globs(&self) -> &[String] {
+        &self.extra_exclude_globs
     }
 
     fn configured_mounts(&self) -> Vec<VaultMount> {
@@ -1320,6 +1376,7 @@ impl LocalVaultIndex {
             &prev_cache,
             self.ingest_mode,
             self.ingest_cache_dir.as_deref(),
+            &self.extra_exclude_globs,
         );
         drop(prev_cache);
 
@@ -1365,6 +1422,7 @@ impl LocalVaultIndex {
             &prev_cache,
             self.ingest_mode,
             self.ingest_cache_dir.as_deref(),
+            &self.extra_exclude_globs,
         )?;
         drop(prev_cache);
 
@@ -2265,6 +2323,7 @@ impl LocalVaultIndex {
         prev_cache: &HashMap<String, CachedScanMeta>,
         ingest_mode: IngestMode,
         ingest_cache_dir: Option<&Path>,
+        extra_exclude_globs: &[String],
     ) -> Result<ReloadDeltaOutcome, ScanError> {
         let validated_mounts =
             validate_mount_names(configured_mounts).map_err(|err| ScanError::MountUnavailable(err.to_string()))?;
@@ -2293,6 +2352,7 @@ impl LocalVaultIndex {
                 prev_scan_started_at,
                 prev_cache,
                 auto_ingest_binary_docs,
+                extra_exclude_globs,
                 |entry, abs_path, raw_bytes| {
                     if entry.file_kind == FileKind::Markdown {
                         let raw_text = String::from_utf8_lossy(raw_bytes);
@@ -2673,6 +2733,11 @@ impl LocalVaultIndex {
         if let Some((idx, local)) = self.find_mount_for_virtual_path(virtual_norm) {
             return !local.is_empty() && self.mounts[idx].ignore_rules.is_ignored(local);
         }
+        if !self.extra_exclude_globs.is_empty()
+            && let Ok(rules) = IgnoreRules::from_ignore_content_with_extra("", &self.extra_exclude_globs)
+        {
+            return rules.is_ignored(virtual_norm);
+        }
         IgnoreRules::default_rules().is_ignored(virtual_norm)
     }
 
@@ -2962,12 +3027,21 @@ impl LocalVaultIndex {
             stripped_query.as_deref().unwrap_or(&query_norm)
         };
         let weighted_query_tokens = build_weighted_query_tokens(effective_query, &query_tokens, &self.bm25);
+        let primary_query_tokens: Vec<String> = weighted_query_tokens
+            .iter()
+            .filter(|(_, w)| *w >= 0.99)
+            .map(|(tok, _)| tok.clone())
+            .collect();
+        let has_primary_tokens = !primary_query_tokens.is_empty();
+        let literal_needle = collapse_ascii_whitespace(&query_norm);
+        let check_exact_literal = is_phrase_or_literal_query(&literal_needle, &weighted_query_tokens);
         let asks_for_historical = query_asks_for_draft_or_historical(&query_norm);
 
         let (bm25_scores, total_query_idf) = self.bm25.score_query_weighted(&weighted_query_tokens);
-        // `(doc_idx, score, bm25_matched, idf_coverage, note)`
-        type Bm25Candidate<'b> = (usize, f64, bool, f64, &'b IndexedNote);
+        // `(doc_idx, score, bm25_matched, idf_coverage, exact_literal, note)`
+        type Bm25Candidate<'b> = (usize, f64, bool, f64, ExactLiteralMatch, &'b IndexedNote);
         let mut bm25_candidates: Vec<Bm25Candidate<'_>> = Vec::new();
+        let mut literal_scratch = String::new();
 
         for (doc_idx, slot) in self.notes.iter().enumerate() {
             let Some(note) = slot.as_ref() else {
@@ -2981,8 +3055,9 @@ impl LocalVaultIndex {
             let mut matched_idf = 0.0_f64;
             let mut bm25_matched = false;
 
-            if let Some(&(bm25_val, m_idf)) = bm25_scores.get(doc_idx)
+            if let Some(&(bm25_val, m_idf, matched_primary)) = bm25_scores.get(doc_idx)
                 && m_idf > 0.0
+                && (!has_primary_tokens || matched_primary)
             {
                 score += bm25_val;
                 matched_idf = m_idf;
@@ -2991,7 +3066,9 @@ impl LocalVaultIndex {
 
             if note.title_norm == query_norm {
                 score += 12.0;
-            } else if note.title_norm.contains(&query_norm) || note.rel_path_norm.contains(&query_norm) {
+            } else if contains_literal_with_boundaries(&note.title_norm, &literal_needle)
+                || contains_literal_with_boundaries(&note.rel_path_norm, &literal_needle)
+            {
                 score += 6.0;
             } else if note.aliases_norm.iter().any(|a| a == &query_norm) {
                 score += 10.0;
@@ -3010,10 +3087,24 @@ impl LocalVaultIndex {
                 if total_query_idf > 0.0 {
                     score *= 0.40 + 0.95 * coverage * coverage;
                 }
+                let exact_literal = if check_exact_literal {
+                    note_exact_literal_match(note, &literal_needle, &mut literal_scratch)
+                } else {
+                    ExactLiteralMatch::None
+                };
+                match exact_literal {
+                    ExactLiteralMatch::Plain => {
+                        score = score * 1.5 + (3.0 * total_query_idf).max(12.0);
+                    }
+                    ExactLiteralMatch::CodeFence => {
+                        score = score * 1.25 + (2.2 * total_query_idf).max(9.0);
+                    }
+                    ExactLiteralMatch::None => {}
+                }
                 if !asks_for_historical {
                     score *= effective_status_multiplier(note, as_of_cutoff);
                 }
-                bm25_candidates.push((doc_idx, score, bm25_matched, coverage, note));
+                bm25_candidates.push((doc_idx, score, bm25_matched, coverage, exact_literal, note));
             }
         }
 
@@ -3091,8 +3182,15 @@ impl LocalVaultIndex {
             }
         }
 
-        // `(score, bm25_matched, bm25_coverage, semantic_match, note)`
-        type FinalCandidate<'b> = (f64, bool, f64, Option<SemanticChunkMatch>, &'b IndexedNote);
+        // `(score, bm25_matched, bm25_coverage, exact_literal, semantic_match, note)`
+        type FinalCandidate<'b> = (
+            f64,
+            bool,
+            f64,
+            ExactLiteralMatch,
+            Option<SemanticChunkMatch>,
+            &'b IndexedNote,
+        );
         let mut engine = "local_bm25_t2s";
         let mut scored: Vec<FinalCandidate<'_>> = Vec::new();
 
@@ -3101,16 +3199,27 @@ impl LocalVaultIndex {
             bm25_candidates.sort_by(|a, b| {
                 b.1.partial_cmp(&a.1)
                     .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.4.rel_path.cmp(&b.4.rel_path))
+                    .then_with(|| a.5.rel_path.cmp(&b.5.rel_path))
             });
 
             // Reciprocal Rank Fusion (`1 / (k + rank)`) across BM25 and pre-filtered dense semantic ranks.
-            let mut fused: HashMap<usize, (f64, bool, f64, Option<SemanticChunkMatch>)> =
+            let mut fused: HashMap<usize, (f64, bool, f64, ExactLiteralMatch, Option<SemanticChunkMatch>)> =
                 HashMap::with_capacity(bm25_candidates.len() + semantic_candidates.len());
 
-            for (rank0, &(doc_idx, _bm25_score, bm25_matched, coverage, _note)) in bm25_candidates.iter().enumerate() {
-                let contrib = RRF_SCORE_SCALE / (RRF_K + (rank0 + 1) as f64);
-                fused.insert(doc_idx, (contrib, bm25_matched, coverage, None));
+            for (rank0, &(doc_idx, _bm25_score, bm25_matched, coverage, exact_literal, _note)) in
+                bm25_candidates.iter().enumerate()
+            {
+                let mut contrib = RRF_SCORE_SCALE / (RRF_K + (rank0 + 1) as f64);
+                match exact_literal {
+                    ExactLiteralMatch::Plain => {
+                        contrib += 0.35 * RRF_SCORE_SCALE / (RRF_K + 1.0);
+                    }
+                    ExactLiteralMatch::CodeFence => {
+                        contrib += 0.20 * RRF_SCORE_SCALE / (RRF_K + 1.0);
+                    }
+                    ExactLiteralMatch::None => {}
+                }
+                fused.insert(doc_idx, (contrib, bm25_matched, coverage, exact_literal, None));
             }
 
             for (rank0, (doc_idx, sem_match)) in semantic_candidates.into_iter().enumerate() {
@@ -3119,25 +3228,29 @@ impl LocalVaultIndex {
                     .entry(doc_idx)
                     .and_modify(|entry| {
                         entry.0 += contrib;
-                        entry.3 = Some(sem_match.clone());
+                        entry.4 = Some(sem_match.clone());
                     })
-                    .or_insert((contrib, false, 0.0, Some(sem_match)));
+                    .or_insert((contrib, false, 0.0, ExactLiteralMatch::None, Some(sem_match)));
             }
 
             scored = fused
                 .into_iter()
-                .filter_map(|(doc_idx, (mut rrf_score, bm25_matched, coverage, sem_match))| {
-                    let note = self.notes.get(doc_idx).and_then(Option::as_ref)?;
-                    if !asks_for_historical {
-                        rrf_score *= effective_status_multiplier(note, as_of_cutoff);
-                    }
-                    Some((rrf_score, bm25_matched, coverage, sem_match, note))
-                })
+                .filter_map(
+                    |(doc_idx, (mut rrf_score, bm25_matched, coverage, exact_literal, sem_match))| {
+                        let note = self.notes.get(doc_idx).and_then(Option::as_ref)?;
+                        if !asks_for_historical {
+                            rrf_score *= effective_status_multiplier(note, as_of_cutoff);
+                        }
+                        Some((rrf_score, bm25_matched, coverage, exact_literal, sem_match, note))
+                    },
+                )
                 .collect();
         } else if !bm25_candidates.is_empty() {
             scored = bm25_candidates
                 .into_iter()
-                .map(|(_, score, bm25_matched, coverage, note)| (score, bm25_matched, coverage, None, note))
+                .map(|(_, score, bm25_matched, coverage, exact_literal, note)| {
+                    (score, bm25_matched, coverage, exact_literal, None, note)
+                })
                 .collect();
         } else {
             // Substring fallback when query is punctuation-heavy or very short.
@@ -3153,7 +3266,7 @@ impl LocalVaultIndex {
                     if !asks_for_historical {
                         score *= effective_status_multiplier(note, as_of_cutoff);
                     }
-                    scored.push((score, false, 0.0, None, note));
+                    scored.push((score, false, 0.0, ExactLiteralMatch::None, None, note));
                 }
             }
         }
@@ -3161,7 +3274,7 @@ impl LocalVaultIndex {
         let cmp = |a: &FinalCandidate<'_>, b: &FinalCandidate<'_>| {
             b.0.partial_cmp(&a.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.4.rel_path.cmp(&b.4.rel_path))
+                .then_with(|| a.5.rel_path.cmp(&b.5.rel_path))
         };
 
         let total_matches = scored.len();
@@ -3181,7 +3294,7 @@ impl LocalVaultIndex {
         // Compute contextual snippet windows only for the top `limit` hits to avoid full-file scans on discarded matches.
         let hits: Vec<ScoredRankedNote<'_>> = scored
             .into_iter()
-            .map(|(score, bm25_matched, bm25_coverage, sem_match, note)| {
+            .map(|(score, bm25_matched, bm25_coverage, exact_literal, sem_match, note)| {
                 let lexical_window = best_matching_window(
                     &note.content,
                     note.frontmatter_end_line as usize,
@@ -3229,6 +3342,7 @@ impl LocalVaultIndex {
                 ScoredRankedNote {
                     score,
                     bm25_matched,
+                    exact_literal,
                     semantic_chunk_matched,
                     semantic_score,
                     note,
@@ -3240,10 +3354,16 @@ impl LocalVaultIndex {
             })
             .collect();
 
+        let match_tokens = if primary_query_tokens.is_empty() {
+            query_tokens.clone()
+        } else {
+            primary_query_tokens
+        };
+
         SearchRanking {
             engine,
             query_norm,
-            query_tokens,
+            primary_query_tokens: match_tokens,
             asks_for_historical,
             total_matches,
             truncated,
@@ -3404,6 +3524,7 @@ impl LocalVaultIndex {
         let mut ppr_seeds: Vec<(&IndexedNote, f64)> = Vec::new();
         let mut exclude_paths: HashSet<&str> = HashSet::new();
 
+        let literal_needle = collapse_ascii_whitespace(&ranking.query_norm);
         for (idx, ranked) in ranking.hits.into_iter().enumerate() {
             let note = ranked.note;
             let matched_headings: Vec<String> = note
@@ -3411,32 +3532,42 @@ impl LocalVaultIndex {
                 .iter()
                 .filter(|h| {
                     let h_norm = normalize_t2s(&h.text);
-                    h_norm.contains(&ranking.query_norm)
-                        || ranking.query_tokens.iter().any(|t| h_norm.contains(t.as_str()))
+                    let h_tokens = tokenize_line_set(&h_norm);
+                    contains_literal_with_boundaries(&h_norm, &literal_needle)
+                        || ranking
+                            .primary_query_tokens
+                            .iter()
+                            .any(|t| token_matches_line(t, &h_norm, &h_tokens))
                 })
                 .take(5)
                 .map(|h| h.text.clone())
                 .collect();
 
+            let title_tokens = tokenize_line_set(&note.title_norm);
             let mut match_reasons: Vec<String> = Vec::new();
             if note.title_norm == ranking.query_norm {
                 match_reasons.push("title_exact".to_owned());
-            } else if note.title_norm.contains(&ranking.query_norm)
+            } else if contains_literal_with_boundaries(&note.title_norm, &literal_needle)
                 || ranking
-                    .query_tokens
+                    .primary_query_tokens
                     .iter()
-                    .any(|t| note.title_norm.contains(t.as_str()))
+                    .any(|t| token_matches_line(t, &note.title_norm, &title_tokens))
             {
                 match_reasons.push("title_match".to_owned());
             }
-            if note
-                .aliases_norm
-                .iter()
-                .any(|a| a == &ranking.query_norm || ranking.query_tokens.iter().any(|t| a.contains(t.as_str())))
-            {
+            if note.aliases_norm.iter().any(|a| {
+                if a == &ranking.query_norm || contains_literal_with_boundaries(a, &literal_needle) {
+                    return true;
+                }
+                let a_tokens = tokenize_line_set(a);
+                ranking
+                    .primary_query_tokens
+                    .iter()
+                    .any(|t| token_matches_line(t, a, &a_tokens))
+            }) {
                 match_reasons.push("alias_match".to_owned());
             }
-            if note.rel_path_norm.contains(&ranking.query_norm) {
+            if contains_literal_with_boundaries(&note.rel_path_norm, &literal_needle) {
                 match_reasons.push("path_match".to_owned());
             }
             if !matched_headings.is_empty() {
@@ -3445,11 +3576,20 @@ impl LocalVaultIndex {
             if arg_tag.is_some()
                 || note.tags.iter().any(|tag_val| {
                     let t_norm = normalize_t2s(tag_val);
-                    t_norm.contains(&ranking.query_norm)
-                        || ranking.query_tokens.iter().any(|tok| t_norm.contains(tok.as_str()))
+                    if contains_literal_with_boundaries(&t_norm, &literal_needle) {
+                        return true;
+                    }
+                    let t_tokens = tokenize_line_set(&t_norm);
+                    ranking
+                        .primary_query_tokens
+                        .iter()
+                        .any(|tok| token_matches_line(tok, &t_norm, &t_tokens))
                 })
             {
                 match_reasons.push("tag_match".to_owned());
+            }
+            if ranked.exact_literal != ExactLiteralMatch::None {
+                match_reasons.push("exact_literal".to_owned());
             }
             if ranking.engine == "local_substring_fallback" {
                 match_reasons.push("substring_fallback".to_owned());
@@ -5857,9 +5997,17 @@ pub struct VaultStatusSnapshot {
     pub extraction_warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExactLiteralMatch {
+    None,
+    CodeFence,
+    Plain,
+}
+
 struct ScoredRankedNote<'a> {
     score: f64,
     bm25_matched: bool,
+    exact_literal: ExactLiteralMatch,
     semantic_chunk_matched: bool,
     semantic_score: Option<f32>,
     note: &'a IndexedNote,
@@ -5872,7 +6020,7 @@ struct ScoredRankedNote<'a> {
 struct SearchRanking<'a> {
     engine: &'static str,
     query_norm: String,
-    query_tokens: Vec<String>,
+    primary_query_tokens: Vec<String>,
     asks_for_historical: bool,
     total_matches: usize,
     truncated: bool,
@@ -6002,7 +6150,22 @@ impl SharedVaultIndex {
         ingest_mode: IngestMode,
         ingest_cache_dir: Option<PathBuf>,
     ) -> Result<Self, ScanError> {
-        let index = LocalVaultIndex::load_mounts_with_ingest(mounts, false, ingest_mode, ingest_cache_dir)?;
+        Self::load_mounts_with_options(mounts, ingest_mode, ingest_cache_dir, Vec::new())
+    }
+
+    pub fn load_mounts_with_options(
+        mounts: &[VaultMount],
+        ingest_mode: IngestMode,
+        ingest_cache_dir: Option<PathBuf>,
+        extra_exclude_globs: Vec<String>,
+    ) -> Result<Self, ScanError> {
+        let index = LocalVaultIndex::load_mounts_with_options(
+            mounts,
+            false,
+            ingest_mode,
+            ingest_cache_dir,
+            extra_exclude_globs,
+        )?;
         Ok(Self {
             inner: Arc::new(RwLock::new(index)),
             reload_lock: Arc::new(Mutex::new(())),
@@ -6010,6 +6173,12 @@ impl SharedVaultIndex {
             vector_chunk_count: Arc::new(AtomicUsize::new(0)),
             embed_notify: Arc::new(Notify::new()),
         })
+    }
+
+    /// Runtime `--exclude-glob` patterns configured on this shared vault index.
+    pub fn extra_exclude_globs(&self) -> Vec<String> {
+        let guard = self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.extra_exclude_globs().to_vec()
     }
 
     /// Attach or replace the optional client-side [`EmbeddingRuntime`].
@@ -6321,6 +6490,7 @@ impl SharedVaultIndex {
             prev_cache,
             ingest_mode,
             ingest_cache_dir,
+            extra_exclude_globs,
         ) = {
             let guard = self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner());
             (
@@ -6332,6 +6502,7 @@ impl SharedVaultIndex {
                 Arc::clone(&guard.scan_cache),
                 guard.ingest_mode,
                 guard.ingest_cache_dir.clone(),
+                guard.extra_exclude_globs.clone(),
             )
         };
 
@@ -6344,6 +6515,7 @@ impl SharedVaultIndex {
             &prev_cache,
             ingest_mode,
             ingest_cache_dir.as_deref(),
+            &extra_exclude_globs,
         );
         // Drop our read-side Arc reference before acquiring the write lock so `Arc::make_mut`
         // mutates `scan_cache` in place without cloning.
@@ -7071,6 +7243,10 @@ fn best_matching_line_in_lines(
     let mut in_html_comment = false;
     let mut active_fence: Option<(u8, usize)> = None;
 
+    let literal_needle = collapse_ascii_whitespace(query_norm);
+    let total_token_idf: f64 = token_idfs.iter().sum();
+    let mut norm_collapsed = String::new();
+
     for (idx, line) in all_lines.iter().enumerate() {
         let line_no = idx + 1;
         if line_no <= frontmatter_end_line {
@@ -7118,8 +7294,11 @@ fn best_matching_line_in_lines(
                 score += idf;
             }
         }
-        if !query_norm.is_empty() && norm.contains(query_norm) {
-            score += 3.0;
+        if !literal_needle.is_empty() {
+            collapse_ascii_whitespace_into(&norm, &mut norm_collapsed);
+            if contains_literal_with_boundaries(&norm_collapsed, &literal_needle) {
+                score += (total_token_idf * 2.0).max(6.0);
+            }
         }
         if in_code_fence {
             score *= 0.35;
@@ -7255,10 +7434,191 @@ fn classify_raw_frontmatter_lines(normalized_markdown: &str, frontmatter_end_lin
     }
 }
 
-fn is_compound_identifier(tok: &str) -> bool {
-    let is_dotfile =
-        tok.starts_with('.') && tok.len() >= 2 && tok[1..].chars().next().is_some_and(|c| c.is_ascii_alphabetic());
-    !is_dotfile && tok.is_ascii() && tok.contains(['-', '_', '.'])
+#[inline]
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn collapse_ascii_whitespace_into(input: &str, out: &mut String) {
+    out.clear();
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+}
+
+fn collapse_ascii_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    collapse_ascii_whitespace_into(input, &mut out);
+    out
+}
+
+fn collapse_ascii_ws_lowercase_into(input: &str, out: &mut String) {
+    out.clear();
+    let mut prev_space = true;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(b.to_ascii_lowercase() as char);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+}
+
+/// Returns `true` if `needle` appears in `haystack` with ASCII word-boundary checks at any
+/// edge of `needle` that starts or ends with an ASCII identifier character (`[A-Za-z0-9_]`),
+/// so `"cr-019"` matches `"(cr-019)"` and ``"`cr-019`"`` without false-matching `"cr-0190"` or `"xcr-019"`,
+/// and `"019"` never false-matches `"2019"`.
+fn contains_literal_with_boundaries(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let needle_bytes = needle.as_bytes();
+    let check_left = is_ascii_ident_byte(needle_bytes[0]);
+    let check_right = is_ascii_ident_byte(needle_bytes[needle_bytes.len() - 1]);
+    let hay_bytes = haystack.as_bytes();
+
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = !check_left || pos == 0 || !is_ascii_ident_byte(hay_bytes[pos - 1]);
+        let right_ok = !check_right || end >= hay_bytes.len() || !is_ascii_ident_byte(hay_bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[pos..].chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
+        if start >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `literal_needle` represents a multi-token phrase, expression, or atomic
+/// identifier where verbatim contiguous matches should strictly outrank partial-token matches.
+fn is_phrase_or_literal_query(literal_needle: &str, weighted_tokens: &[(String, f64)]) -> bool {
+    if literal_needle.chars().count() < 3 {
+        return false;
+    }
+    if literal_needle.contains(' ') {
+        return true;
+    }
+    if weighted_tokens.iter().filter(|(_, w)| *w >= 0.99).count() >= 2 {
+        return true;
+    }
+    literal_needle
+        .bytes()
+        .any(|b| matches!(b, b'-' | b'_' | b'=' | b':' | b'/' | b'.'))
+}
+
+fn line_matches_literal(trimmed: &str, literal_needle: &str, scratch: &mut String) -> bool {
+    if literal_needle.is_ascii() && trimmed.is_ascii() {
+        if trimmed.len() < literal_needle.len() {
+            return false;
+        }
+        collapse_ascii_ws_lowercase_into(trimmed, scratch);
+        contains_literal_with_boundaries(scratch, literal_needle)
+    } else {
+        let norm = normalize_t2s(trimmed);
+        collapse_ascii_whitespace_into(&norm, scratch);
+        contains_literal_with_boundaries(scratch, literal_needle)
+    }
+}
+
+/// Checks whether `note` contains `literal_needle` verbatim (case/T2S-normalized, ASCII-whitespace-collapsed,
+/// with ASCII identifier boundary checks) in its title, aliases, or searchable body (excluding YAML frontmatter,
+/// HTML comments, and non-factual ingest stubs).
+fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &mut String) -> ExactLiteralMatch {
+    if literal_needle.is_empty() {
+        return ExactLiteralMatch::None;
+    }
+
+    collapse_ascii_whitespace_into(&note.title_norm, scratch);
+    if contains_literal_with_boundaries(scratch, literal_needle) {
+        return ExactLiteralMatch::Plain;
+    }
+    for alias_norm in &note.aliases_norm {
+        collapse_ascii_whitespace_into(alias_norm, scratch);
+        if contains_literal_with_boundaries(scratch, literal_needle) {
+            return ExactLiteralMatch::Plain;
+        }
+    }
+
+    let mut found_in_fence = false;
+    let mut in_html_comment = false;
+    let mut active_fence: Option<(u8, usize)> = None;
+
+    for line in note.body_for_search().lines() {
+        if is_non_factual_ingest_line(line) {
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some((f_char, f_len)) = active_fence {
+            if let Some((c, len, is_only_fence)) = parse_fence_run(trimmed)
+                && c == f_char
+                && len >= f_len
+                && is_only_fence
+            {
+                active_fence = None;
+                continue;
+            }
+        } else if let Some((c, len, _)) = parse_fence_run(trimmed) {
+            active_fence = Some((c, len));
+            continue;
+        }
+
+        let in_code_fence = active_fence.is_some();
+        if !in_code_fence {
+            if in_html_comment {
+                if trimmed.contains("-->") {
+                    in_html_comment = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("<!--") {
+                if !trimmed.contains("-->") {
+                    in_html_comment = true;
+                }
+                continue;
+            }
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if line_matches_literal(trimmed, literal_needle, scratch) {
+            if !in_code_fence {
+                return ExactLiteralMatch::Plain;
+            }
+            found_in_fence = true;
+        }
+    }
+
+    if found_in_fence {
+        ExactLiteralMatch::CodeFence
+    } else {
+        ExactLiteralMatch::None
+    }
 }
 
 /// Assigns full weight (`1.0`) to primary query tokens and reduced weight (`0.2`) to sub-parts
@@ -11065,5 +11425,419 @@ Actual visible finding on line 5.
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn search_notes_exact_atomic_identifier_cr_019_precision_avoids_subpart_and_2019_flood() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb-agent-atomic-id-precision-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("_templates")).expect("create templates");
+        std::fs::create_dir_all(dir.join("research")).expect("create research");
+        std::fs::write(dir.join(".kb-rag-vault"), "test\n").expect("write sentinel");
+
+        // Exactly 2 notes contain CR-019.
+        std::fs::write(
+            dir.join("research/CLOSED_ROUTES.md"),
+            "---\ntitle: Closed Routes\nstatus: active\n---\n# Closed Routes\n\n## 2019 Context\nHistorical baseline.\n\n## CR-019\nCR-019 closed the levered FX carry route after backtest failure.\n",
+        )
+        .expect("write closed routes");
+        std::fs::write(
+            dir.join("research/CONSTRAINTS.md"),
+            "---\ntitle: Portfolio Constraints\nstatus: active\n---\n# Portfolio Constraints\n\nEnforce CR-019 and jp_new_nisa eligibility rules on all sleeves.\n",
+        )
+        .expect("write constraints");
+
+        // 12 unrelated notes containing CR-001..CR-012, '2019' headings, 'CR-XXX' template, and 'new'/'nisa'/'floor'.
+        for i in 1..=10 {
+            std::fs::write(
+                dir.join(format!("research/note-{i:02}.md")),
+                format!(
+                    "---\ntitle: Review {i:02}\nstatus: active\n---\n# Review {i:02}\n\n## 2019 Annual Review\nSee CR-{i:03} for unrelated credit analysis and new floor pricing.\n"
+                ),
+            )
+            .expect("write decoy");
+        }
+        std::fs::write(
+            dir.join("_templates/analyst-memo.md"),
+            "---\ntitle: Analyst Memo Template\n---\n# Template\n\nReference: CR-XXX\n",
+        )
+        .expect("write template");
+        std::fs::write(
+            dir.join("research/nisa-overview.md"),
+            "---\ntitle: NISA Overview\nstatus: active\n---\n# NISA Overview\n\nJapan launched new NISA tax-free investment accounts.\n",
+        )
+        .expect("write nisa overview");
+
+        let index = LocalVaultIndex::load(&dir, false).expect("load index");
+
+        // 1. Querying CR-019 returns ONLY the 2 notes containing CR-019 (zero OR-flood from CR-001..CR-010/CR-XXX).
+        let mcp_cr = index
+            .mcp_search("CR-019", None, None, Some(20))
+            .expect("mcp search CR-019");
+        assert_eq!(
+            mcp_cr.total_matches,
+            2,
+            "CR-019 must match only the 2 verbatim notes, got: {:?}",
+            mcp_cr.hits.iter().map(|h| &h.file_path).collect::<Vec<_>>()
+        );
+        let cr_paths: HashSet<&str> = mcp_cr.hits.iter().map(|h| h.file_path.as_str()).collect();
+        assert!(cr_paths.contains("research/CLOSED_ROUTES.md"));
+        assert!(cr_paths.contains("research/CONSTRAINTS.md"));
+
+        // Heading "2019 Context" must NOT falsely match "019" sub-token.
+        let closed_hit = mcp_cr
+            .hits
+            .iter()
+            .find(|h| h.file_path == "research/CLOSED_ROUTES.md")
+            .expect("CLOSED_ROUTES hit");
+        assert!(
+            !closed_hit.matched_headings.iter().any(|h| h.contains("2019")),
+            "'2019' heading must not false-match CR-019: {:?}",
+            closed_hit.matched_headings
+        );
+        assert!(
+            closed_hit.matched_headings.iter().any(|h| h.contains("CR-019")),
+            "expected CR-019 heading match: {:?}",
+            closed_hit.matched_headings
+        );
+
+        // Tunnel SearchNotes shares the exact same precision.
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "CR-019".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
+            strict_as_of: false,
+            limit: Some(20),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert_eq!(res.hit_count, 2, "got:\n{}", res.text_for_llm);
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // 2. Querying jp_new_nisa matches ONLY CONSTRAINTS.md (not nisa-overview.md with separate 'new'+'nisa').
+        let mcp_nisa_id = index
+            .mcp_search("jp_new_nisa", None, None, Some(10))
+            .expect("mcp search jp_new_nisa");
+        assert_eq!(mcp_nisa_id.total_matches, 1);
+        assert_eq!(mcp_nisa_id.hits[0].file_path, "research/CONSTRAINTS.md");
+
+        // 3. Sub-tokens remain indexed: querying bare "nisa" still recalls BOTH nisa-overview.md and CONSTRAINTS.md.
+        let mcp_nisa_sub = index.mcp_search("nisa", None, None, Some(10)).expect("mcp search nisa");
+        let nisa_paths: HashSet<&str> = mcp_nisa_sub.hits.iter().map(|h| h.file_path.as_str()).collect();
+        assert!(nisa_paths.contains("research/CONSTRAINTS.md"));
+        assert!(nisa_paths.contains("research/nisa-overview.md"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_notes_exact_literal_boost_ranks_v_floor_equation_above_partial_and_scattered() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb-agent-exact-literal-boost-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("notes")).expect("create notes");
+        std::fs::write(dir.join(".kb-rag-vault"), "test\n").expect("write sentinel");
+
+        // Short high-TF partial decoy: mentions V_floor in title, heading, and body 8x, NEVER 0.120.
+        std::fs::write(
+            dir.join("notes/vfloor-only.md"),
+            "---\ntitle: V_floor Methodology\nstatus: active\n---\n# V_floor Methodology\n\n## V_floor Calibration\nV_floor sets downside sizing. V_floor V_floor V_floor V_floor V_floor.\n",
+        )
+        .expect("write vfloor-only");
+
+        // Scattered non-verbatim decoy: has both V_floor and 0.120 on unrelated lines.
+        let spacer = "Neutral commentary line on portfolio construction and risk parity.\n".repeat(25);
+        std::fs::write(
+            dir.join("notes/scattered.md"),
+            format!(
+                "---\ntitle: Scattered Params\nstatus: active\n---\n# Scattered Params\n\nWe review V_floor = 0.080 in section one.\n{spacer}\nDividend yield floor was 0.120 in historical sample.\n"
+            ),
+        )
+        .expect("write scattered");
+
+        // HTML comment decoy: V_floor in plain body, verbatim equation hidden inside HTML comment.
+        std::fs::write(
+            dir.join("notes/comment-decoy.md"),
+            "---\ntitle: Comment Decoy\nstatus: active\n---\n# Comment Decoy\n\nV_floor is discussed here.\n<!-- V_floor = 0.120 -->\n",
+        )
+        .expect("write comment decoy");
+
+        // Code-fence verbatim match.
+        std::fs::write(
+            dir.join("notes/fenced-verbatim.md"),
+            "---\ntitle: Fenced Config\nstatus: active\n---\n# Fenced Config\n\n```python\nV_floor = 0.120\n```\n",
+        )
+        .expect("write fenced verbatim");
+
+        // 3 longer notes containing verbatim `V_floor = 0.120` in plain body (including extra spaces and inline backticks).
+        let long_prose = "Detailed macroeconomic background and multi-regime sensitivity analysis.\n".repeat(40);
+        std::fs::write(
+            dir.join("notes/model-a.md"),
+            format!(
+                "---\ntitle: Regime Model A\n---\n# Regime Model A\n\n{long_prose}\nPrimary threshold: `V_floor = 0.120` for defensive drawdown control.\n"
+            ),
+        )
+        .expect("write model-a");
+        std::fs::write(
+            dir.join("notes/model-b.md"),
+            format!(
+                "---\ntitle: Regime Model B\n---\n# Regime Model B\n\n{long_prose}\n| Parameter | Value |\n| --- | --- |\n| Floor | V_floor  =  0.120 |\n"
+            ),
+        )
+        .expect("write model-b");
+        std::fs::write(
+            dir.join("notes/model-c.md"),
+            format!(
+                "---\ntitle: Regime Model C\n---\n# Regime Model C\n\n{long_prose}\nWe enforce V_floor = 0.120 across all equity mandates.\n"
+            ),
+        )
+        .expect("write model-c");
+
+        // Unrelated note containing "120" (must NOT match decimal "0.120") and "floor" (must NOT match "V_floor").
+        std::fs::write(
+            dir.join("notes/unrelated-120.md"),
+            "---\ntitle: Lease Terms\n---\n# Lease Terms\n\nGround floor notice period is 120 days.\n",
+        )
+        .expect("write unrelated 120");
+
+        let index = LocalVaultIndex::load(&dir, false).expect("load index");
+        let res = index
+            .mcp_search("V_floor = 0.120", None, None, Some(10))
+            .expect("mcp search V_floor = 0.120");
+
+        let paths: Vec<&str> = res.hits.iter().map(|h| h.file_path.as_str()).collect();
+        assert!(
+            !paths.contains(&"notes/unrelated-120.md"),
+            "unrelated 'floor'/'120' note must not match V_floor = 0.120: {paths:?}"
+        );
+
+        let top3: HashSet<&str> = paths.iter().take(3).copied().collect();
+        assert_eq!(
+            top3,
+            HashSet::from(["notes/model-a.md", "notes/model-b.md", "notes/model-c.md"]),
+            "all 3 plain-body verbatim matches must occupy ranks 1..=3, got: {paths:?}"
+        );
+        assert_eq!(
+            paths.get(3).copied(),
+            Some("notes/fenced-verbatim.md"),
+            "code-fence verbatim match must rank #4 ahead of partial/scattered/comment decoys, got: {paths:?}"
+        );
+
+        for hit in res.hits.iter().take(3) {
+            assert!(
+                hit.match_reasons.iter().any(|r| r == "exact_literal"),
+                "expected exact_literal reason on {}: {:?}",
+                hit.file_path,
+                hit.match_reasons
+            );
+            assert!(
+                hit.snippet.contains("0.120") && hit.snippet.contains("V_floor"),
+                "expected verbatim equation snippet on {}, got: {}",
+                hit.file_path,
+                hit.snippet
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_notes_mixed_length_corpus_prevents_400kb_transcript_and_tiny_stub_bias() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb-agent-mixed-length-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("research")).expect("create research");
+        std::fs::create_dir_all(dir.join("transcripts")).expect("create transcripts");
+        std::fs::create_dir_all(dir.join("_templates")).expect("create templates");
+        std::fs::write(dir.join(".kb-rag-vault"), "test\n").expect("write sentinel");
+
+        // 3 concise research notes (~200 words each) directly about Japan NISA dividend withholding tax.
+        let filler_research =
+            "Asset allocation governance, portfolio rebalancing discipline, and currency hedging policy notes. "
+                .repeat(12);
+        std::fs::write(
+            dir.join("research/jp-nisa-tax.md"),
+            format!(
+                "---\ntitle: Japan NISA Dividend Tax\nstatus: active\n---\n# Japan NISA Dividend Tax\n\nJapan NISA accounts exempt domestic dividend withholding tax for qualifying retail investors.\n{filler_research}\n"
+            ),
+        )
+        .expect("write jp-nisa-tax");
+        std::fs::write(
+            dir.join("research/dividend-treaty.md"),
+            format!(
+                "---\ntitle: US-Japan Dividend Treaty\nstatus: active\n---\n# US-Japan Dividend Treaty\n\nCross-border US dividend withholding tax applies inside Japan NISA accounts unless treaty relief applies.\n{filler_research}\n"
+            ),
+        )
+        .expect("write dividend-treaty");
+        std::fs::write(
+            dir.join("research/withholding-summary.md"),
+            format!(
+                "---\ntitle: Withholding Summary\nstatus: active\n---\n# Withholding Summary\n\nSummary of Japan dividend withholding tax rates under NISA and taxable brokerage accounts.\n{filler_research}\n"
+            ),
+        )
+        .expect("write withholding-summary");
+
+        // 2 giant 420KB+ YouTube transcripts casually mentioning all 5 query words 40 times across unrelated chatter.
+        let chatter_chunk = "Welcome back everyone to the livestream where we answer random macro questions about bonds, real estate, coffee shops, travel updates, and weekly viewer polls across global markets. ".repeat(60);
+        let mut transcript_body = String::with_capacity(430_000);
+        transcript_body
+            .push_str("---\ntitle: Livestream Q&A Transcript\nstatus: active\n---\n# Livestream Q&A Transcript\n\n");
+        for i in 0..40 {
+            transcript_body.push_str(&format!(
+                "Segment {i}: Somebody asked about japan, another viewer asked about dividend, later we touched on tax, then nisa came up, and withholding was mentioned briefly.\n"
+            ));
+            transcript_body.push_str(&chatter_chunk);
+            transcript_body.push('\n');
+        }
+        assert!(
+            transcript_body.len() > 400_000,
+            "synthetic transcript must exceed 400KB, got {} bytes",
+            transcript_body.len()
+        );
+        std::fs::write(dir.join("transcripts/yt-420kb-a.md"), &transcript_body).expect("write yt a");
+        std::fs::write(dir.join("transcripts/yt-420kb-b.md"), &transcript_body).expect("write yt b");
+
+        // Tiny 20-word template stub mentioning CR-008 once vs substantive ~1000-word CLOSED_ROUTES.md mentioning CR-008 in heading + body.
+        std::fs::write(
+            dir.join("_templates/analyst-memo.md"),
+            "---\ntitle: Memo Template\n---\n# Memo\n\nUse this template for memos (e.g. cite CR-008 when noting a closed route).\n",
+        )
+        .expect("write template");
+        let route_prose = "Historical validation details, drawdown distribution, liquidity stress tests, and execution slippage checks. ".repeat(75);
+        std::fs::write(
+            dir.join("research/CLOSED_ROUTES.md"),
+            format!(
+                "---\ntitle: Closed Routes\n---\n# Closed Routes\n\n## CR-008 Leverage Cap\nCR-008 prohibits unhedged overnight margin borrowing.\nPer CR-008 audit review, all sleeves remain unlevered.\n{route_prose}\n"
+            ),
+        )
+        .expect("write closed routes");
+
+        let index = LocalVaultIndex::load(&dir, false).expect("load index");
+
+        // 1. All 3 concise research notes must rank strictly ahead of the 420KB+ YouTube transcripts.
+        let sem_res = index
+            .mcp_search("japan dividend withholding tax nisa", None, None, Some(5))
+            .expect("mcp search mixed length");
+        let top3: HashSet<&str> = sem_res.hits.iter().take(3).map(|h| h.file_path.as_str()).collect();
+        assert_eq!(
+            top3,
+            HashSet::from([
+                "research/jp-nisa-tax.md",
+                "research/dividend-treaty.md",
+                "research/withholding-summary.md",
+            ]),
+            "concise research notes must outrank 420KB+ transcripts, got: {:?}",
+            sem_res.hits.iter().map(|h| (&h.file_path, h.score)).collect::<Vec<_>>()
+        );
+
+        // 2. Substantive CLOSED_ROUTES.md must outrank tiny template stub for CR-008.
+        let cr008 = index
+            .mcp_search("CR-008", None, None, Some(5))
+            .expect("mcp search CR-008");
+        assert_eq!(
+            cr008.hits[0].file_path,
+            "research/CLOSED_ROUTES.md",
+            "substantive note must outrank tiny stub for CR-008, got: {:?}",
+            cr008.hits.iter().map(|h| (&h.file_path, h.score)).collect::<Vec<_>>()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_mounts_with_options_enforces_repeatable_exclude_globs_across_reload_without_touching_vault() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb-agent-exclude-glob-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("_templates")).expect("create templates");
+        std::fs::create_dir_all(dir.join("archive/2024")).expect("create archive");
+        std::fs::create_dir_all(dir.join("research")).expect("create research");
+        std::fs::write(dir.join(".kb-rag-vault"), "test\n").expect("write sentinel");
+
+        std::fs::write(
+            dir.join("_templates/analyst-memo.md"),
+            "# Template\nTEMPLATE_ONLY_MARKER CR-008\n",
+        )
+        .expect("write template");
+        std::fs::write(
+            dir.join("archive/2024/old.md"),
+            "# Archived\nARCHIVE_ONLY_MARKER CR-008\n",
+        )
+        .expect("write archived");
+        std::fs::write(
+            dir.join("research/CLOSED_ROUTES.md"),
+            "# Closed Routes\nCR-008 is active in research.\n",
+        )
+        .expect("write research");
+
+        let mounts = [VaultMount {
+            name: String::new(),
+            path: dir.clone(),
+        }];
+        let mut index = LocalVaultIndex::load_mounts_with_options(
+            &mounts,
+            false,
+            IngestMode::Quarantine,
+            None,
+            vec!["_templates/**".to_owned(), "archive/**".to_owned()],
+        )
+        .expect("load index with exclude globs");
+
+        assert!(
+            !dir.join(".kb-rag-ignore").exists(),
+            "--exclude-glob must never create .kb-rag-ignore inside the vault"
+        );
+        assert_eq!(index.indexed_note_count(), 1);
+        assert!(index.is_virtual_path_ignored("_templates"));
+        assert!(index.is_virtual_path_ignored("_templates/analyst-memo.md"));
+        assert!(index.is_virtual_path_ignored("archive/2024/old.md"));
+
+        let res = index.mcp_search("CR-008", None, None, Some(10)).expect("search CR-008");
+        assert_eq!(res.total_matches, 1);
+        assert_eq!(res.hits[0].file_path, "research/CLOSED_ROUTES.md");
+
+        let prefix_err = index
+            .mcp_search("CR-008", Some("_templates"), None, Some(5))
+            .expect_err("excluded prefix must fail");
+        assert_eq!(prefix_err.code, "excluded_path");
+
+        // Reloading after adding a new excluded file and a new allowed file preserves exclude globs.
+        std::fs::write(dir.join("_templates/new-template.md"), "# New Template\nCR-008\n").expect("write new tpl");
+        std::fs::write(dir.join("research/CONSTRAINTS.md"), "# Constraints\nCR-008\n").expect("write constraints");
+        assert!(index.reload().expect("reload index"));
+        assert!(!dir.join(".kb-rag-ignore").exists());
+        assert_eq!(index.indexed_note_count(), 2);
+
+        let after = index
+            .mcp_search("CR-008", None, None, Some(10))
+            .expect("search after reload");
+        assert_eq!(after.total_matches, 2);
+        assert!(
+            after
+                .hits
+                .iter()
+                .all(|h| !h.file_path.starts_with("_templates/") && !h.file_path.starts_with("archive/"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+>>>>>>> 4adf721 (feat(search,mcp): preserve atomic identifiers, boost exact literals, calibrate mixed-length BM25, and add --exclude-glob (kb-rag-151))
     }
 }
