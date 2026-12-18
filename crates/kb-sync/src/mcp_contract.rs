@@ -27,11 +27,76 @@ pub const TOOL_VAULT_ASK: &str = "vault_ask";
 pub const TOOL_VAULT_THREADS: &str = "vault_threads";
 pub const TOOL_VAULT_PROPOSE_STAGING_DRAFT: &str = "vault_propose_staging_draft";
 
-/// Canonical non-interfering instructions for the local stdio `kb-rag-agent mcp` server.
+/// Canonical vault-scope mode for local stdio `kb-rag-agent mcp`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpVaultScope {
+    /// Vault is external to the active coding repository (safe default).
+    /// Server instructions and tool descriptions explicitly keep agents from replacing
+    /// native repository search/read tools with `vault_*`.
+    #[default]
+    External,
+    /// Vault mounts knowledge-base folders inside the active project/repository
+    /// (for example `docs/`, `research/`, or `sources/`). Instructions and tool descriptions
+    /// guide agents to use `vault_*` for indexed knowledge retrieval without discouraging calls.
+    InRepo,
+}
+
+impl McpVaultScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::InRepo => "in-repo",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "external" => Some(Self::External),
+            "in-repo" | "in_repo" => Some(Self::InRepo),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for McpVaultScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for McpVaultScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("unknown vault scope '{}'; expected 'external' or 'in-repo'", s.trim()))
+    }
+}
+
+/// Canonical non-interfering instructions for the local stdio `kb-rag-agent mcp` server
+/// when serving an external knowledge vault (`--vault-scope external`, the default).
 pub const MCP_LOCAL_SERVER_INSTRUCTIONS: &str = "Local zero-retention knowledge-vault MCP server (kb-rag-agent). \
-Use vault_search, vault_read_verified, and vault_status ONLY for the user's external knowledge vault \
+Use vault_search, vault_list, vault_grep, vault_read_verified, and vault_status ONLY for the user's external knowledge vault \
 (personal Obsidian notes, cross-project architecture specs, research papers, decision logs) — \
 NEVER as a replacement for native rg, glob, grep, or read_file inside the active git repository.";
+
+/// Canonical instructions for the local stdio `kb-rag-agent mcp` server when serving a
+/// repository-mounted knowledge base (`--vault-scope in-repo`).
+pub const MCP_LOCAL_IN_REPO_SERVER_INSTRUCTIONS: &str = "Local zero-retention knowledge-vault MCP server (kb-rag-agent) \
+serving a repository-mounted knowledge base. Use vault_search, vault_list, vault_grep, vault_read_verified, and vault_status \
+for indexed bilingual BM25/semantic search, YAML frontmatter and point-in-time as_of filtering, wikilink discovery, \
+and verified [E#] line-range citations across the mounted knowledge folders.";
+
+/// Return the default local stdio MCP server `instructions` string for `scope`.
+#[must_use]
+pub const fn local_server_instructions(scope: McpVaultScope) -> &'static str {
+    match scope {
+        McpVaultScope::External => MCP_LOCAL_SERVER_INSTRUCTIONS,
+        McpVaultScope::InRepo => MCP_LOCAL_IN_REPO_SERVER_INSTRUCTIONS,
+    }
+}
 
 /// Canonical non-interfering instructions for the remote Streamable HTTP `/mcp` server.
 pub const MCP_REMOTE_SERVER_INSTRUCTIONS: &str = "Remote zero-retention knowledge-vault MCP server (KB-RAG). \
@@ -373,7 +438,8 @@ impl McpToolMetadata {
     }
 }
 
-/// Canonical metadata for the 3 local stdio MCP tools exposed by `kb-rag-agent mcp`.
+/// Canonical metadata for the 5 local stdio MCP tools exposed by `kb-rag-agent mcp`
+/// in default `external` vault scope.
 pub const LOCAL_STDIO_TOOLS: &[McpToolMetadata] = &[
     McpToolMetadata {
         name: TOOL_VAULT_SEARCH,
@@ -384,12 +450,28 @@ pub const LOCAL_STDIO_TOOLS: &[McpToolMetadata] = &[
         description: "Search the user's EXTERNAL personal knowledge vault (Obsidian notes, cross-project specs, research papers, filings, decision logs) using hybrid bilingual BM25, quantized semantic embeddings + RRF, heading/tag/alias matching, and wikilink graph ranking, with optional structured frontmatter metadata partitioning and point-in-time as_of filtering. Use ONLY for out-of-workspace knowledge vaults — NEVER as a replacement for native rg/glob/grep inside the active git repository. Returns compact ranked hits with file_path, title, matched headings/tags, match reasons, and exact start_line..end_line snippet previews ready for vault_read_verified.",
     },
     McpToolMetadata {
+        name: TOOL_VAULT_LIST,
+        required_scope: ApiScope::NotesSearch,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "List indexed notes and folders inside the user's EXTERNAL knowledge vault with optional path_prefix (or prefix), tag, structured YAML frontmatter, and point-in-time as_of filtering. Use ONLY for out-of-workspace knowledge vaults — NEVER as a replacement for native glob/ls inside the active git repository.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_GREP,
+        required_scope: ApiScope::NotesSearch,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Run exact literal or bounded Rust regex grep across indexed notes in the user's EXTERNAL knowledge vault with optional path_prefix, tag, structured YAML frontmatter, and point-in-time as_of filtering. Use ONLY for out-of-workspace knowledge vaults — NEVER as a replacement for native rg/grep inside the active git repository.",
+    },
+    McpToolMetadata {
         name: TOOL_VAULT_READ_VERIFIED,
         required_scope: ApiScope::NotesRead,
         read_only: true,
         destructive: false,
         idempotent: true,
-        description: "Read a bounded line range from an allowed note in the user's EXTERNAL knowledge vault and return verbatim numbered lines plus a deterministic [E#] locator (path:start-end) and SHA-256 + BLAKE3 snippet hashes for mechanical quote verification. Use ONLY for external knowledge vault notes (typically discovered via vault_search) — NEVER to replace native read_file inside the active git repository. Enforces secret-file exclusion (.env, *.pem, *.key, *secret*), _staging/ exclusion, and path-traversal protection.",
+        description: "Read a bounded line range from an allowed note in the user's EXTERNAL knowledge vault and return verbatim numbered lines plus a deterministic [E#] locator (path:start-end) and SHA-256 + BLAKE3 snippet hashes for mechanical quote verification. Use ONLY for external knowledge vault notes (typically discovered via vault_search, vault_list, or vault_grep) — NEVER to replace native read_file inside the active git repository. Enforces secret-file exclusion (.env, *.pem, *.key, *secret*), _staging/ exclusion, and path-traversal protection.",
     },
     McpToolMetadata {
         name: TOOL_VAULT_STATUS,
@@ -400,6 +482,60 @@ pub const LOCAL_STDIO_TOOLS: &[McpToolMetadata] = &[
         description: "Return lightweight zero-content metadata for the linked EXTERNAL knowledge vault (vault root, indexed note count, attachment count, revision, excluded secret-file count, staging-file count, and watcher state) with zero note bodies. Use to verify external knowledge vault availability and freshness — not for active git repository status.",
     },
 ];
+
+/// Canonical metadata for the 5 local stdio MCP tools exposed by `kb-rag-agent mcp`
+/// in `in-repo` vault scope (repository-mounted knowledge bases).
+pub const LOCAL_STDIO_IN_REPO_TOOLS: &[McpToolMetadata] = &[
+    McpToolMetadata {
+        name: TOOL_VAULT_SEARCH,
+        required_scope: ApiScope::NotesSearch,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Search the mounted knowledge base (docs, research notes, papers, filings, transcripts, decision logs) using hybrid bilingual BM25, quantized semantic embeddings + RRF, heading/tag/alias matching, and wikilink graph ranking, with optional structured frontmatter metadata partitioning and point-in-time as_of filtering. Returns compact ranked hits with file_path, title, matched headings/tags, match reasons, and exact start_line..end_line snippet previews ready for vault_read_verified.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_LIST,
+        required_scope: ApiScope::NotesSearch,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "List indexed notes and folders inside the mounted knowledge base with optional path_prefix (or prefix), tag, structured YAML frontmatter, and point-in-time as_of filtering.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_GREP,
+        required_scope: ApiScope::NotesSearch,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Run exact literal or bounded Rust regex grep across indexed notes in the mounted knowledge base with optional path_prefix, tag, structured YAML frontmatter, and point-in-time as_of filtering.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_READ_VERIFIED,
+        required_scope: ApiScope::NotesRead,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Read a bounded line range from an allowed note in the mounted knowledge base and return verbatim numbered lines plus a deterministic [E#] locator (path:start-end) and SHA-256 + BLAKE3 snippet hashes for mechanical quote verification. Enforces secret-file exclusion (.env, *.pem, *.key, *secret*), _staging/ exclusion, and path-traversal protection.",
+    },
+    McpToolMetadata {
+        name: TOOL_VAULT_STATUS,
+        required_scope: ApiScope::VaultsRead,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        description: "Return lightweight zero-content metadata for the mounted knowledge base (vault root, indexed note count, attachment count, revision, excluded secret-file count, staging-file count, and watcher state) with zero note bodies.",
+    },
+];
+
+/// Return the canonical local stdio MCP tool metadata slice for `scope`.
+#[must_use]
+pub const fn local_stdio_tools_for_scope(scope: McpVaultScope) -> &'static [McpToolMetadata] {
+    match scope {
+        McpVaultScope::External => LOCAL_STDIO_TOOLS,
+        McpVaultScope::InRepo => LOCAL_STDIO_IN_REPO_TOOLS,
+    }
+}
 
 /// Canonical metadata for remote Streamable HTTP `/mcp` tools, dynamically filtered by token scopes.
 pub const REMOTE_MCP_TOOLS: &[McpToolMetadata] = &[
@@ -469,12 +605,22 @@ pub const REMOTE_MCP_TOOLS: &[McpToolMetadata] = &[
     },
 ];
 
-/// Build the exact `tools/list` JSON array for local stdio `kb-rag-agent mcp`.
+/// Build the exact `tools/list` JSON array for local stdio `kb-rag-agent mcp`
+/// using the default `external` vault scope.
 #[must_use]
 pub fn local_stdio_tool_definitions() -> Value {
-    let search = &LOCAL_STDIO_TOOLS[0];
-    let read_verified = &LOCAL_STDIO_TOOLS[1];
-    let status = &LOCAL_STDIO_TOOLS[2];
+    local_stdio_tool_definitions_for_scope(McpVaultScope::External)
+}
+
+/// Build the exact `tools/list` JSON array for local stdio `kb-rag-agent mcp` for a given [`McpVaultScope`].
+#[must_use]
+pub fn local_stdio_tool_definitions_for_scope(scope: McpVaultScope) -> Value {
+    let tools = local_stdio_tools_for_scope(scope);
+    let search = &tools[0];
+    let list = &tools[1];
+    let grep = &tools[2];
+    let read_verified = &tools[3];
+    let status = &tools[4];
 
     json!([
         {
@@ -510,6 +656,83 @@ pub fn local_stdio_tool_definitions() -> Value {
                 "additionalProperties": false
             },
             "annotations": search.annotations_json()
+        },
+        {
+            "name": list.name,
+            "description": list.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path_prefix": {
+                        "type": "string",
+                        "description": "Optional vault-relative folder prefix filter (e.g. 'specs/' or 'research/rag'). Path traversal and excluded directories are rejected."
+                    },
+                    "prefix": {
+                        "type": "string",
+                        "description": "Optional alias for 'path_prefix' matching remote /mcp vault_list."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional tag filter (with or without leading '#', case-insensitive)."
+                    },
+                    "frontmatter": search_frontmatter_property_schema(),
+                    "as_of": search_as_of_property_schema(),
+                    "as_of_field": search_as_of_field_property_schema(),
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 40,
+                        "description": "Maximum notes to return (default 40, capped at 200)."
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": list.annotations_json()
+        },
+        {
+            "name": grep.name,
+            "description": grep.description,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Exact literal substring (when literal=true) or bounded Rust regex pattern (default) to match across indexed vault notes."
+                    },
+                    "literal": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, match 'pattern' as a literal string rather than a regular expression (default false)."
+                    },
+                    "case_sensitive": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, perform case-sensitive matching (default false)."
+                    },
+                    "path_prefix": {
+                        "type": "string",
+                        "description": "Optional vault-relative folder prefix filter (e.g. 'specs/' or 'research/rag'). Path traversal and excluded directories are rejected."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional tag filter (with or without leading '#', case-insensitive)."
+                    },
+                    "frontmatter": search_frontmatter_property_schema(),
+                    "as_of": search_as_of_property_schema(),
+                    "as_of_field": search_as_of_field_property_schema(),
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "default": 25,
+                        "description": "Maximum matching lines to return (default 25, capped at 50)."
+                    }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            },
+            "annotations": grep.annotations_json()
         },
         {
             "name": read_verified.name,
@@ -861,8 +1084,62 @@ mod tests {
             .collect();
         assert_eq!(
             local_names,
-            vec![TOOL_VAULT_SEARCH, TOOL_VAULT_READ_VERIFIED, TOOL_VAULT_STATUS]
+            vec![
+                TOOL_VAULT_SEARCH,
+                TOOL_VAULT_LIST,
+                TOOL_VAULT_GREP,
+                TOOL_VAULT_READ_VERIFIED,
+                TOOL_VAULT_STATUS,
+            ]
         );
+    }
+
+    #[test]
+    fn local_stdio_vault_scope_controls_instructions_and_tool_descriptions() {
+        assert_eq!(McpVaultScope::default(), McpVaultScope::External);
+        assert_eq!("external".parse::<McpVaultScope>().unwrap(), McpVaultScope::External);
+        assert_eq!("in-repo".parse::<McpVaultScope>().unwrap(), McpVaultScope::InRepo);
+        assert_eq!("in_repo".parse::<McpVaultScope>().unwrap(), McpVaultScope::InRepo);
+        assert!("unknown".parse::<McpVaultScope>().is_err());
+
+        assert!(local_server_instructions(McpVaultScope::External).contains("NEVER as a replacement for native rg"));
+        assert!(!local_server_instructions(McpVaultScope::InRepo).contains("NEVER as a replacement"));
+
+        let ext_tools = local_stdio_tool_definitions_for_scope(McpVaultScope::External);
+        for tool in ext_tools.as_array().unwrap() {
+            let desc = tool["description"].as_str().unwrap();
+            assert!(
+                desc.contains("EXTERNAL"),
+                "external scope tool {} must say EXTERNAL",
+                tool["name"]
+            );
+        }
+
+        let in_repo_tools = local_stdio_tool_definitions_for_scope(McpVaultScope::InRepo);
+        let in_repo_names: Vec<&str> = in_repo_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            in_repo_names,
+            vec![
+                TOOL_VAULT_SEARCH,
+                TOOL_VAULT_LIST,
+                TOOL_VAULT_GREP,
+                TOOL_VAULT_READ_VERIFIED,
+                TOOL_VAULT_STATUS,
+            ]
+        );
+        for tool in in_repo_tools.as_array().unwrap() {
+            let desc = tool["description"].as_str().unwrap();
+            assert!(
+                !desc.contains("EXTERNAL") && !desc.contains("NEVER as a replacement"),
+                "in-repo scope tool {} must not discourage in-repo usage: {desc}",
+                tool["name"]
+            );
+        }
     }
 
     #[test]
