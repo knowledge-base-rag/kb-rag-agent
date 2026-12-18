@@ -9,8 +9,8 @@
 
 Most AI note tools ask you to upload your entire Obsidian vault or company folder to their servers, wait for a cloud index to build, and hope the model doesn't cite outdated or invented quotes. `kb-rag-agent` keeps your files on your own computer and lets your AI read only what it needs, when it asks.
 
-- **Your files never leave your machine:** Runs locally as a single binary that indexes Markdown folders, Obsidian vaults, PDFs, and `.docx` files on disk in seconds. Use it completely offline with Claude Desktop, Claude Code, Cursor, Windsurf, or any MCP client—or query directly from your terminal with no account and no cloud server.
-- **Fresh answers backed by exact lines:** Watches your folders live so edits show up right away, and returns exact file paths, line or page numbers, and verbatim quotes checked against the real files on disk.
+- **Your vault stays on your own disk:** Runs locally as a single binary that indexes Markdown folders, Obsidian vaults, PDFs, and `.docx` files in seconds—no cloud database or account required. Connect it locally to Claude Desktop, Claude Code, Cursor, Windsurf, or a local model over MCP (only the excerpts your client requests are returned to it), or search straight from your terminal completely offline.
+- **Always fresh, down to the exact line:** Watches your folders live so edits show up right away, and returns exact file paths, line or page numbers, verbatim text, and file checksums straight from disk—never stale cloud copies.
 - **Safe around private folders:** Automatically blocks sensitive files (`.env*`, `*.key`, `*.pem`, SSH keys, credentials, databases) and holds untrusted PDFs and Word docs in quarantine until you review or explicitly opt in.
 - **Optional web workspace:** Want a browser UI or team sharing without giving up privacy? Connect `kb-rag-agent` to [KB-RAG](https://kb-rag.syzroy.com) over an outbound tunnel—the server still stores **0 bytes** of your notes, attachments, or API keys.
 
