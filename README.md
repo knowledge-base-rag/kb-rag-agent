@@ -5,13 +5,25 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-APACHE)
 [![Security Policy](https://img.shields.io/badge/security-policy-brightgreen.svg)](SECURITY.md)
 
-Zero-retention local Markdown, Obsidian, and PDF/DOCX tunnel agent and **standalone zero-cloud MCP server** with pure-Rust BM25, optional local hybrid semantic search, structured frontmatter & point-in-time (`as_of`) filtering, and zero-trust local document ingestion.
+**Let AI search your private notes, PDFs, and Word docs—without ever uploading your files to a cloud database.**
 
-- **Zero-cloud standalone MCP server & one-shot CLI (`kb-rag-agent mcp`, `search`, `status`):** Expose one or more local Markdown folders, Obsidian vaults, and verified PDF/DOCX extractions to Claude Desktop, Claude Code, Cursor, Windsurf, or any MCP client strictly over local stdio (`vault_search`, `vault_list`, `vault_grep`, `vault_read_verified`, `vault_status`) — or run one-shot `search`/`status` queries directly from scripts and terminals with no account, no cloud server, and no network egress.
+Most AI note tools ask you to upload your entire Obsidian vault or company folder to their servers, wait for a cloud index to build, and hope the model doesn't cite outdated or invented quotes. `kb-rag-agent` keeps your files on your own computer and lets your AI read only what it needs, when it asks.
+
+- **Your vault stays on your own disk:** Runs locally as a single binary that indexes Markdown folders, Obsidian vaults, PDFs, and `.docx` files in seconds—no cloud database or account required. Connect it locally to Claude Desktop, Claude Code, Cursor, Windsurf, or a local model over MCP (only the excerpts your client requests are returned to it), or search straight from your terminal completely offline.
+- **Always fresh, down to the exact line:** Watches your folders live so edits show up right away, and returns exact file paths, line or page numbers, verbatim text, and file checksums straight from disk—never stale cloud copies.
+- **Safe around private folders:** Automatically blocks sensitive files (`.env*`, `*.key`, `*.pem`, SSH keys, credentials, databases) and holds untrusted PDFs and Word docs in quarantine until you review or explicitly opt in.
+- **Optional web workspace:** Want a browser UI or team sharing without giving up privacy? Connect `kb-rag-agent` to [KB-RAG](https://kb-rag.syzroy.com) over an outbound tunnel—the server still stores **0 bytes** of your notes, attachments, or API keys.
+
+<details>
+<summary>Technical details (MCP tools, local PDF/DOCX ingestion, point-in-time filters, security model)</summary>
+
+- **Zero-cloud standalone MCP server & one-shot CLI (`kb-rag-agent mcp`, `search`, `status`):** Exposes one or more local Markdown folders, Obsidian vaults, and verified PDF/DOCX extractions over local stdio (`vault_search`, `vault_list`, `vault_grep`, `vault_read_verified`, `vault_status`) with pure-Rust BM25 and optional local hybrid semantic search—or runs one-shot `search`/`status` queries from scripts and terminals with zero network egress.
 - **Zero-trust local PDF & DOCX ingestion:** Pure-Rust, zero-LLM, zero-C/C++-FFI ingestion with Strict Quarantine by default (`kb-rag-agent ingest run|status|approve`), opt-in `--ingest-mode auto-verified-only`, BLAKE3 stale-source fail-closed caching (`INGEST_SCHEMA_VERSION=2`), and typed page/section citations (`DocumentPage` / `DocumentSection`).
 - **Frontmatter & point-in-time (`as_of`) filters:** Fail-closed `frontmatter`, `as_of`, `as_of_field`, and strict `--as-of-no-mtime-fallback` filtering across BM25, semantic embeddings, RRF fusion, and graph expansion (wikilinks, standard Markdown links, and Pandoc citations), with capability-gated `search_filters`/`strict_as_of` handshake and `filters_applied` echoes.
-- **Live On-Demand Tunnel (`kb-rag-agent run`):** Optionally link your local vaults to a [KB-RAG](https://kb-rag.syzroy.com) web workspace (hosted or self-hosted) over outbound-only HTTPS/SSE with **0 bytes of note bodies or credentials stored on the server**, plus curated CN & Global Zero Data Retention (ZDR) LLM presets.
+- **Live On-Demand Tunnel (`kb-rag-agent run`):** Outbound-only HTTPS/SSE tunnel to a hosted or self-hosted [KB-RAG](https://kb-rag.syzroy.com) workspace with **0 bytes** of note bodies or credentials stored on the server, plus curated CN & Global Zero Data Retention (ZDR) LLM presets.
 - **Built-in defense-in-depth:** Hardcoded secret-file blocking (`.env*`, `*.key`, `*.pem`, `id_rsa*`, `*credentials*`, `*secret*`, `*.db`, etc.), `.kb-rag-ignore`, non-invasive `--exclude-glob` runtime exclusions, TOCTOU canonical symlink containment, and per-mount isolation.
+
+</details>
 
 See [THREAT_MODEL.md](THREAT_MODEL.md) for an honest breakdown of what stays on your machine vs. what traverses TLS when connected to a control plane, [SECURITY.md](SECURITY.md) for vulnerability reporting, and [CHANGELOG.md](CHANGELOG.md) for full `v0.11.0` release notes.
 
