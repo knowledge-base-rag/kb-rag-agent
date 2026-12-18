@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use kb_sync::tunnel::{
-    AgentLlmRelayMetadata, TUNNEL_CAPABILITIES_HEADER, TUNNEL_CAPABILITY_SEARCH_FILTERS, TunnelErrorPayload,
-    TunnelPayload, TunnelRequest, TunnelRequestEnvelope, TunnelResponse, TunnelUpdateStatusResult,
+    AgentLlmRelayMetadata, TUNNEL_CAPABILITIES_HEADER, TUNNEL_CAPABILITY_SEARCH_FILTERS,
+    TUNNEL_CAPABILITY_STRICT_AS_OF, TunnelErrorPayload, TunnelPayload, TunnelRequest, TunnelRequestEnvelope,
+    TunnelResponse, TunnelUpdateStatusResult,
 };
 use rand::RngExt;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -29,7 +30,7 @@ const MAX_CONCURRENT_RPCS: usize = 8;
 const MAX_CONCURRENT_LLM_RPCS: usize = 4;
 
 /// Capabilities advertised by this `kb-rag-agent` build on tunnel registration (`X-Agent-Capabilities`).
-pub const AGENT_TUNNEL_CAPABILITIES: &[&str] = &[TUNNEL_CAPABILITY_SEARCH_FILTERS];
+pub const AGENT_TUNNEL_CAPABILITIES: &[&str] = &[TUNNEL_CAPABILITY_SEARCH_FILTERS, TUNNEL_CAPABILITY_STRICT_AS_OF];
 
 /// Persistent outbound SSE command-stream + HTTP reply tunnel client.
 #[derive(Clone)]
@@ -782,6 +783,10 @@ mod tests {
         assert!(
             caps.contains(TUNNEL_CAPABILITY_SEARCH_FILTERS),
             "expected search_filters capability header, got {raw_header:?}"
+        );
+        assert!(
+            caps.contains(TUNNEL_CAPABILITY_STRICT_AS_OF),
+            "expected strict_as_of capability header, got {raw_header:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

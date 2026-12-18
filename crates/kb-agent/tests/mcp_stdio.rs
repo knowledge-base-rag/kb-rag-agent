@@ -460,6 +460,7 @@ fn compiled_binary_mcp_uses_saved_config_default_vault_when_vault_flag_omitted()
             embeddings: None,
             auto_update: None,
             ingest_mode: None,
+            as_of_no_mtime_fallback: None,
         },
     )
     .expect("save temp config.json");

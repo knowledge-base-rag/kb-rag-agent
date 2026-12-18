@@ -83,6 +83,18 @@ pub fn parse_flexible_timestamp(raw: &str, bound: DateBoundKind) -> Option<i64> 
         return Some(Utc.from_utc_datetime(&dt).timestamp());
     }
 
+    // Compact YYYYMMDD (e.g. yt-dlp `upload_date: "20250601"`).
+    if normalized.len() == 8
+        && normalized.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(d) = NaiveDate::parse_from_str(&normalized, "%Y%m%d")
+    {
+        let dt = match bound {
+            DateBoundKind::Start => d.and_hms_opt(0, 0, 0)?,
+            DateBoundKind::End => d.and_hms_opt(23, 59, 59)?,
+        };
+        return Some(Utc.from_utc_datetime(&dt).timestamp());
+    }
+
     // YYYY
     if normalized.len() == 4
         && normalized.bytes().all(|b| b.is_ascii_digit())
@@ -121,34 +133,32 @@ pub fn extract_note_date_ts(fm: &Value, updated_at: Option<DateTime<Utc>>, date_
         None | Some("updated_at") | Some("modified") | Some("mtime") => updated_at.map(|dt| dt.timestamp()),
         Some(field) => {
             let val = lookup_frontmatter_key(fm, field)?;
-            match val {
-                Value::String(s) => parse_flexible_timestamp(s, DateBoundKind::Start),
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        if (1000..=9999).contains(&i) {
-                            parse_flexible_timestamp(&i.to_string(), DateBoundKind::Start)
-                        } else {
-                            Some(i)
-                        }
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
+            parse_fm_timestamp_value(val, DateBoundKind::Start)
         }
     }
 }
 
 /// Priority frontmatter timestamp keys checked in order by `as_of` when `as_of_field` is omitted.
+///
+/// Full-precision date/timestamp fields (`known_at_ts` through `created`) are checked before coarse
+/// 4-digit `year`, which is checked before falling back to filesystem mtime (`updated_at`) unless
+/// strict no-mtime-fallback mode is enabled.
 pub const DEFAULT_AS_OF_FM_KEYS: &[&str] = &[
     "known_at_ts",
     "effective_date",
     "published_at",
+    "published",
+    "upload_date",
     "date",
     "updated",
     "created",
+    "year",
 ];
+
+/// Returns `true` when an explicit `as_of_field` refers to filesystem mtime (`updated_at` / `modified` / `mtime`).
+fn is_mtime_as_of_field(field: &str) -> bool {
+    matches!(field, "updated_at" | "modified" | "mtime")
+}
 
 /// Returns `true` when a frontmatter value is explicitly null or blank whitespace.
 fn is_empty_fm_value(val: &Value) -> bool {
@@ -160,6 +170,20 @@ fn is_empty_fm_value(val: &Value) -> bool {
 /// Rejects explicit blank `as_of` or `as_of_field` values as well as `as_of_field` without
 /// `as_of`, so callers never silently fall back to unfiltered search or default timestamp columns.
 pub fn parse_as_of_cutoff(as_of: Option<&str>, as_of_field: Option<&str>) -> Result<Option<i64>, String> {
+    parse_as_of_cutoff_with_strict(as_of, as_of_field, false)
+}
+
+/// Parses an optional `as_of` cutoff timestamp with explicit strict PIT (`strict_as_of`) validation.
+///
+/// In addition to [`parse_as_of_cutoff`] checks, rejects:
+/// - `strict_as_of = true` when `as_of` is omitted, and
+/// - `strict_as_of = true` combined with a filesystem mtime `as_of_field` (`updated_at`,
+///   `modified`, or `mtime`).
+pub fn parse_as_of_cutoff_with_strict(
+    as_of: Option<&str>,
+    as_of_field: Option<&str>,
+    strict_as_of: bool,
+) -> Result<Option<i64>, String> {
     let field_clean = match as_of_field {
         None => None,
         Some(raw) => {
@@ -185,11 +209,21 @@ pub fn parse_as_of_cutoff(as_of: Option<&str>, as_of_field: Option<&str>) -> Res
             if field_clean.is_some() {
                 return Err("as_of_field requires a non-empty 'as_of' cutoff timestamp".to_string());
             }
+            if strict_as_of {
+                return Err("strict_as_of requires a non-empty 'as_of' cutoff timestamp".to_string());
+            }
             Ok(None)
         }
-        Some(raw) => parse_flexible_timestamp(raw, DateBoundKind::End)
-            .map(Some)
-            .ok_or_else(|| format!("invalid as_of '{raw}'; expected YYYY-MM-DD, YYYY-MM, YYYY, or RFC3339")),
+        Some(raw) => {
+            if strict_as_of && let Some(field) = field_clean.filter(|f| is_mtime_as_of_field(f)) {
+                return Err(format!(
+                    "strict_as_of cannot be combined with filesystem mtime as_of_field '{field}'"
+                ));
+            }
+            parse_flexible_timestamp(raw, DateBoundKind::End)
+                .map(Some)
+                .ok_or_else(|| format!("invalid as_of '{raw}'; expected YYYY-MM-DD, YYYY-MM, YYYY, or RFC3339"))
+        }
     }
 }
 
@@ -204,8 +238,28 @@ pub fn parse_as_of_cutoff(as_of: Option<&str>, as_of_field: Option<&str>) -> Res
 /// closed (no fallthrough) if a higher-priority key is present and non-empty but unparseable, and
 /// falling back to file `updated_at` only when no priority key is populated.
 pub fn extract_as_of_note_ts(fm: &Value, updated_at: Option<DateTime<Utc>>, as_of_field: Option<&str>) -> Option<i64> {
+    extract_as_of_note_ts_with_strict(fm, updated_at, as_of_field, false)
+}
+
+/// Extracts the conservative point-in-time note timestamp used for `as_of` evaluation, optionally
+/// failing closed without filesystem mtime fallback when `strict_as_of` is `true`.
+///
+/// When `strict_as_of` is `true`:
+/// - Notes lacking any populated key in [`DEFAULT_AS_OF_FM_KEYS`] return `None` instead of falling
+///   back to mutable filesystem mtime (`updated_at`).
+/// - Explicit filesystem mtime fields (`updated_at`, `modified`, `mtime`) also return `None`
+///   (defense-in-depth fail-closed).
+pub fn extract_as_of_note_ts_with_strict(
+    fm: &Value,
+    updated_at: Option<DateTime<Utc>>,
+    as_of_field: Option<&str>,
+    strict_as_of: bool,
+) -> Option<i64> {
     if let Some(field) = as_of_field.map(str::trim).filter(|s| !s.is_empty()) {
-        if matches!(field, "updated_at" | "modified" | "mtime") {
+        if is_mtime_as_of_field(field) {
+            if strict_as_of {
+                return None;
+            }
             return updated_at.map(|dt| dt.timestamp());
         }
         let val = lookup_frontmatter_key(fm, field)?;
@@ -218,23 +272,37 @@ pub fn extract_as_of_note_ts(fm: &Value, updated_at: Option<DateTime<Utc>>, as_o
         if let Some(val) = lookup_frontmatter_key(fm, key)
             && !is_empty_fm_value(val)
         {
+            // Many Obsidian/Hugo/Quartz/Jekyll vaults use boolean `published: true/false` flags
+            // alongside `date`/`created`/`year`; skip boolean `published` flags during default
+            // key discovery so those notes continue to resolve via their date fields.
+            if *key == "published" && val.is_boolean() {
+                continue;
+            }
             return parse_fm_timestamp_value(val, DateBoundKind::End);
         }
     }
-    updated_at.map(|dt| dt.timestamp())
+    if strict_as_of {
+        None
+    } else {
+        updated_at.map(|dt| dt.timestamp())
+    }
 }
 
 /// Parses a frontmatter timestamp value using the requested day/month/year boundary.
+///
+/// Supports ISO/compact date strings, 4-digit integer years (`YYYY`), 8-digit compact integer
+/// dates (`YYYYMMDD`, e.g. `yt-dlp` `upload_date`), and genuine Unix epoch seconds (`>= 100_000_000`).
+/// Small malformed integers (e.g. `year: 25`) and invalid 8-digit dates fail closed (`None`) so they
+/// cannot decode as 1970-era timestamps and leak future notes into historical `as_of` queries.
 fn parse_fm_timestamp_value(val: &Value, bound: DateBoundKind) -> Option<i64> {
     match val {
         Value::String(s) => parse_flexible_timestamp(s, bound),
         Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                if (1000..=9999).contains(&i) {
-                    parse_flexible_timestamp(&i.to_string(), bound)
-                } else {
-                    Some(i)
-                }
+            let i = n.as_i64()?;
+            if (1000..=9999).contains(&i) || (10_000_000..=99_999_999).contains(&i) {
+                parse_flexible_timestamp(&i.to_string(), bound)
+            } else if i >= 100_000_000 {
+                Some(i)
             } else {
                 None
             }
@@ -284,7 +352,19 @@ pub fn matches_as_of_filter(
     as_of_field: Option<&str>,
     cutoff_ts: i64,
 ) -> bool {
-    let Some(note_ts) = extract_as_of_note_ts(fm, updated_at, as_of_field) else {
+    matches_as_of_filter_with_strict(fm, updated_at, as_of_field, cutoff_ts, false)
+}
+
+/// Fail-closed point-in-time version-valid predicate for `as_of` retrieval with explicit
+/// `strict_as_of` (no filesystem mtime fallback) control.
+pub fn matches_as_of_filter_with_strict(
+    fm: &Value,
+    updated_at: Option<DateTime<Utc>>,
+    as_of_field: Option<&str>,
+    cutoff_ts: i64,
+    strict_as_of: bool,
+) -> bool {
+    let Some(note_ts) = extract_as_of_note_ts_with_strict(fm, updated_at, as_of_field, strict_as_of) else {
         return false;
     };
     if note_ts > cutoff_ts {
@@ -979,6 +1059,211 @@ mod tests {
         assert!(!is_superseded_only_after_as_of(
             &json!({"status": "superseded"}),
             cutoff_2024_06_30
+        ));
+    }
+
+    #[test]
+    fn as_of_default_keys_include_year_published_upload_date_and_strict_pit_blocks_mtime() {
+        let cutoff_2018_06_30 = parse_as_of_cutoff(Some("2018-06-30"), None).unwrap().unwrap();
+        let cutoff_2018_12_31 = parse_as_of_cutoff(Some("2018-12-31"), None).unwrap().unwrap();
+        let cutoff_2027_01_01 = parse_as_of_cutoff(Some("2027-01-01"), None).unwrap().unwrap();
+        let mtime_2026 = DateTime::parse_from_rfc3339("2026-12-18T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mtime_2017 = DateTime::parse_from_rfc3339("2017-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // 1. Git-cloned academic paper notes with `year: 2017` and a 2026 checkout mtime match
+        //    `as_of='2018-12-31'` WITHOUT passing explicit `as_of_field`.
+        assert!(matches_as_of_filter(
+            &json!({"year": 2017}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        assert!(matches_as_of_filter(
+            &json!({"year": "2017"}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        // Coarse `year: 2018` still expands fail-closed to end-of-year (2018-12-31T23:59:59Z).
+        assert!(!matches_as_of_filter(
+            &json!({"year": 2018}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_06_30
+        ));
+        assert!(matches_as_of_filter(
+            &json!({"year": 2018}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+
+        // 2. Full-precision date keys (`published_at` > `published` > `upload_date` > `date` >
+        //    `updated` > `created`) take precedence over coarse `year` and 2026 mtime.
+        assert!(matches_as_of_filter(
+            &json!({"published": "2018-05-01", "created": "2026-12-18", "year": 2018}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_06_30
+        ));
+        assert!(matches_as_of_filter(
+            &json!({"upload_date": "2018-05-01", "created": "2026-12-18", "year": 2018}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_06_30
+        ));
+        assert!(matches_as_of_filter(
+            &json!({"date": "2018-03-15", "year": 2018}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_06_30
+        ));
+        assert!(matches_as_of_filter(
+            &json!({"created": "2018-03-15", "year": 2018}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_06_30
+        ));
+
+        // Verify strict priority ordering among `published_at`, `published`, `upload_date`, `date`.
+        assert!(!matches_as_of_filter(
+            &json!({"published_at": "2019-01-15T00:00:00Z", "published": "2018-01-01"}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        assert!(!matches_as_of_filter(
+            &json!({"published": "2019-01-15", "upload_date": "2018-01-01"}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        assert!(!matches_as_of_filter(
+            &json!({"upload_date": "2019-01-15", "date": "2018-01-01"}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+
+        // Malformed higher-priority `published` / `upload_date` fails closed without falling back to `year`.
+        assert!(!matches_as_of_filter(
+            &json!({"published": "not-a-date", "year": 2017}),
+            Some(mtime_2017),
+            None,
+            cutoff_2018_12_31
+        ));
+        assert!(!matches_as_of_filter(
+            &json!({"upload_date": "not-a-date", "year": 2017}),
+            Some(mtime_2017),
+            None,
+            cutoff_2018_12_31
+        ));
+
+        // 3. Strict PIT mode (`strict_as_of = true`) fails closed on undated notes instead of
+        //    falling back to mutable filesystem mtime, while default mode preserves mtime fallback.
+        assert!(matches_as_of_filter_with_strict(
+            &json!({}),
+            Some(mtime_2017),
+            None,
+            cutoff_2018_12_31,
+            false
+        ));
+        assert!(!matches_as_of_filter_with_strict(
+            &json!({}),
+            Some(mtime_2017),
+            None,
+            cutoff_2018_12_31,
+            true
+        ));
+        assert!(!matches_as_of_filter_with_strict(
+            &json!({}),
+            Some(mtime_2026),
+            None,
+            cutoff_2027_01_01,
+            true
+        ));
+        // Notes with explicit frontmatter `year: 2017` still match under strict mode.
+        assert!(matches_as_of_filter_with_strict(
+            &json!({"year": 2017}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31,
+            true
+        ));
+
+        // 4. Strict cutoff validation rejects `strict_as_of` without `as_of` and mtime `as_of_field`.
+        assert!(parse_as_of_cutoff_with_strict(None, None, true).is_err());
+        assert!(parse_as_of_cutoff_with_strict(Some("2018-12-31"), Some("mtime"), true).is_err());
+        assert!(parse_as_of_cutoff_with_strict(Some("2018-12-31"), Some("updated_at"), true).is_err());
+        assert!(parse_as_of_cutoff_with_strict(Some("2018-12-31"), Some("modified"), true).is_err());
+        assert!(parse_as_of_cutoff_with_strict(Some("2018-12-31"), Some("mtime"), false).is_ok());
+        assert!(parse_as_of_cutoff_with_strict(Some("2018-12-31"), Some("year"), true).is_ok());
+        // Defense-in-depth: direct extractor also refuses filesystem mtime when `strict_as_of = true`.
+        assert_eq!(
+            extract_as_of_note_ts_with_strict(&json!({}), Some(mtime_2017), Some("mtime"), true),
+            None
+        );
+        assert!(extract_as_of_note_ts_with_strict(&json!({}), Some(mtime_2017), Some("mtime"), false).is_some());
+
+        // 5. Boolean `published: true/false` flags (Obsidian Digital Garden/Hugo/Quartz/Jekyll)
+        //    are skipped during default key resolution so `date`/`year` still resolve, while
+        //    explicit `as_of_field: "published"` still fails closed on boolean values.
+        assert!(matches_as_of_filter(
+            &json!({"published": true, "date": "2017-06-01"}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        assert!(!matches_as_of_filter(
+            &json!({"published": true, "date": "2017-06-01"}),
+            Some(mtime_2026),
+            Some("published"),
+            cutoff_2018_12_31
+        ));
+
+        // 6. Compact `YYYYMMDD` `upload_date` (unquoted integer or quoted string, e.g. yt-dlp)
+        //    parses as a calendar date rather than 1970s epoch seconds, and malformed small integers
+        //    or invalid 8-digit dates fail closed instead of leaking into historical queries.
+        assert!(!matches_as_of_filter(
+            &json!({"upload_date": 20250601}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        assert!(matches_as_of_filter(
+            &json!({"upload_date": 20180510}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_06_30
+        ));
+        assert!(matches_as_of_filter(
+            &json!({"upload_date": "20180510"}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_06_30
+        ));
+        assert!(!matches_as_of_filter(
+            &json!({"year": 25}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        assert!(!matches_as_of_filter(
+            &json!({"upload_date": 20251345}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        // Genuine 10-digit Unix epoch seconds (e.g. 2017-07-14T02:40:00Z) still resolve cleanly.
+        assert!(matches_as_of_filter(
+            &json!({"known_at_ts": 1_500_000_000}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
         ));
     }
 }

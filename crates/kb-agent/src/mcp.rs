@@ -25,7 +25,10 @@ use tracing::{debug, warn};
 
 use crate::client::AGENT_VERSION;
 use crate::local_index::{OwnedSearchFilters, SearchFilters, SharedVaultIndex, VaultSearchOutput};
-use crate::query::{matches_as_of_filter, matches_frontmatter_filter, parse_as_of_cutoff, validate_frontmatter_filter};
+use crate::query::{
+    matches_as_of_filter_with_strict, matches_frontmatter_filter, parse_as_of_cutoff_with_strict,
+    validate_frontmatter_filter,
+};
 use crate::scanner::ScanError;
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = MCP_DEFAULT_PROTOCOL_VERSION;
@@ -144,6 +147,7 @@ impl McpServer {
         let frontmatter = parsed.frontmatter;
         let as_of = parsed.as_of.map(str::to_owned);
         let as_of_field = parsed.as_of_field.map(str::to_owned);
+        let strict_as_of = parsed.strict_as_of;
         let limit = parsed.limit;
 
         if !self.watcher_active.load(Ordering::Relaxed) || self.index.has_mount_error() {
@@ -167,6 +171,7 @@ impl McpServer {
             frontmatter,
             as_of,
             as_of_field,
+            strict_as_of,
         };
         let filters_active = filters.as_borrowed().is_active();
         match self
@@ -389,6 +394,7 @@ impl McpServer {
             frontmatter: &parsed.frontmatter,
             as_of: parsed.as_of,
             as_of_field: parsed.as_of_field,
+            strict_as_of: parsed.strict_as_of,
         };
         let filters_active = filters.is_active();
         match self
@@ -410,6 +416,7 @@ impl McpServer {
                 "frontmatter",
                 "as_of",
                 "as_of_field",
+                "strict_as_of",
                 "limit",
             ],
         ) {
@@ -460,7 +467,13 @@ impl McpServer {
             Ok(v) => v,
             Err(msg) => return tool_error_result("invalid_args", msg),
         };
-        let as_of_cutoff = match parse_as_of_cutoff(as_of, as_of_field) {
+        let strict_as_of = match optional_bool_arg(args, "strict_as_of") {
+            Ok(v) => v.unwrap_or(false),
+            Err(msg) => return tool_error_result("invalid_args", msg),
+        };
+        let default_strict_as_of = self.index.as_of_no_mtime_fallback();
+        let effective_strict_as_of = strict_as_of || (as_of.is_some() && default_strict_as_of);
+        let as_of_cutoff = match parse_as_of_cutoff_with_strict(as_of, as_of_field, effective_strict_as_of) {
             Ok(v) => v,
             Err(msg) => return tool_error_result("invalid_args", msg),
         };
@@ -496,7 +509,7 @@ impl McpServer {
             }
         };
 
-        let filters_active = !frontmatter.is_empty() || as_of.is_some() || as_of_field.is_some();
+        let filters_active = !frontmatter.is_empty() || as_of.is_some() || as_of_field.is_some() || strict_as_of;
         let mut matching = Vec::new();
         let mut folders = BTreeSet::new();
 
@@ -536,7 +549,13 @@ impl McpServer {
                     continue;
                 }
                 if let Some(cutoff) = as_of_cutoff
-                    && !matches_as_of_filter(&note.frontmatter, note.updated_at, as_of_field, cutoff)
+                    && !matches_as_of_filter_with_strict(
+                        &note.frontmatter,
+                        note.updated_at,
+                        as_of_field,
+                        cutoff,
+                        effective_strict_as_of,
+                    )
                 {
                     continue;
                 }
@@ -595,6 +614,7 @@ impl McpServer {
                 "frontmatter",
                 "as_of",
                 "as_of_field",
+                "strict_as_of",
                 "limit",
             ],
         ) {
@@ -638,7 +658,13 @@ impl McpServer {
             Ok(v) => v,
             Err(msg) => return tool_error_result("invalid_args", msg),
         };
-        let as_of_cutoff = match parse_as_of_cutoff(as_of, as_of_field) {
+        let strict_as_of = match optional_bool_arg(args, "strict_as_of") {
+            Ok(v) => v.unwrap_or(false),
+            Err(msg) => return tool_error_result("invalid_args", msg),
+        };
+        let default_strict_as_of = self.index.as_of_no_mtime_fallback();
+        let effective_strict_as_of = strict_as_of || (as_of.is_some() && default_strict_as_of);
+        let as_of_cutoff = match parse_as_of_cutoff_with_strict(as_of, as_of_field, effective_strict_as_of) {
             Ok(v) => v,
             Err(msg) => return tool_error_result("invalid_args", msg),
         };
@@ -672,7 +698,7 @@ impl McpServer {
             None => None,
         };
 
-        let filters_active = !frontmatter.is_empty() || as_of.is_some() || as_of_field.is_some();
+        let filters_active = !frontmatter.is_empty() || as_of.is_some() || as_of_field.is_some() || strict_as_of;
         let vault_revision: i64;
         let mut collected = Vec::new();
         let mut truncated = false;
@@ -730,7 +756,13 @@ impl McpServer {
                     continue;
                 }
                 if let Some(cutoff) = as_of_cutoff
-                    && !matches_as_of_filter(&note.frontmatter, note.updated_at, as_of_field, cutoff)
+                    && !matches_as_of_filter_with_strict(
+                        &note.frontmatter,
+                        note.updated_at,
+                        as_of_field,
+                        cutoff,
+                        effective_strict_as_of,
+                    )
                 {
                     continue;
                 }
@@ -1195,6 +1227,7 @@ struct ParsedVaultSearchArgs<'a> {
     frontmatter: Vec<TunnelFrontmatterFilter>,
     as_of: Option<&'a str>,
     as_of_field: Option<&'a str>,
+    strict_as_of: bool,
     limit: Option<u32>,
 }
 
@@ -1208,6 +1241,7 @@ fn parse_vault_search_args(args: &Map<String, Value>) -> Result<ParsedVaultSearc
             "frontmatter",
             "as_of",
             "as_of_field",
+            "strict_as_of",
             "limit",
         ],
     )?;
@@ -1222,6 +1256,7 @@ fn parse_vault_search_args(args: &Map<String, Value>) -> Result<ParsedVaultSearc
     let frontmatter = optional_frontmatter_filters_arg(args)?;
     let as_of = optional_string_arg(args, "as_of")?;
     let as_of_field = optional_string_arg(args, "as_of_field")?;
+    let strict_as_of = optional_bool_arg(args, "strict_as_of")?.unwrap_or(false);
     let limit = optional_u32_arg(args, "limit")?;
 
     Ok(ParsedVaultSearchArgs {
@@ -1231,6 +1266,7 @@ fn parse_vault_search_args(args: &Map<String, Value>) -> Result<ParsedVaultSearc
         frontmatter,
         as_of,
         as_of_field,
+        strict_as_of,
         limit,
     })
 }
@@ -2824,5 +2860,275 @@ mod tests {
         assert!(!is_err, "unexpected error for my_secret_kb: {grep_body}");
         assert_eq!(grep_body["returned"], 1);
         assert_eq!(grep_body["hits"][0]["file_path"], "my_secret_kb/docs/guide.md");
+    }
+
+    #[tokio::test]
+    async fn mcp_vault_search_supports_year_as_of_and_strict_no_mtime_fallback() {
+        let vault = TempVault::new("mcp_year_strict_as_of");
+        std::fs::write(
+            vault.dir.join("paper_2017.md"),
+            "---\ntitle: Paper 2017\nyear: 2017\n---\n# Paper 2017\nCross-sectional momentum factor evidence.\n",
+        )
+        .expect("write paper_2017");
+        std::fs::write(
+            vault.dir.join("undated_note.md"),
+            "# Undated Note\nCross-sectional momentum factor scratchpad without frontmatter dates.\n",
+        )
+        .expect("write undated_note");
+
+        let index = SharedVaultIndex::load(&vault.dir).expect("load vault");
+        let mut server = McpServer::new(index.clone(), Arc::new(AtomicBool::new(true)));
+
+        // 1. tools/list advertises strict_as_of on vault_search.
+        let list_resp = server
+            .handle_line(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
+            .expect("tools/list");
+        let search_props = &list_resp["result"]["tools"][0]["inputSchema"]["properties"];
+        assert!(search_props.get("strict_as_of").is_some());
+
+        // 2. Default as_of='2018-12-31' matches `year: 2017` without explicit as_of_field.
+        let resp_year = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_search",
+                        "arguments": {
+                            "query": "Cross-sectional momentum factor",
+                            "as_of": "2018-12-31"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("sync year search");
+        let (is_err, body_year) = parse_tool_json(&resp_year);
+        assert!(!is_err, "unexpected error: {body_year}");
+        let paths_year: Vec<&str> = body_year["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["file_path"].as_str())
+            .collect();
+        assert_eq!(paths_year, vec!["paper_2017.md"]);
+
+        // 3. Per-request `strict_as_of: true` excludes undated_note.md even for as_of='2099-01-01'.
+        let resp_strict = server
+            .handle_line_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_search",
+                        "arguments": {
+                            "query": "Cross-sectional momentum factor",
+                            "as_of": "2099-01-01",
+                            "strict_as_of": true
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .expect("async strict search");
+        let (is_err, body_strict) = parse_tool_json(&resp_strict);
+        assert!(!is_err, "unexpected error: {body_strict}");
+        let paths_strict: Vec<&str> = body_strict["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["file_path"].as_str())
+            .collect();
+        assert_eq!(paths_strict, vec!["paper_2017.md"]);
+
+        // 4. Reject strict_as_of without as_of and non-boolean strict_as_of.
+        let bad_missing = server
+            .handle_line_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_search",
+                        "arguments": {
+                            "query": "momentum",
+                            "strict_as_of": true
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .expect("missing as_of resp");
+        let (is_err, missing_body) = parse_tool_json(&bad_missing);
+        assert!(is_err);
+        assert_eq!(missing_body["error"], "invalid_args");
+
+        let bad_type = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_search",
+                        "arguments": {
+                            "query": "momentum",
+                            "as_of": "2099-01-01",
+                            "strict_as_of": "yes"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("bad type resp");
+        let (is_err, bad_type_body) = parse_tool_json(&bad_type);
+        assert!(is_err);
+        assert_eq!(bad_type_body["error"], "invalid_args");
+
+        // 5. Index-level `--as-of-no-mtime-fallback` excludes undated_note.md without per-call strict_as_of.
+        index.set_as_of_no_mtime_fallback(true);
+        let resp_cfg = server
+            .handle_line_async(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_search",
+                        "arguments": {
+                            "query": "Cross-sectional momentum factor",
+                            "as_of": "2099-01-01"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .expect("index-level strict search");
+        let (is_err, body_cfg) = parse_tool_json(&resp_cfg);
+        assert!(!is_err, "unexpected error: {body_cfg}");
+        let paths_cfg: Vec<&str> = body_cfg["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["file_path"].as_str())
+            .collect();
+        assert_eq!(paths_cfg, vec!["paper_2017.md"]);
+
+        // 6. vault_list and vault_grep honor both `strict_as_of` and index-level `--as-of-no-mtime-fallback`.
+        let list_cfg = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_list",
+                        "arguments": {
+                            "as_of": "2099-01-01"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("index-level strict vault_list");
+        let (is_err, list_body) = parse_tool_json(&list_cfg);
+        assert!(!is_err, "unexpected error: {list_body}");
+        let list_paths: Vec<&str> = list_body["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["file_path"].as_str())
+            .collect();
+        assert_eq!(list_paths, vec!["paper_2017.md"]);
+
+        let grep_cfg = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_grep",
+                        "arguments": {
+                            "pattern": "momentum",
+                            "literal": true,
+                            "as_of": "2099-01-01"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("index-level strict vault_grep");
+        let (is_err, grep_body) = parse_tool_json(&grep_cfg);
+        assert!(!is_err, "unexpected error: {grep_body}");
+        let grep_paths: Vec<&str> = grep_body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["file_path"].as_str())
+            .collect();
+        assert_eq!(grep_paths, vec!["paper_2017.md"]);
+
+        index.set_as_of_no_mtime_fallback(false);
+        let list_strict_arg = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_list",
+                        "arguments": {
+                            "as_of": "2099-01-01",
+                            "strict_as_of": true
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("per-call strict vault_list");
+        let (is_err, list_strict_body) = parse_tool_json(&list_strict_arg);
+        assert!(!is_err, "unexpected error: {list_strict_body}");
+        let list_strict_paths: Vec<&str> = list_strict_body["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["file_path"].as_str())
+            .collect();
+        assert_eq!(list_strict_paths, vec!["paper_2017.md"]);
+
+        let grep_strict_arg = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "vault_grep",
+                        "arguments": {
+                            "pattern": "momentum",
+                            "literal": true,
+                            "as_of": "2099-01-01",
+                            "strict_as_of": true
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .expect("per-call strict vault_grep");
+        let (is_err, grep_strict_body) = parse_tool_json(&grep_strict_arg);
+        assert!(!is_err, "unexpected error: {grep_strict_body}");
+        let grep_strict_paths: Vec<&str> = grep_strict_body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["file_path"].as_str())
+            .collect();
+        assert_eq!(grep_strict_paths, vec!["paper_2017.md"]);
     }
 }

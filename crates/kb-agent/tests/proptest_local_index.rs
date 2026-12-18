@@ -249,6 +249,7 @@ proptest! {
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: scope.clone(),
         }) {
@@ -283,6 +284,7 @@ proptest! {
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope,
         }) {
@@ -314,6 +316,7 @@ proptest! {
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: scope.clone(),
         });

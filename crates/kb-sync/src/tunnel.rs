@@ -19,6 +19,14 @@ pub const TUNNEL_CAPABILITIES_HEADER: &str = "X-Agent-Capabilities";
 /// in [`TunnelToolResult::metadata`].
 pub const TUNNEL_CAPABILITY_SEARCH_FILTERS: &str = "search_filters";
 
+/// Tunnel capability token indicating the agent enforces `strict_as_of` (fail-closed no-mtime-fallback
+/// point-in-time filtering) on [`TunnelRequest::SearchNotes`].
+pub const TUNNEL_CAPABILITY_STRICT_AS_OF: &str = "strict_as_of";
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Metadata key echoed as `true` in [`TunnelToolResult::metadata`] for
 /// [`TunnelRequest::SearchNotes`] whenever `frontmatter`, `as_of`, or `as_of_field` filters
 /// were validated and enforced.
@@ -176,6 +184,8 @@ pub enum TunnelRequest {
         as_of: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         as_of_field: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        strict_as_of: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
         #[serde(default)]
@@ -320,6 +330,7 @@ impl TunnelRequest {
     #[must_use]
     pub fn required_capability(&self) -> Option<&'static str> {
         match self {
+            Self::SearchNotes { strict_as_of: true, .. } => Some(TUNNEL_CAPABILITY_STRICT_AS_OF),
             Self::SearchNotes {
                 frontmatter,
                 as_of,
@@ -721,6 +732,7 @@ mod tests {
                 frontmatter,
                 as_of,
                 as_of_field,
+                strict_as_of,
                 ..
             } => {
                 assert_eq!(query, "capital expenditure");
@@ -728,6 +740,7 @@ mod tests {
                 assert!(frontmatter.is_empty());
                 assert!(as_of.is_none());
                 assert!(as_of_field.is_none());
+                assert!(!strict_as_of);
             }
             other => panic!("expected SearchNotes, got {other:?}"),
         }
@@ -751,6 +764,7 @@ mod tests {
             ],
             as_of: Some("2025-03-15".to_owned()),
             as_of_field: Some("known_at_ts".to_owned()),
+            strict_as_of: true,
             limit: Some(8),
             scope: TunnelScope::default(),
         };
@@ -890,10 +904,16 @@ mod tests {
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         };
         assert_eq!(unfiltered.required_capability(), None);
+        assert!(
+            !serde_json::to_string(&unfiltered)
+                .expect("serialize unfiltered")
+                .contains("strict_as_of")
+        );
 
         let with_fm = TunnelRequest::SearchNotes {
             query: "liquidity".to_owned(),
@@ -906,6 +926,7 @@ mod tests {
             }],
             as_of: None,
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         };
@@ -918,6 +939,7 @@ mod tests {
             frontmatter: Vec::new(),
             as_of: Some("2025-01-01".to_owned()),
             as_of_field: None,
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         };
@@ -930,12 +952,29 @@ mod tests {
             frontmatter: Vec::new(),
             as_of: None,
             as_of_field: Some("known_at_ts".to_owned()),
+            strict_as_of: false,
             limit: Some(5),
             scope: TunnelScope::default(),
         };
         assert_eq!(
             with_as_of_field.required_capability(),
             Some(TUNNEL_CAPABILITY_SEARCH_FILTERS)
+        );
+
+        let with_strict_as_of = TunnelRequest::SearchNotes {
+            query: "liquidity".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: Some("2025-01-01".to_owned()),
+            as_of_field: None,
+            strict_as_of: true,
+            limit: Some(5),
+            scope: TunnelScope::default(),
+        };
+        assert_eq!(
+            with_strict_as_of.required_capability(),
+            Some(TUNNEL_CAPABILITY_STRICT_AS_OF)
         );
         assert_eq!(TunnelRequest::VaultTree.required_capability(), None);
 
