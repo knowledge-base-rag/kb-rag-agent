@@ -717,8 +717,8 @@ fn cli_adaptation_subcommands_roundtrip_enable_inspect_disable_reset_and_mcp_zer
     assert_eq!(pin["entry"]["pinned"], true);
     assert_eq!(pin["entry"]["citation_count"], 9);
 
-    // 5. Enable against unrelated config first -> must NOT mutate unrelated config.json
-    let _ = run_cli(
+    // 5. Enable against unrelated config first -> must NOT mutate unrelated config.json and must report config_enabled: null
+    let unrelated_enabled = run_cli(
         &[
             "--config",
             &unrelated_cfg_str,
@@ -733,8 +733,34 @@ fn cli_adaptation_subcommands_roundtrip_enable_inspect_disable_reset_and_mcp_zer
         &[],
     );
     assert!(
+        unrelated_enabled["config_enabled"].is_null(),
+        "enable against unrelated config must report config_enabled=null, got: {unrelated_enabled}"
+    );
+    assert!(
         load_config(&unrelated_cfg_path).unwrap().adaptation.is_none(),
         "unrelated config.json must never be mutated when targeting another --vault"
+    );
+
+    // 5b. Per-process KB_RAG_ADAPTATION_DIR override must NOT be persisted into matching config.json's state_dir
+    let per_proc_dir = tmp.path().join("ephemeral_env_adapt_dir");
+    let per_proc_dir_str = per_proc_dir.display().to_string();
+    let env_enabled = run_cli(
+        &[
+            "--config",
+            &matching_cfg_str,
+            "adaptation",
+            "enable",
+            "--vault",
+            &vault_str,
+            "--json",
+        ],
+        &[("KB_RAG_ADAPTATION_DIR", &per_proc_dir_str)],
+    );
+    assert_eq!(env_enabled["enabled"], true);
+    assert_eq!(
+        load_config(&matching_cfg_path).unwrap().adaptation_state_dir(),
+        None,
+        "KB_RAG_ADAPTATION_DIR env override must remain per-process and not overwrite config.json state_dir"
     );
 
     // 6. Enable against matching config -> updates both state file (0600) and matching config.json
@@ -955,6 +981,50 @@ fn cli_adaptation_subcommands_roundtrip_enable_inspect_disable_reset_and_mcp_zer
     assert_eq!(reset["status"]["enabled"], false);
     assert_eq!(reset["status"]["state_exists"], false);
     assert!(!state_file_path.exists());
+
+    // 14. Glossary-remove / hub-unpin when no state file exists must report state_exists=false
+    let rm_absent = run_cli(
+        &[
+            "--config",
+            &matching_cfg_str,
+            "adaptation",
+            "glossary-remove",
+            "NISA",
+            "--vault",
+            &vault_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(rm_absent["removed"], false);
+    assert_eq!(rm_absent["status"]["state_exists"], false);
+
+    // 15. Corrupted state file must fail loudly instead of being wiped by mutating CLI commands
+    std::fs::write(&state_file_path, "{corrupt json").expect("write corrupt state");
+    let corrupt_out = Command::new(bin)
+        .args([
+            "--config",
+            &matching_cfg_str,
+            "adaptation",
+            "enable",
+            "--vault",
+            &vault_str,
+        ])
+        .env_remove("KB_RAG_VAULT_PATH")
+        .env_remove("KB_RAG_AGENT_CONFIG")
+        .env_remove("KB_RAG_ADAPTATION_ENABLED")
+        .env_remove("KB_RAG_ADAPTATION_DIR")
+        .output()
+        .expect("run enable on corrupt state");
+    assert!(
+        !corrupt_out.status.success(),
+        "enable must refuse to wipe a corrupted state file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&state_file_path).unwrap(),
+        "{corrupt json",
+        "corrupted state file must remain untouched until user fixes or resets it"
+    );
 
     // Confirm vault files were never touched across the entire lifecycle
     assert_eq!(

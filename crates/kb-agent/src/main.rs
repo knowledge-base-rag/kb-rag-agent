@@ -551,8 +551,8 @@ struct AdaptationTargetArgs {
     /// Single local folder path (alias for single-root `--vault`; also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
     #[arg(long, conflicts_with = "vault")]
     path: Option<PathBuf>,
-    /// Override local adaptation state directory (defaults to ~/.cache/kb-rag-agent/adaptation).
-    #[arg(long, env = "KB_RAG_ADAPTATION_DIR")]
+    /// Override and persist local adaptation state directory (defaults to ~/.cache/kb-rag-agent/adaptation; use KB_RAG_ADAPTATION_DIR env var for a per-process override without modifying config.json).
+    #[arg(long)]
     adaptation_dir: Option<PathBuf>,
     /// Output machine-readable JSON.
     #[arg(long, default_value_t = false)]
@@ -1583,6 +1583,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                         }
                     };
                     let mut last_seen_config_hash = read_config_file_hash(&config_path).ok().flatten();
+                    let mut last_seen_adaptation_hash = read_runtime_adaptation_file_hash(&active_mounts, Some(&cfg));
                     let (relay_hb_tx, mut relay_hb_rx) = mpsc::channel::<(Vec<String>, Result<HeartbeatResponse>)>(4);
                     let mut relay_heartbeat_in_flight = false;
                     let mut relay_heartbeat_dirty = false;
@@ -1679,6 +1680,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                                     &http_client,
                                     &relay_hb_tx,
                                     &mut last_seen_config_hash,
+                                    &mut last_seen_adaptation_hash,
                                     &mut relay_heartbeat_in_flight,
                                     &mut relay_heartbeat_dirty,
                                     &mut last_config_reload_error,
@@ -1701,6 +1703,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                                     &http_client,
                                     &relay_hb_tx,
                                     &mut last_seen_config_hash,
+                                    &mut last_seen_adaptation_hash,
                                     &mut relay_heartbeat_in_flight,
                                     &mut relay_heartbeat_dirty,
                                     &mut last_config_reload_error,
@@ -2560,30 +2563,49 @@ fn load_runtime_adaptation(mounts: &[VaultMount], persisted_cfg: Option<&AgentCo
     load_effective_adaptation(mounts, matching_cfg_adaptation, &adaptation_dir)
 }
 
+fn resolve_runtime_adaptation_state_path(
+    mounts: &[VaultMount],
+    persisted_cfg: Option<&AgentConfig>,
+) -> Option<PathBuf> {
+    let target_fp = vault_adaptation_fingerprint(mounts);
+    let matching_cfg_adaptation = persisted_cfg
+        .filter(|cfg| config_matches_vault_mounts(cfg, &target_fp))
+        .and_then(|cfg| cfg.adaptation.as_ref());
+    let state_dir = matching_cfg_adaptation.and_then(|a| a.state_dir.as_deref());
+    let adaptation_dir = resolve_adaptation_dir(None, state_dir).ok()?;
+    AdaptationStore::new(adaptation_dir).state_path(&target_fp).ok()
+}
+
+fn read_runtime_adaptation_file_hash(mounts: &[VaultMount], persisted_cfg: Option<&AgentConfig>) -> Option<[u8; 32]> {
+    let path = resolve_runtime_adaptation_state_path(mounts, persisted_cfg)?;
+    read_config_file_hash(&path).ok().flatten()
+}
+
 fn update_matching_config_adaptation(
     config_path: &std::path::Path,
     target_fingerprint: &str,
     enabled: bool,
     explicit_state_dir: Option<&std::path::Path>,
-) -> Result<()> {
+) -> Result<Option<AgentAdaptationConfig>> {
     if !config_path.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let Ok(mut cfg) = load_config(config_path) else {
-        return Ok(());
+        return Ok(None);
     };
     if !config_matches_vault_mounts(&cfg, target_fingerprint) {
-        return Ok(());
+        return Ok(None);
     }
     let next_state_dir = explicit_state_dir
         .map(std::path::Path::to_path_buf)
         .or_else(|| cfg.adaptation.as_ref().and_then(|a| a.state_dir.clone()));
-    cfg.adaptation = Some(AgentAdaptationConfig {
+    let next_adapt = AgentAdaptationConfig {
         enabled,
         state_dir: next_state_dir,
-    });
+    };
+    cfg.adaptation = Some(next_adapt.clone());
     save_config(config_path, &cfg)?;
-    Ok(())
+    Ok(Some(next_adapt))
 }
 
 fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationCommands) -> Result<()> {
@@ -2615,7 +2637,7 @@ fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationComma
     match action {
         AdaptationCommands::Status(target) => {
             let (fp, store, state_path, cfg_adapt) = resolve_target(&target)?;
-            let state = store.load(&fp);
+            let state = store.load_strict(&fp)?;
             let report = build_status_report(&fp, &state_path, state.as_ref(), cfg_adapt.as_ref(), env_override);
             if target.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2626,7 +2648,7 @@ fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationComma
         }
         AdaptationCommands::Inspect(target) => {
             let (fp, store, state_path, cfg_adapt) = resolve_target(&target)?;
-            let state = store.load(&fp);
+            let state = store.load_strict(&fp)?;
             let report = build_status_report(&fp, &state_path, state.as_ref(), cfg_adapt.as_ref(), env_override);
             if target.json {
                 let payload = serde_json::json!({
@@ -2641,15 +2663,14 @@ fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationComma
         }
         AdaptationCommands::Enable(target) => {
             let (fp, store, state_path, _) = resolve_target(&target)?;
-            let mut state = store.load(&fp).unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
+            let mut state = store
+                .load_strict(&fp)?
+                .unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
             state.enabled = true;
             state.touch();
             store.save_atomic(&state)?;
-            update_matching_config_adaptation(config_path, &fp, true, target.adaptation_dir.as_deref())?;
-            let next_cfg_adapt = Some(AgentAdaptationConfig {
-                enabled: true,
-                state_dir: target.adaptation_dir.clone(),
-            });
+            let next_cfg_adapt =
+                update_matching_config_adaptation(config_path, &fp, true, target.adaptation_dir.as_deref())?;
             let report = build_status_report(&fp, &state_path, Some(&state), next_cfg_adapt.as_ref(), env_override);
             if target.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2661,17 +2682,14 @@ fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationComma
         }
         AdaptationCommands::Disable(target) => {
             let (fp, store, state_path, _) = resolve_target(&target)?;
-            let mut state = store.load(&fp);
+            let mut state = store.load_strict(&fp)?;
             if let Some(ref mut existing) = state {
                 existing.enabled = false;
                 existing.touch();
                 store.save_atomic(existing)?;
             }
-            update_matching_config_adaptation(config_path, &fp, false, target.adaptation_dir.as_deref())?;
-            let next_cfg_adapt = Some(AgentAdaptationConfig {
-                enabled: false,
-                state_dir: target.adaptation_dir.clone(),
-            });
+            let next_cfg_adapt =
+                update_matching_config_adaptation(config_path, &fp, false, target.adaptation_dir.as_deref())?;
             let report = build_status_report(&fp, &state_path, state.as_ref(), next_cfg_adapt.as_ref(), env_override);
             if target.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2684,11 +2702,8 @@ fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationComma
         AdaptationCommands::Reset(target) => {
             let (fp, store, state_path, _) = resolve_target(&target)?;
             let removed = store.reset(&fp)?;
-            update_matching_config_adaptation(config_path, &fp, false, target.adaptation_dir.as_deref())?;
-            let next_cfg_adapt = Some(AgentAdaptationConfig {
-                enabled: false,
-                state_dir: target.adaptation_dir.clone(),
-            });
+            let next_cfg_adapt =
+                update_matching_config_adaptation(config_path, &fp, false, target.adaptation_dir.as_deref())?;
             let report = build_status_report(&fp, &state_path, None, next_cfg_adapt.as_ref(), env_override);
             if target.json {
                 let payload = serde_json::json!({
@@ -2717,18 +2732,19 @@ fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationComma
             target,
         } => {
             let (fp, store, state_path, mut cfg_adapt) = resolve_target(&target)?;
-            let mut state = store.load(&fp).unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
+            let mut state = store
+                .load_strict(&fp)?
+                .unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
             let (canonical_term, added) = state.add_glossary_expansions(&term, &expansions)?;
             if enable {
                 state.enabled = true;
                 state.touch();
-                update_matching_config_adaptation(config_path, &fp, true, target.adaptation_dir.as_deref())?;
-                cfg_adapt = Some(AgentAdaptationConfig {
-                    enabled: true,
-                    state_dir: target.adaptation_dir.clone(),
-                });
             }
             store.save_atomic(&state)?;
+            if enable {
+                cfg_adapt =
+                    update_matching_config_adaptation(config_path, &fp, true, target.adaptation_dir.as_deref())?;
+            }
             let report = build_status_report(&fp, &state_path, Some(&state), cfg_adapt.as_ref(), env_override);
             if target.json {
                 let payload = serde_json::json!({
@@ -2759,12 +2775,19 @@ fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationComma
             target,
         } => {
             let (fp, store, state_path, cfg_adapt) = resolve_target(&target)?;
-            let mut state = store.load(&fp).unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
-            let removed = state.remove_glossary(&term, expansion.as_deref())?;
-            if removed {
-                store.save_atomic(&state)?;
-            }
-            let report = build_status_report(&fp, &state_path, Some(&state), cfg_adapt.as_ref(), env_override);
+            let mut state = store.load_strict(&fp)?;
+            let removed = if let Some(ref mut existing) = state {
+                let changed = existing.remove_glossary(&term, expansion.as_deref())?;
+                if changed {
+                    store.save_atomic(existing)?;
+                }
+                changed
+            } else {
+                // Validate input syntax even when no state file exists yet.
+                let _ = VaultAdaptationState::new(fp.clone()).remove_glossary(&term, expansion.as_deref())?;
+                false
+            };
+            let report = build_status_report(&fp, &state_path, state.as_ref(), cfg_adapt.as_ref(), env_override);
             if target.json {
                 let payload = serde_json::json!({
                     "removed": removed,
@@ -2787,18 +2810,19 @@ fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationComma
             target,
         } => {
             let (fp, store, state_path, mut cfg_adapt) = resolve_target(&target)?;
-            let mut state = store.load(&fp).unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
+            let mut state = store
+                .load_strict(&fp)?
+                .unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
             let canonical_path = state.pin_hub_note(&rel_path, weight, citations, note)?;
             if enable {
                 state.enabled = true;
                 state.touch();
-                update_matching_config_adaptation(config_path, &fp, true, target.adaptation_dir.as_deref())?;
-                cfg_adapt = Some(AgentAdaptationConfig {
-                    enabled: true,
-                    state_dir: target.adaptation_dir.clone(),
-                });
             }
             store.save_atomic(&state)?;
+            if enable {
+                cfg_adapt =
+                    update_matching_config_adaptation(config_path, &fp, true, target.adaptation_dir.as_deref())?;
+            }
             let report = build_status_report(&fp, &state_path, Some(&state), cfg_adapt.as_ref(), env_override);
             if target.json {
                 let payload = serde_json::json!({
@@ -2824,12 +2848,18 @@ fn run_adaptation_command(config_path: &std::path::Path, action: AdaptationComma
         }
         AdaptationCommands::HubUnpin { rel_path, target } => {
             let (fp, store, state_path, cfg_adapt) = resolve_target(&target)?;
-            let mut state = store.load(&fp).unwrap_or_else(|| VaultAdaptationState::new(fp.clone()));
-            let removed = state.unpin_hub_note(&rel_path)?;
-            if removed {
-                store.save_atomic(&state)?;
-            }
-            let report = build_status_report(&fp, &state_path, Some(&state), cfg_adapt.as_ref(), env_override);
+            let mut state = store.load_strict(&fp)?;
+            let removed = if let Some(ref mut existing) = state {
+                let changed = existing.unpin_hub_note(&rel_path)?;
+                if changed {
+                    store.save_atomic(existing)?;
+                }
+                changed
+            } else {
+                let _ = VaultAdaptationState::new(fp.clone()).unpin_hub_note(&rel_path)?;
+                false
+            };
+            let report = build_status_report(&fp, &state_path, state.as_ref(), cfg_adapt.as_ref(), env_override);
             if target.json {
                 let payload = serde_json::json!({
                     "removed": removed,
@@ -3123,6 +3153,7 @@ async fn sync_llm_config_hot_reload(
     http_client: &AgentClient,
     relay_hb_tx: &mpsc::Sender<(Vec<String>, Result<HeartbeatResponse>)>,
     last_seen_config_hash: &mut Option<[u8; 32]>,
+    last_seen_adaptation_hash: &mut Option<[u8; 32]>,
     relay_heartbeat_in_flight: &mut bool,
     relay_heartbeat_dirty: &mut bool,
     last_config_reload_error: &mut Option<String>,
@@ -3143,14 +3174,10 @@ async fn sync_llm_config_hot_reload(
     .await;
 
     let mut relay_changed = false;
-    match outcome {
+    let (config_valid_for_adaptation, config_changed) = match outcome {
         Ok(eval) => {
-            let config_hash_changed = eval.next_hash != *last_seen_config_hash;
-            if config_hash_changed {
-                let refreshed_cfg = load_config(config_path).ok();
-                let next_adaptation = load_runtime_adaptation(active_mounts, refreshed_cfg.as_ref());
-                index.set_adaptation(next_adaptation);
-            }
+            let changed = eval.next_hash != *last_seen_config_hash;
+            let valid = !matches!(eval.llm_outcome, ConfigLlmReloadOutcome::Error(_));
             match eval.mounts_status {
                 ConfigMountsReloadStatus::Changed(new_mounts) => {
                     let status = ConfigMountsReloadStatus::Changed(new_mounts);
@@ -3229,9 +3256,41 @@ async fn sync_llm_config_hot_reload(
                     }
                 }
             }
+            (valid, changed)
         }
         Err(err) => {
             error!(error = %err, "config hot-reload task panicked");
+            (false, false)
+        }
+    };
+
+    // Hot-reload local adaptation when config.json changed cleanly OR when the per-vault
+    // adaptation JSON file changed on disk; preserve prior state if config.json failed to parse.
+    if config_valid_for_adaptation {
+        let cfg_path_adapt = config_path.to_path_buf();
+        let mounts_adapt = active_mounts.to_vec();
+        let prev_adapt_hash = *last_seen_adaptation_hash;
+        if let Ok(Some((next_adapt_hash, next_adaptation))) = tokio::task::spawn_blocking(move || {
+            let cfg_opt = if cfg_path_adapt.exists() {
+                match load_config(&cfg_path_adapt) {
+                    Ok(c) => Some(c),
+                    Err(_) => return None,
+                }
+            } else {
+                None
+            };
+            let next_hash = read_runtime_adaptation_file_hash(&mounts_adapt, cfg_opt.as_ref());
+            if config_changed || next_hash != prev_adapt_hash {
+                let state = load_runtime_adaptation(&mounts_adapt, cfg_opt.as_ref());
+                Some((next_hash, state))
+            } else {
+                None
+            }
+        })
+        .await
+        {
+            *last_seen_adaptation_hash = next_adapt_hash;
+            index.set_adaptation(next_adaptation);
         }
     }
 
@@ -4313,11 +4372,23 @@ fn resolve_config(
         bail!("missing --vault or --path (or run `kb-rag-agent link` first)");
     };
 
+    let resolved_effective_mounts: Vec<VaultMount> = if mounts.is_empty() {
+        vec![VaultMount {
+            name: String::new(),
+            path: vault_path.clone(),
+        }]
+    } else {
+        mounts.clone()
+    };
+    let resolved_fp = vault_adaptation_fingerprint(&resolved_effective_mounts);
     let previously_synced = persisted.as_ref().is_some_and(|c| c.previously_synced);
     let auto_update = persisted.as_ref().and_then(|c| c.auto_update);
     let ingest_mode = persisted.as_ref().and_then(|c| c.ingest_mode);
     let as_of_no_mtime_fallback = persisted.as_ref().and_then(|c| c.as_of_no_mtime_fallback);
-    let adaptation = persisted.as_ref().and_then(|c| c.adaptation.clone());
+    let adaptation = persisted
+        .as_ref()
+        .filter(|c| config_matches_vault_mounts(c, &resolved_fp))
+        .and_then(|c| c.adaptation.clone());
     let persisted_embeddings = persisted.as_ref().and_then(|c| c.embeddings.clone());
     let llm = resolve_llm_from_env(persisted.and_then(|c| c.llm));
     let embeddings = resolve_embeddings_from_env(persisted_embeddings);

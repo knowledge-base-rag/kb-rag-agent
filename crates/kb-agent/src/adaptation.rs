@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -536,27 +536,136 @@ impl AdaptationStore {
         Ok(self.dir.join(format!("{vault_fingerprint}.json")))
     }
 
+    fn ensure_dir_not_symlink(&self) -> Result<()> {
+        match fs::symlink_metadata(&self.dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to use symlinked adaptation directory '{}'",
+                        self.dir.display()
+                    );
+                }
+                if !meta.is_dir() {
+                    bail!("adaptation directory path '{}' is not a directory", self.dir.display());
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => {
+                Err(err).with_context(|| format!("failed to inspect adaptation directory '{}'", self.dir.display()))
+            }
+        }
+    }
+
+    /// Load and strictly validate the local adaptation state for `vault_fingerprint`.
+    ///
+    /// Returns `Ok(None)` strictly when no state file exists yet (`NotFound`). Refuses symlinks
+    /// (both on `self.dir` and the state file with Unix `dev`/`ino` TOCTOU verification), enforces
+    /// bounded reads (`<= MAX_ADAPTATION_FILE_BYTES`), and returns `Err` on unreadable, corrupted,
+    /// mismatched-fingerprint, or unsupported-schema files so mutating CLI commands never wipe state.
+    pub fn load_strict(&self, vault_fingerprint: &str) -> Result<Option<VaultAdaptationState>> {
+        self.ensure_dir_not_symlink()?;
+        let path = self.state_path(vault_fingerprint)?;
+        let link_meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect adaptation state '{}'", path.display()));
+            }
+        };
+        if link_meta.file_type().is_symlink() {
+            bail!("refusing to read symlinked adaptation state '{}'", path.display());
+        }
+        if !link_meta.is_file() {
+            bail!("adaptation state path '{}' is not a regular file", path.display());
+        }
+        if link_meta.len() > MAX_ADAPTATION_FILE_BYTES as u64 {
+            bail!(
+                "adaptation state '{}' exceeds maximum size ({} > {MAX_ADAPTATION_FILE_BYTES} bytes)",
+                path.display(),
+                link_meta.len()
+            );
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .with_context(|| format!("failed to open adaptation state '{}'", path.display()))?;
+        let opened_meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat opened adaptation state '{}'", path.display()))?;
+        if !opened_meta.is_file() {
+            bail!("opened adaptation state '{}' is not a regular file", path.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if link_meta.dev() != opened_meta.dev() || link_meta.ino() != opened_meta.ino() {
+                bail!(
+                    "adaptation state '{}' changed concurrently while opening (TOCTOU guard)",
+                    path.display()
+                );
+            }
+        }
+        if opened_meta.len() > MAX_ADAPTATION_FILE_BYTES as u64 {
+            bail!(
+                "adaptation state '{}' exceeds maximum size ({} > {MAX_ADAPTATION_FILE_BYTES} bytes)",
+                path.display(),
+                opened_meta.len()
+            );
+        }
+
+        let mut buf = Vec::with_capacity(opened_meta.len().min(MAX_ADAPTATION_FILE_BYTES as u64) as usize);
+        file.take((MAX_ADAPTATION_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("failed to read adaptation state '{}'", path.display()))?;
+        if buf.len() > MAX_ADAPTATION_FILE_BYTES {
+            bail!(
+                "adaptation state '{}' exceeded maximum size ({MAX_ADAPTATION_FILE_BYTES} bytes) during read",
+                path.display()
+            );
+        }
+
+        let raw = String::from_utf8(buf)
+            .with_context(|| format!("adaptation state '{}' is not valid UTF-8", path.display()))?;
+        let parsed: VaultAdaptationState = serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "failed to parse adaptation state '{}' (fix the JSON or run `kb-rag-agent adaptation reset`)",
+                path.display()
+            )
+        })?;
+        if parsed.schema_version != ADAPTATION_SCHEMA_VERSION {
+            bail!(
+                "unsupported adaptation state schema_version {} in '{}' (expected {ADAPTATION_SCHEMA_VERSION})",
+                parsed.schema_version,
+                path.display()
+            );
+        }
+        if parsed.vault_fingerprint != vault_fingerprint {
+            bail!(
+                "adaptation state '{}' fingerprint mismatch (expected '{vault_fingerprint}', found '{}')",
+                path.display(),
+                parsed.vault_fingerprint
+            );
+        }
+        let sanitized = parsed
+            .sanitize_loaded(vault_fingerprint)
+            .context("adaptation state failed sanitization")?;
+        Ok(Some(sanitized))
+    }
+
     /// Load and sanitize the local adaptation state for `vault_fingerprint`.
     ///
-    /// Returns `Ok(None)` when no state file exists or when a corrupted/symlink/mismatched file is
-    /// ignored fail-closed.
+    /// Returns `None` fail-closed when no state file exists or when an unreadable, symlinked,
+    /// oversized, corrupted, or mismatched file is ignored during live search/startup.
     #[must_use]
     pub fn load(&self, vault_fingerprint: &str) -> Option<VaultAdaptationState> {
-        let path = self.state_path(vault_fingerprint).ok()?;
-        let meta = fs::symlink_metadata(&path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
-        }
-        if meta.len() as usize > MAX_ADAPTATION_FILE_BYTES {
-            return None;
-        }
-        let raw = fs::read_to_string(&path).ok()?;
-        let parsed: VaultAdaptationState = serde_json::from_str(&raw).ok()?;
-        parsed.sanitize_loaded(vault_fingerprint)
+        self.load_strict(vault_fingerprint).ok().flatten()
     }
 
     /// Atomically persist `state` under `self.dir/<vault-fingerprint>.json` with `0600` permissions on Unix.
     pub fn save_atomic(&self, state: &VaultAdaptationState) -> Result<PathBuf> {
+        self.ensure_dir_not_symlink()?;
         let target_path = self.state_path(&state.vault_fingerprint)?;
         if let Ok(meta) = fs::symlink_metadata(&target_path)
             && meta.file_type().is_symlink()
@@ -580,6 +689,7 @@ impl AdaptationStore {
 
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("failed to create adaptation directory '{}'", self.dir.display()))?;
+        self.ensure_dir_not_symlink()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -637,6 +747,7 @@ impl AdaptationStore {
     ///
     /// Returns `Ok(true)` if a state file existed and was deleted, `Ok(false)` if already absent.
     pub fn reset(&self, vault_fingerprint: &str) -> Result<bool> {
+        self.ensure_dir_not_symlink()?;
         let target_path = self.state_path(vault_fingerprint)?;
         match fs::symlink_metadata(&target_path) {
             Ok(meta) => {
@@ -881,7 +992,13 @@ pub fn validate_hub_rel_path(raw: &str) -> Result<String> {
     if norm.is_empty() {
         bail!("hub note path cannot be empty");
     }
-    if norm == "_staging" || norm.starts_with("_staging/") {
+    if norm.chars().any(char::is_control) {
+        bail!("hub note path must not contain control characters");
+    }
+    if contains_secret_material(&norm) {
+        bail!("refusing to store secret-like material in local hub note path");
+    }
+    if norm.split('/').any(|seg| seg.eq_ignore_ascii_case("_staging")) {
         bail!("refusing to pin quarantined staging path '{norm}' as a hub note");
     }
     if IgnoreRules::default_rules().is_credential_file(&norm) {
@@ -1238,6 +1355,14 @@ mod tests {
         );
         assert!(state.pin_hub_note(".env", None, None, None).is_err());
         assert!(state.pin_hub_note("_staging/draft.md", None, None, None).is_err());
+        assert!(state.pin_hub_note("_STAGING/draft.md", None, None, None).is_err());
+        assert!(state.pin_hub_note("notes/_staging/draft.md", None, None, None).is_err());
+        assert!(
+            state
+                .pin_hub_note("notes/sk-proj-secret1234567890.md", None, None, None)
+                .is_err()
+        );
+        assert!(state.pin_hub_note("notes/bad\npath.md", None, None, None).is_err());
         assert!(state.pin_hub_note("../escape.md", None, None, None).is_err());
 
         let saved = store.save_atomic(&state).expect("save atomic");
@@ -1275,12 +1400,34 @@ mod tests {
         symlink(&decoy, &target).expect("create symlink");
 
         assert!(store.load(&fp).is_none(), "load must refuse symlinked state files");
+        assert!(
+            store.load_strict(&fp).is_err(),
+            "load_strict must error on symlinked state files"
+        );
         let state = VaultAdaptationState::new(fp.clone());
         assert!(
             store.save_atomic(&state).is_err(),
             "save_atomic must refuse overwriting a symlink"
         );
         assert!(store.reset(&fp).is_err(), "reset must refuse removing a symlink");
+
+        // Symlinked adaptation directory itself must also be rejected across all operations.
+        let real_dir = dir.join("real_dir");
+        fs::create_dir_all(&real_dir).expect("mkdir real_dir");
+        let sym_dir = dir.join("sym_dir");
+        symlink(&real_dir, &sym_dir).expect("symlink dir");
+        let sym_store = AdaptationStore::new(sym_dir);
+        assert!(sym_store.load(&fp).is_none());
+        assert!(sym_store.load_strict(&fp).is_err());
+        assert!(sym_store.save_atomic(&state).is_err());
+        assert!(sym_store.reset(&fp).is_err());
+
+        // Corrupted JSON must fail closed in load_strict instead of returning Ok(None).
+        let corrupt_fp = "99998888777766665555444433332222".to_owned();
+        let corrupt_path = store.state_path(&corrupt_fp).expect("corrupt path");
+        fs::write(&corrupt_path, "{ not valid json").expect("write corrupt json");
+        assert!(store.load(&corrupt_fp).is_none());
+        assert!(store.load_strict(&corrupt_fp).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
