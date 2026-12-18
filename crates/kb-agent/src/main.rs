@@ -348,6 +348,9 @@ enum Commands {
             default_missing_value = "true"
         )]
         as_of_no_mtime_fallback: Option<bool>,
+        /// Repeatable vault-relative glob pattern(s) to exclude from indexing, search, list, grep, and reads (e.g. `--exclude-glob '_templates/**' --exclude-glob 'archive/**'`) without modifying files inside the vault.
+        #[arg(long, action = clap::ArgAction::Append, value_name = "GLOB")]
+        exclude_glob: Vec<String>,
     },
 }
 
@@ -1661,6 +1664,7 @@ async fn run_command(command: Commands, config_path: PathBuf) -> Result<()> {
             vault_scope,
             instructions,
             as_of_no_mtime_fallback,
+            exclude_glob,
         } => {
             let instructions = match instructions {
                 Some(raw) => {
@@ -1672,6 +1676,16 @@ async fn run_command(command: Commands, config_path: PathBuf) -> Result<()> {
                 }
                 None => None,
             };
+            let exclude_globs: Vec<String> = exclude_glob
+                .into_iter()
+                .map(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        bail!("--exclude-glob must not be empty");
+                    }
+                    Ok(trimmed.to_owned())
+                })
+                .collect::<Result<Vec<_>>>()?;
             let mcp_config = McpServerConfig {
                 vault_scope: vault_scope.into(),
                 instructions,
@@ -1702,10 +1716,15 @@ async fn run_command(command: Commands, config_path: PathBuf) -> Result<()> {
             };
 
             let ingest_cache_dir = default_ingest_cache_dir().ok();
-            let index = SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
-                .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
-                .with_embeddings(embeddings_runtime)
-                .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
+            let index = SharedVaultIndex::load_mounts_with_options(
+                &mounts,
+                effective_ingest_mode,
+                ingest_cache_dir,
+                exclude_globs,
+            )
+            .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
+            .with_embeddings(embeddings_runtime)
+            .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
             let watch_paths = index.canonical_roots();
             let status = index.mcp_status();
             info!(
@@ -4999,17 +5018,23 @@ mod tests {
             "in-repo",
             "--instructions",
             "Use for mounted docs/ and research/.",
+            "--exclude-glob",
+            "_templates/**",
+            "--exclude-glob",
+            "archive/**",
         ])
         .expect("parse in-repo mcp");
         match in_repo_cli.command {
             Commands::Mcp {
                 vault_scope,
                 instructions,
+                exclude_glob,
                 ..
             } => {
                 assert_eq!(vault_scope, CliMcpVaultScope::InRepo);
                 assert_eq!(McpVaultScope::from(vault_scope), McpVaultScope::InRepo);
                 assert_eq!(instructions.as_deref(), Some("Use for mounted docs/ and research/."));
+                assert_eq!(exclude_glob, vec!["_templates/**".to_owned(), "archive/**".to_owned()]);
             }
             other => panic!("unexpected command: {other:?}"),
         }

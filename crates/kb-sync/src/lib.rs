@@ -143,6 +143,30 @@ mod tests {
         assert!(rules.is_ignored("notes/old.bak"));
         assert!(rules.is_ignored("drafts/wip.md"));
 
+        // Repeatable CLI/runtime exclude globs combine with defaults and .kb-rag-ignore without disk writes
+        let with_extra = IgnoreRules::from_ignore_content_with_extra(
+            "private/\n",
+            &[
+                "_templates/**".to_owned(),
+                "research/archive/**".to_owned(),
+                "*.draft.md".to_owned(),
+            ],
+        )
+        .expect("parse extra exclude globs");
+        assert!(with_extra.is_ignored("private/diary.md"));
+        assert!(with_extra.is_ignored("_templates"));
+        assert!(with_extra.is_ignored("_templates/analyst-memo.md"));
+        assert!(with_extra.is_ignored("_templates/sub/deep.md"));
+        assert!(with_extra.is_ignored("research/archive"));
+        assert!(with_extra.is_ignored("research/archive/2024.md"));
+        assert!(with_extra.is_ignored("notes/idea.draft.md"));
+        assert!(!with_extra.is_ignored("research/thesis.md"));
+
+        assert!(
+            IgnoreRules::from_ignore_content_with_extra("", &["   ".to_owned()]).is_err(),
+            "empty extra exclude glob must be rejected"
+        );
+
         // Allowed normal files
         assert!(!rules.is_ignored("notes/architecture.md"));
         assert!(!rules.is_ignored("assets/diagram.png"));
