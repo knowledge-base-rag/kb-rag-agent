@@ -92,9 +92,12 @@ const PPR_MIN_ACTIVE_MASS: f64 = 1e-5;
 const PPR_MAX_FRONTIER: usize = 512;
 const PPR_MIN_RESULT_SCORE: f64 = 0.015;
 const PPR_MAX_RESULTS: usize = 5;
-/// Maximum total multiplicative link-authority + query-PPR boost on primary hits (`+35%`),
+/// Maximum total multiplicative link-authority + query-PPR boost on primary BM25 hits (`+35%`),
 /// strictly bounded so irrelevant high-degree hub notes cannot crowd out genuinely matching notes.
 const PRIMARY_LINK_BOOST_MAX: f64 = 0.35;
+/// Tighter multiplicative link-authority cap for post-RRF hybrid semantic scores (`+8%`), whose
+/// rank-reciprocal scores (`1 / (RRF_K + rank)`) have a compressed dynamic range.
+const PRIMARY_RRF_LINK_BOOST_MAX: f64 = 0.08;
 /// Maximum contribution from filtered distinct inbound link degree (`+15%`, log-saturated).
 const PRIMARY_INBOUND_AUTH_WEIGHT: f64 = 0.15;
 /// Distinct filtered inbound link count at which static inbound authority saturates.
@@ -181,6 +184,7 @@ struct IndexedNote {
     file_id: i64,
     rel_path: String,
     rel_path_norm: String,
+    stem_spaced: String,
     abs_path: PathBuf,
     title: String,
     title_norm: String,
@@ -240,6 +244,7 @@ impl IndexedNote {
         is_virtual_ingested: bool,
     ) -> Self {
         let rel_path_norm = normalize_t2s(&rel_path);
+        let stem_spaced = normalize_stem_separators(normalized_file_stem(&rel_path_norm));
         let title_norm = normalize_t2s(&parsed.title);
         let aliases_norm = parsed.aliases.iter().map(|a| normalize_t2s(a)).collect();
         let status_multiplier = compute_status_ranking_multiplier(&parsed.frontmatter_json);
@@ -264,6 +269,7 @@ impl IndexedNote {
             file_id,
             rel_path,
             rel_path_norm,
+            stem_spaced,
             abs_path,
             title: parsed.title,
             title_norm,
@@ -3153,7 +3159,7 @@ impl LocalVaultIndex {
                 score += 10.0;
             }
 
-            if score > 0.0 {
+            if score > 0.0 || matches!(stem_match, StemMatch::Phrase(_)) {
                 // Only run cryptographic freshness verification on matched provenance-bearing candidates.
                 if self.verify_note_source_freshness(note).is_err() {
                     continue;
@@ -3447,6 +3453,11 @@ impl LocalVaultIndex {
             let graph_ppr = self.compute_primary_ppr_graph_mass(&ppr_seeds, scope, &matches_filter);
             let mut seen_sources: HashSet<&str> = HashSet::new();
             let log_sat = (1.0 + PRIMARY_INBOUND_AUTH_SATURATION).ln();
+            let boost_scale = if engine == "local_hybrid_bm25_vec" {
+                PRIMARY_RRF_LINK_BOOST_MAX / PRIMARY_LINK_BOOST_MAX
+            } else {
+                1.0
+            };
 
             for cand in &mut scored {
                 let note = cand.note;
@@ -3461,7 +3472,7 @@ impl LocalVaultIndex {
                 } else {
                     0.0
                 };
-                let link_boost = (inbound_term + ppr_term).min(PRIMARY_LINK_BOOST_MAX);
+                let link_boost = (inbound_term + ppr_term).min(PRIMARY_LINK_BOOST_MAX) * boost_scale;
                 if link_boost > 0.0 {
                     cand.score *= 1.0 + link_boost;
                     cand.link_authority_boosted = true;
@@ -5685,16 +5696,13 @@ impl LocalVaultIndex {
             ranks = next_ranks;
         }
 
-        Some(PprWalkResult {
-            seed_dist,
-            ranks,
-            best_via,
-        })
+        Some(PprWalkResult { ranks, best_via })
     }
 
-    /// Returns the graph-propagated PPR mass (`ranks[v] - teleport[v]`) arriving at each note
-    /// via links from other in-filter notes, subtracting self-teleportation so isolated seeds
-    /// never self-amplify.
+    /// Returns the graph-propagated PPR mass arriving at each note from strictly *other*
+    /// query-matching seeds (`s != v`), tracking per-seed channels across a single walk so
+    /// neither direct teleportation nor 2-hop/multi-hop self-bounce (`A -> X -> A`) can inflate
+    /// a seed note's own link-authority score.
     fn compute_primary_ppr_graph_mass<'a, F>(
         &'a self,
         seed_notes: &[(&'a IndexedNote, f64)],
@@ -5704,15 +5712,94 @@ impl LocalVaultIndex {
     where
         F: Fn(&IndexedNote) -> bool,
     {
-        let Some(walk) = self.run_wikilink_ppr_walk(seed_notes, scope, matches_filter) else {
+        if seed_notes.is_empty() || self.total_links == 0 {
             return HashMap::new();
-        };
-        let mut graph_mass: HashMap<&'a str, f64> = HashMap::with_capacity(walk.ranks.len());
-        for (path, rank) in walk.ranks {
-            let teleport = (1.0 - PPR_DAMPING) * walk.seed_dist.get(path).copied().unwrap_or(0.0);
-            let propagated = (rank - teleport).max(0.0);
-            if propagated >= PPR_MIN_RESULT_SCORE {
-                graph_mass.insert(path, propagated);
+        }
+        let mut seed_paths: Vec<&'a str> = Vec::with_capacity(seed_notes.len().min(PPR_MAX_SEEDS));
+        let mut seed_weights: Vec<f64> = Vec::with_capacity(seed_notes.len().min(PPR_MAX_SEEDS));
+        for &(note, score) in seed_notes.iter().take(PPR_MAX_SEEDS) {
+            let s = score.max(0.0);
+            if s <= 0.0 {
+                continue;
+            }
+            let path = note.rel_path.as_str();
+            if let Some(idx) = seed_paths.iter().position(|&p| p == path) {
+                seed_weights[idx] += s;
+            } else {
+                seed_paths.push(path);
+                seed_weights.push(s);
+            }
+        }
+        let seed_sum: f64 = seed_weights.iter().sum();
+        if seed_paths.is_empty() || seed_sum <= 0.0 {
+            return HashMap::new();
+        }
+        let num_seeds = seed_paths.len();
+        for w in &mut seed_weights {
+            *w /= seed_sum;
+        }
+
+        let mut ranks: HashMap<&'a str, [f64; PPR_MAX_SEEDS]> = HashMap::with_capacity(num_seeds);
+        for (idx, (&path, &w)) in seed_paths.iter().zip(&seed_weights).enumerate() {
+            let mut vec = [0.0_f64; PPR_MAX_SEEDS];
+            vec[idx] = w;
+            ranks.insert(path, vec);
+        }
+
+        let mut neighbors_cache: HashMap<&'a str, Vec<(&'a str, f64)>> = HashMap::new();
+
+        for _ in 0..PPR_ITERATIONS {
+            let mut next_ranks: HashMap<&'a str, [f64; PPR_MAX_SEEDS]> = HashMap::with_capacity(ranks.len() * 2);
+            for (idx, (&path, &w)) in seed_paths.iter().zip(&seed_weights).enumerate() {
+                next_ranks.entry(path).or_insert([0.0; PPR_MAX_SEEDS])[idx] += (1.0 - PPR_DAMPING) * w;
+            }
+
+            let mut active: Vec<(&'a str, f64, [f64; PPR_MAX_SEEDS])> = ranks
+                .into_iter()
+                .filter_map(|(path, channels)| {
+                    let total: f64 = channels[..num_seeds].iter().sum();
+                    (total >= PPR_MIN_ACTIVE_MASS).then_some((path, total, channels))
+                })
+                .collect();
+            if active.len() > PPR_MAX_FRONTIER {
+                active.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(b.0))
+                });
+                active.truncate(PPR_MAX_FRONTIER);
+            }
+
+            for (u_path, _total, channels) in active {
+                let neighbors = neighbors_cache
+                    .entry(u_path)
+                    .or_insert_with(|| self.ppr_neighbors(u_path, scope, matches_filter));
+                if neighbors.is_empty() {
+                    continue;
+                }
+                for &(v_path, prob) in neighbors.iter() {
+                    let dst = next_ranks.entry(v_path).or_insert([0.0; PPR_MAX_SEEDS]);
+                    let factor = PPR_DAMPING * prob;
+                    for (dst_c, &src_c) in dst[..num_seeds].iter_mut().zip(&channels[..num_seeds]) {
+                        *dst_c += factor * src_c;
+                    }
+                }
+            }
+
+            ranks = next_ranks;
+        }
+
+        let mut graph_mass: HashMap<&'a str, f64> = HashMap::with_capacity(ranks.len());
+        for (path, channels) in ranks {
+            let self_seed_idx = seed_paths.iter().position(|&p| p == path);
+            let external: f64 = channels[..num_seeds]
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| self_seed_idx != Some(idx))
+                .map(|(_, &m)| m)
+                .sum();
+            if external >= PPR_MIN_RESULT_SCORE {
+                graph_mass.insert(path, external);
             }
         }
         graph_mass
@@ -6326,7 +6413,6 @@ enum StemMatch {
 }
 
 struct PprWalkResult<'a> {
-    seed_dist: HashMap<&'a str, f64>,
     ranks: HashMap<&'a str, f64>,
     best_via: HashMap<&'a str, (&'a str, f64)>,
 }
@@ -7942,6 +8028,37 @@ fn normalized_file_stem(rel_path_norm: &str) -> &str {
     }
 }
 
+#[inline]
+fn is_compound_ident_byte(b: u8) -> bool {
+    is_ascii_ident_byte(b) || b == b'-' || b == b'.'
+}
+
+/// Returns `true` if `needle` appears in `haystack` bounded on both sides so it is not a prefix
+/// or suffix of a longer compound identifier (e.g., `"us-east"` does not match `"us-east-1"`,
+/// and `"2024-01"` does not match `"2024-01-15"`).
+fn contains_compound_literal_with_boundaries(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let hay_bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = pos == 0 || !is_compound_ident_byte(hay_bytes[pos - 1]);
+        let right_ok = end >= hay_bytes.len() || !is_compound_ident_byte(hay_bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[pos..].chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
+        if start >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
 /// Evaluates whether a note's filename stem matches the query either verbatim (`Exact`, e.g.
 /// `CLOSED_ROUTES.md` for `"closed routes"`) or as a named multi-token / compound-identifier
 /// topic inside a longer synthesis query (`Phrase`, e.g. `CLOSED_ROUTES.md` for
@@ -7960,13 +8077,14 @@ fn evaluate_filename_stem_match(
     if raw_stem.chars().count() < 3 {
         return StemMatch::None;
     }
-    let spaced_stem = normalize_stem_separators(raw_stem);
+    let spaced_stem = note.stem_spaced.as_str();
     if raw_stem == literal_needle || (!spaced_stem.is_empty() && spaced_stem == spaced_query) {
         return StemMatch::Exact;
     }
     if is_compound_identifier(raw_stem)
         && raw_stem.chars().count() >= 4
-        && contains_literal_with_boundaries(literal_needle, raw_stem)
+        && raw_stem.chars().any(|c| c.is_alphabetic() || !c.is_ascii())
+        && contains_compound_literal_with_boundaries(literal_needle, raw_stem)
     {
         return StemMatch::Phrase((1.5 * bm25.idf(raw_stem)).max(0.28 * total_query_idf).clamp(4.0, 12.0));
     }
@@ -7976,10 +8094,18 @@ fn evaluate_filename_stem_match(
     let word_count = spaced_stem.split_whitespace().count();
     let non_ascii_chars = spaced_stem.chars().filter(|c| !c.is_ascii()).count();
     let qualifies = (word_count >= 2 && spaced_stem.chars().count() >= 6) || non_ascii_chars >= 3;
-    if !qualifies || !contains_literal_with_boundaries(spaced_query, &spaced_stem) {
+    if !qualifies {
         return StemMatch::None;
     }
-    let stem_tokens = tokenize_bilingual(&spaced_stem);
+    let matches_in_query = contains_compound_literal_with_boundaries(literal_needle, spaced_stem)
+        || literal_needle.split_whitespace().any(|tok| {
+            let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+            trimmed.contains(['-', '_']) && normalize_stem_separators(trimmed) == spaced_stem
+        });
+    if !matches_in_query {
+        return StemMatch::None;
+    }
+    let stem_tokens = tokenize_bilingual(spaced_stem);
     let min_tokens = if non_ascii_chars >= 3 { 1 } else { 2 };
     if stem_tokens.len() < min_tokens || stem_tokens.iter().all(|t| t.bytes().all(|b| b.is_ascii_digit())) {
         return StemMatch::None;
@@ -7997,21 +8123,27 @@ fn has_concise_bold_literal(text: &str, literal_needle: &str, scratch: &mut Stri
             let open = offset + rel_open;
             let open_ok = !check_ident_edges || open == 0 || !is_ascii_ident_byte(bytes[open - 1]);
             let after_open = open + 2;
+            if !open_ok {
+                offset = after_open;
+                continue;
+            }
             let Some(rel_close) = text[after_open..].find(delim) else {
                 break;
             };
             let close = after_open + rel_close;
             let after_close = close + 2;
             let close_ok = !check_ident_edges || after_close >= bytes.len() || !is_ascii_ident_byte(bytes[after_close]);
-            if open_ok && close_ok {
-                let inner = text[after_open..close].trim();
-                if !inner.is_empty()
-                    && inner.chars().count() <= MAX_DEFINITION_SPAN_CHARS
-                    && inner.split_whitespace().count() <= MAX_DEFINITION_SPAN_WORDS
-                    && line_matches_literal(inner, literal_needle, scratch)
-                {
-                    return true;
-                }
+            if !close_ok {
+                offset = after_open;
+                continue;
+            }
+            let inner = text[after_open..close].trim();
+            if !inner.is_empty()
+                && inner.chars().count() <= MAX_DEFINITION_SPAN_CHARS
+                && inner.split_whitespace().count() <= MAX_DEFINITION_SPAN_WORDS
+                && line_matches_literal(inner, literal_needle, scratch)
+            {
+                return true;
             }
             offset = after_close;
         }
@@ -8108,12 +8240,13 @@ fn line_is_definition_context(visible: &str, literal_needle: &str, scratch: &mut
         return true;
     }
 
-    // 4. Concise key prefix before `:`, `：`, ` — `, ` – `, or ` - ` (excluding URL schemes `://`)
+    // 4. Concise key prefix before `:`, `：`, ` — `, ` – `, or ` - ` (requiring whitespace/EOL after ASCII `:` so identifiers like `CR:008` and URLs `https://` stay intact)
     let rest = strip_list_item_prefix(visible);
     let mut sep_pos: Option<usize> = None;
     for (idx, ch) in rest.char_indices() {
         if ch == ':' {
-            if rest[idx + 1..].starts_with("//") {
+            let after = &rest[idx + 1..];
+            if !after.is_empty() && !after.starts_with([' ', '\t']) {
                 continue;
             }
             sep_pos = Some(idx);
@@ -12811,12 +12944,25 @@ Actual visible finding on line 5.
             "1. CR-008 — Closed leverage route",
             "See **CR-008** for canonical rule.",
             "See __CR-008__ for canonical rule.",
+            "See foo__bar and __CR-008__ for the canonical rule.",
         ] {
             assert!(
                 line_is_definition_context(def_line, "cr-008", &mut scratch),
                 "expected definition context for: {def_line}"
             );
         }
+
+        // Colon-containing identifiers must not split prematurely on internal `:` without whitespace.
+        assert!(line_is_definition_context(
+            "- CR:008 — Closed leverage route",
+            "cr:008",
+            &mut scratch
+        ));
+        assert!(line_is_definition_context(
+            "- err:timeout: Connection timed out",
+            "err:timeout",
+            &mut scratch
+        ));
 
         for non_def_line in [
             "Use this template (e.g. cite CR-008 when noting a closed route).",
@@ -12833,5 +12979,243 @@ Actual visible finding on line 5.
                 "expected non-definition context for: {non_def_line}"
             );
         }
+    }
+
+    #[test]
+    fn stem_match_and_primary_ppr_edge_cases_prevent_prefix_false_matches_and_self_bounce() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb-agent-stem-ppr-edges-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("research")).expect("create research");
+        std::fs::write(dir.join(".kb-rag-vault"), "test\n").expect("write sentinel");
+
+        // Finding #2: date stem `2024-01.md` and prefix stem `us-east.md` must NOT get StemMatch::Phrase
+        // on longer tokens `"2024-01-15 earnings"` or `"us-east-1 outage"`.
+        std::fs::write(
+            dir.join("research/2024-01.md"),
+            "---\ntitle: January Notes\n---\n# January Notes\n\nMonthly earnings summary.\n",
+        )
+        .expect("write 2024-01");
+        std::fs::write(
+            dir.join("research/us-east.md"),
+            "---\ntitle: East Region Overview\n---\n# East Region Overview\n\nGeneral outage playbook.\n",
+        )
+        .expect("write us-east");
+
+        // Finding #3: `research/CR-008.md` omits `CR-008` in title/body while another note indexes `CR-008`.
+        std::fs::write(
+            dir.join("research/CR-008.md"),
+            "---\ntitle: Sleeve Governance\n---\n# Sleeve Governance\n\nUnhedged overnight margin rules.\n",
+        )
+        .expect("write CR-008.md");
+        std::fs::write(
+            dir.join("research/other.md"),
+            "---\ntitle: Other Note\n---\n# Other Note\n\nMentioning CR-008 briefly.\n",
+        )
+        .expect("write other");
+
+        // Finding #4: Seed `seed-a.md` has a single backlink from an isolated non-matching leaf `isolated-x.md`.
+        // `compute_primary_ppr_graph_mass` must NOT self-bounce `seed-a -> isolated-x -> seed-a`.
+        std::fs::write(
+            dir.join("research/seed-a.md"),
+            "---\ntitle: Seed Alpha\n---\n# Seed Alpha\n\nUnique token selfbounce_probe_token.\n",
+        )
+        .expect("write seed-a");
+        std::fs::write(
+            dir.join("research/isolated-x.md"),
+            "---\ntitle: Isolated Leaf\n---\n# Isolated Leaf\n\nLinks once to [[research/seed-a]].\n",
+        )
+        .expect("write isolated-x");
+
+        let index = LocalVaultIndex::load(&dir, false).expect("load index");
+
+        // Verify Finding #2: no stem_match on prefix/date filenames.
+        let date_res = index
+            .mcp_search("2024-01-15 earnings", None, None, Some(10))
+            .expect("search date");
+        if let Some(hit) = date_res.hits.iter().find(|h| h.file_path == "research/2024-01.md") {
+            assert!(
+                !hit.match_reasons.iter().any(|r| r == "stem_match"),
+                "date stem 2024-01.md must not stem_match 2024-01-15: {:?}",
+                hit.match_reasons
+            );
+        }
+        let region_res = index
+            .mcp_search("us-east-1 outage", None, None, Some(10))
+            .expect("search region");
+        if let Some(hit) = region_res.hits.iter().find(|h| h.file_path == "research/us-east.md") {
+            assert!(
+                !hit.match_reasons.iter().any(|r| r == "stem_match"),
+                "prefix stem us-east.md must not stem_match us-east-1: {:?}",
+                hit.match_reasons
+            );
+        }
+
+        // Verify Finding #3: `research/CR-008.md` is recalled for `"review CR-008"` with `stem_match`.
+        let cr_stem_res = index
+            .mcp_search("review CR-008", None, None, Some(10))
+            .expect("search review CR-008");
+        let cr_file_hit = cr_stem_res
+            .hits
+            .iter()
+            .find(|h| h.file_path == "research/CR-008.md")
+            .unwrap_or_else(|| {
+                panic!(
+                    "research/CR-008.md must be recalled via compound filename stem even when body omits CR-008: {:?}",
+                    cr_stem_res.hits.iter().map(|h| &h.file_path).collect::<Vec<_>>()
+                )
+            });
+        assert!(
+            cr_file_hit.match_reasons.iter().any(|r| r == "stem_match"),
+            "expected stem_match on research/CR-008.md: {:?}",
+            cr_file_hit.match_reasons
+        );
+
+        // Verify Finding #4: 2-hop self-bounce `seed-a -> isolated-x -> seed-a` yields zero external PPR mass on seed-a.
+        let seed_a_slot = match index.path_to_ref.get("research/seed-a.md") {
+            Some(FileRef::Note(slot)) => *slot,
+            other => panic!("expected seed-a note slot, got {other:?}"),
+        };
+        let seed_a = index.note_at(seed_a_slot);
+        let graph_mass = index.compute_primary_ppr_graph_mass(&[(seed_a, 10.0)], &TunnelScope::default(), &|_| true);
+        assert!(
+            !graph_mass.contains_key("research/seed-a.md"),
+            "single seed must never self-bounce PPR mass back onto itself: {graph_mass:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hybrid_rrf_mode_bounds_link_authority_and_rewards_definition_context() {
+        use crate::embeddings::MockEmbeddingProvider;
+
+        let base = std::env::temp_dir().join(format!(
+            "kb_hybrid_rrf_link_def_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let vault_dir = base.join("vault");
+        let cache_dir = base.join("vector_cache");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        std::fs::write(vault_dir.join(".kb-rag-vault"), "test\n").unwrap();
+
+        // 1. Boundedness in hybrid RRF:
+        //    `target.md` is #1 BM25 + #1 semantic (cosine 1.0, 0 inbound links).
+        //    `mid-1..3.md` sit at ranks 2..4 (cosine ~0.98).
+        //    `hub.md` is a weaker rank #5 candidate (cosine ~0.95) with 25 inbound links.
+        //    Under PRIMARY_RRF_LINK_BOOST_MAX (+8%), `hub.md` MUST NOT crowd out `target.md`.
+        std::fs::write(
+            vault_dir.join("target.md"),
+            "---\ntitle: Quantum Arbitrage Protocol\nstatus: active\n---\n# Quantum Arbitrage Protocol\n\nQuantum arbitrage liquidity protocol primary specification for settlement.\n",
+        )
+        .unwrap();
+        for i in 1..=3 {
+            std::fs::write(
+                vault_dir.join(format!("mid-{i}.md")),
+                format!(
+                    "---\ntitle: Mid Note {i}\nstatus: active\n---\n# Mid Note {i}\n\nQuantum arbitrage commentary {i} (mid_tier_marker).\n"
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            vault_dir.join("hub.md"),
+            "---\ntitle: Central Directory\nstatus: active\n---\n# Central Directory\n\nBrief mention of settlement (hub_tier_marker).\n",
+        )
+        .unwrap();
+        for i in 1..=25 {
+            std::fs::write(
+                vault_dir.join(format!("ref-{i:02}.md")),
+                format!("# Ref {i:02}\nUnrelated operational log linking to [[hub]].\n"),
+            )
+            .unwrap();
+        }
+
+        // 2. Definition vs Plain exact-literal in hybrid RRF:
+        //    `cr99-plain.md` and `cr99-def.md` have equal semantic similarity; `cr99-def.md` defines `| **CR-099** |`
+        //    while `cr99-plain.md` has a plain passing mention.
+        std::fs::write(
+            vault_dir.join("cr99-plain.md"),
+            "---\ntitle: Memo A\nstatus: active\n---\n# Memo A\n\nPassing prose reference to CR-099 in discussion (cr99_sem).\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vault_dir.join("cr99-def.md"),
+            "---\ntitle: Memo B\nstatus: active\n---\n# Memo B\n\n| **CR-099** | Canonical table definition (cr99_sem) |\n",
+        )
+        .unwrap();
+
+        let provider: Arc<dyn EmbeddingProvider> =
+            Arc::new(MockEmbeddingProvider::new("mock-bge-m3", 8).with_concept_rules(vec![
+                (
+                    "quantum arbitrage liquidity protocol".to_owned(),
+                    vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ),
+                (
+                    "mid_tier_marker".to_owned(),
+                    vec![0.98, 0.199, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ),
+                (
+                    "hub_tier_marker".to_owned(),
+                    vec![0.95, 0.312, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ),
+                ("cr-099".to_owned(), vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                ("cr99_sem".to_owned(), vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            ]));
+
+        let shared = SharedVaultIndex::load(&vault_dir)
+            .expect("load vault")
+            .with_embeddings(Some(EmbeddingRuntime::new(
+                Arc::clone(&provider),
+                Some(cache_dir),
+                Some(0.45),
+            )));
+        shared.sync_embeddings_once().await.expect("sync embeddings");
+
+        // Test 1: Top BM25 + semantic leaf `target.md` must stay #1 ahead of 25-backlink `hub.md` in hybrid RRF.
+        let rrf_res = shared
+            .mcp_search_async("quantum arbitrage liquidity protocol", None, None, Some(10))
+            .await
+            .expect("hybrid rrf search");
+        assert_eq!(rrf_res.engine, "local_hybrid_bm25_vec");
+        assert_eq!(
+            rrf_res.hits.first().map(|h| h.file_path.as_str()),
+            Some("target.md"),
+            "weak 25-backlink hub must not crowd out #1 BM25+#1 semantic leaf in hybrid RRF: {:?}",
+            rrf_res
+                .hits
+                .iter()
+                .map(|h| (&h.file_path, h.score, &h.match_reasons))
+                .collect::<Vec<_>>()
+        );
+
+        // Test 2: ExactLiteralMatch::Definition outranks Plain in hybrid RRF mode.
+        let def_res = shared
+            .mcp_search_async("CR-099", None, None, Some(10))
+            .await
+            .expect("hybrid rrf CR-099");
+        assert_eq!(def_res.engine, "local_hybrid_bm25_vec");
+        assert_eq!(
+            def_res.hits.first().map(|h| h.file_path.as_str()),
+            Some("cr99-def.md"),
+            "definition-context note must outrank plain mention in hybrid RRF: {:?}",
+            def_res
+                .hits
+                .iter()
+                .map(|h| (&h.file_path, h.score, &h.match_reasons))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            def_res.hits[0].match_reasons.iter().any(|r| r == "definition_match"),
+            "expected definition_match in hybrid RRF: {:?}",
+            def_res.hits[0].match_reasons
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
