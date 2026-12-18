@@ -122,6 +122,9 @@ timestamp: 2025-03-15T10:20:30Z
 empty_null: ~
 tagged_num: !custom 99
 tagged_str: !!str 123
+icon: !!binary R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
+published_ts: !!timestamp 2025-03-15T10:20:30Z
+literal_ts_note: \"keep !!timestamp intact\"
 nested:
   items:
     - alpha
@@ -130,6 +133,7 @@ nested:
   2025: fiscal
   true: flag_key
   null: null_key
+  !!timestamp 2025-03-15: ts_key
   [1, 2]: seq_key
 dup_key: first
 dup_key: second
@@ -158,14 +162,18 @@ Body text.
         assert_eq!(fm["date"], "2025-03-15");
         assert_eq!(fm["timestamp"], "2025-03-15T10:20:30Z");
         assert!(fm["empty_null"].is_null());
-        // Tagged values unwrap cleanly to their inner value.
+        // Tagged values (custom, !!str, !!binary with non-UTF-8 bytes, and !!timestamp) unwrap cleanly.
         assert_eq!(fm["tagged_num"], 99);
         assert_eq!(fm["tagged_str"], "123");
+        assert_eq!(fm["icon"], "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
+        assert_eq!(fm["published_ts"], "2025-03-15T10:20:30Z");
+        assert_eq!(fm["literal_ts_note"], "keep !!timestamp intact");
         // Nested sequence & non-string mapping keys.
         assert_eq!(fm["nested"]["items"], serde_json::json!(["alpha", 2, true]));
         assert_eq!(fm["nested"]["2025"], "fiscal");
         assert_eq!(fm["nested"]["true"], "flag_key");
         assert_eq!(fm["nested"]["null"], "null_key");
+        assert_eq!(fm["nested"]["2025-03-15"], "ts_key");
         assert_eq!(fm["nested"]["[1,2]"], "seq_key");
         // Duplicate keys keep last value cleanly.
         assert_eq!(fm["dup_key"], "second");

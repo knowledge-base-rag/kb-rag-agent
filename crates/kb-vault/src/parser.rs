@@ -523,11 +523,24 @@ fn extract_frontmatter(
         strict_booleans: true,
         leading_zero_numbers_as_strings: true,
         allow_numeric_underscores: false,
+        ignore_binary_tag_for_string: true,
         non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::PassThrough,
         with_snippet: false,
     };
-    let json_val = match serde_saphyr::from_str_with_options::<FrontmatterJson>(yaml_slice, yaml_options) {
-        Ok(FrontmatterJson(val)) => val,
+    let parsed_json = match serde_saphyr::from_str_with_options::<FrontmatterJson>(yaml_slice, yaml_options.clone()) {
+        Ok(FrontmatterJson(val)) => Ok(val),
+        Err(first_err) => {
+            if let Some(stripped) = strip_yaml_timestamp_tags(yaml_slice) {
+                serde_saphyr::from_str_with_options::<FrontmatterJson>(&stripped, yaml_options)
+                    .map(|FrontmatterJson(val)| val)
+                    .map_err(|_| first_err)
+            } else {
+                Err(first_err)
+            }
+        }
+    };
+    let json_val = match parsed_json {
+        Ok(val) => val,
         Err(err) => {
             warnings.push(ParseWarning {
                 code: "invalid_frontmatter_yaml".to_owned(),
@@ -671,6 +684,45 @@ impl<'de> Deserialize<'de> for FrontmatterJson {
 
         deserializer.deserialize_any(FrontmatterJsonVisitor)
     }
+}
+
+fn strip_yaml_timestamp_tags(yaml: &str) -> Option<String> {
+    use serde_saphyr::granit_parser::{Event, Parser as YamlParser};
+
+    let mut ranges = Vec::new();
+    for item in YamlParser::new_from_str(yaml) {
+        let (event, span) = item.ok()?;
+        if let Event::Scalar { tag: Some(tag), .. } = event
+            && tag.suffix_in_namespace("tag:yaml.org,2002:").as_deref() == Some("timestamp")
+            && let Some(range) = span.tag_span().and_then(|ts| ts.byte_range())
+        {
+            ranges.push(range);
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+
+    let bytes = yaml.as_bytes();
+    let mut out = String::with_capacity(yaml.len());
+    let mut cursor = 0usize;
+    for range in ranges {
+        if range.start < cursor || range.end > yaml.len() {
+            continue;
+        }
+        out.push_str(&yaml[cursor..range.start]);
+        let mut skip_end = range.end;
+        // Preserve block indentation when a timestamp tag leads a line (e.g. `  !!timestamp 2025-03-15: val`).
+        let line_start = yaml[..range.start].rfind('\n').map_or(0, |pos| pos + 1);
+        if yaml[line_start..range.start].bytes().all(|b| matches!(b, b' ' | b'\t'))
+            && bytes.get(skip_end) == Some(&b' ')
+        {
+            skip_end += 1;
+        }
+        cursor = skip_end;
+    }
+    out.push_str(&yaml[cursor..]);
+    Some(out)
 }
 
 fn frontmatter_key_to_string(val: serde_json::Value) -> String {

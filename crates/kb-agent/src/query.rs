@@ -32,18 +32,47 @@ pub enum DateBoundKind {
 }
 
 fn parse_rfc3339_timestamp(s: &str) -> Option<Timestamp> {
-    // Require strict RFC 3339 timezone suffix (`Z`/`z` or `±HH:MM`) so ISO 8601 basic
-    // offsets like `+0000` or RFC 9557 `[Zone]` annotations continue to fail closed.
-    let bytes = s.as_bytes();
-    let has_rfc3339_tz = matches!(bytes.last(), Some(b'Z' | b'z'))
-        || (bytes.len() >= 6
-            && matches!(bytes[bytes.len() - 6], b'+' | b'-')
-            && bytes[bytes.len() - 5].is_ascii_digit()
-            && bytes[bytes.len() - 4].is_ascii_digit()
-            && bytes[bytes.len() - 3] == b':'
-            && bytes[bytes.len() - 2].is_ascii_digit()
-            && bytes[bytes.len() - 1].is_ascii_digit());
-    if !has_rfc3339_tz {
+    // Require strict RFC 3339 syntax (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`)
+    // so ISO 8601 coarse timestamps (`2024-06-30T09Z`, `2024-06-30T09:30Z`), basic
+    // offsets (`+0000`), and RFC 9557 `[Zone]` annotations continue to fail closed.
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    let is_digits = |slice: &[u8]| slice.iter().all(u8::is_ascii_digit);
+    if !is_digits(&b[0..4])
+        || b[4] != b'-'
+        || !is_digits(&b[5..7])
+        || b[7] != b'-'
+        || !is_digits(&b[8..10])
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || !is_digits(&b[11..13])
+        || b[13] != b':'
+        || !is_digits(&b[14..16])
+        || b[16] != b':'
+        || !is_digits(&b[17..19])
+    {
+        return None;
+    }
+    let mut tz_start = 19;
+    if b.get(tz_start) == Some(&b'.') {
+        tz_start += 1;
+        let frac_start = tz_start;
+        while tz_start < b.len() && b[tz_start].is_ascii_digit() {
+            tz_start += 1;
+        }
+        if tz_start == frac_start {
+            return None;
+        }
+    }
+    let tz = &b[tz_start..];
+    let valid_tz = matches!(tz, [b'Z' | b'z'])
+        || (tz.len() == 6
+            && matches!(tz[0], b'+' | b'-')
+            && is_digits(&tz[1..3])
+            && tz[3] == b':'
+            && is_digits(&tz[4..6]));
+    if !valid_tz {
         return None;
     }
     s.parse::<Timestamp>().ok()
@@ -820,6 +849,58 @@ mod tests {
         let year_start = parse_flexible_timestamp("2026", DateBoundKind::Start).expect("year start");
         let jan1 = parse_flexible_timestamp("2026-01-01", DateBoundKind::Start).expect("jan1");
         assert_eq!(year_start, jan1);
+
+        // Strict RFC 3339 offsets, fractional seconds, separators, and naive UTC formats.
+        let utc_ts = parse_flexible_timestamp("2025-03-14T10:30:00Z", DateBoundKind::Start).expect("utc Z");
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14T19:30:00+09:00", DateBoundKind::Start),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14t05:30:00.500-05:00", DateBoundKind::End),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14 10:30:00z", DateBoundKind::Start),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14 10:30:00", DateBoundKind::Start),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14T10:30:00", DateBoundKind::Start),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14 10:30", DateBoundKind::Start),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025/03/14", DateBoundKind::Start),
+            Some(start)
+        );
+        assert_eq!(parse_flexible_timestamp("20250314", DateBoundKind::End), Some(end));
+
+        // Non-RFC-3339 forms (coarse hour/minute, basic offsets, RFC 9557 zone annotations,
+        // compact timestamps, trailing dot) must fail closed.
+        for rejected in [
+            "2024-06-30T09Z",
+            "2024-06-30T09:30Z",
+            "2024-06-30T09:30+00:00",
+            "2025-03-01 16:30:00+0000",
+            "2025-03-14T10:30:00Z[UTC]",
+            "2025-03-14T10:30:00+09:00[Asia/Tokyo]",
+            "20250314T103000Z",
+            "2025-03-14T10:30:00.Z",
+            "2025-03-14T10:30:00,5Z",
+        ] {
+            assert_eq!(
+                parse_flexible_timestamp(rejected, DateBoundKind::End),
+                None,
+                "expected {rejected:?} to fail closed"
+            );
+        }
     }
 
     #[test]
