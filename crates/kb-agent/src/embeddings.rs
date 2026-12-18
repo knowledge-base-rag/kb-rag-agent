@@ -351,6 +351,12 @@ impl HttpEmbeddingProvider {
     /// Construct a validated [`HttpEmbeddingProvider`] from [`AgentEmbeddingsConfig`].
     pub fn new(config: &AgentEmbeddingsConfig) -> Result<Self> {
         let valid = config.normalized_and_validated()?;
+        if crate::config::is_local_embed_provider(&valid.provider) {
+            bail!(
+                "provider '{}' uses the built-in on-device candle backend, not HttpEmbeddingProvider",
+                valid.provider
+            );
+        }
         let (endpoint_url, is_ollama_native) = resolve_embedding_endpoint_url(&valid.base_url);
         let resolved_prefix_mode = resolve_embedding_prefix_mode(&valid.model, valid.prefix_mode.unwrap_or_default());
 
@@ -1643,6 +1649,7 @@ Elena drank cardamom coffee near the harbor.
             api_key: "sk-test-embed-secret".to_owned(),
             min_cosine: None,
             prefix_mode: None,
+            idle_unload_secs: None,
         })
         .expect("build openai http provider")
         .with_batch_size(2);
@@ -1693,6 +1700,7 @@ Elena drank cardamom coffee near the harbor.
             api_key: String::new(),
             min_cosine: None,
             prefix_mode: None,
+            idle_unload_secs: None,
         })
         .expect("build ollama native provider");
         let one = ollama.embed_one("hello world").await.expect("ollama embed_one");
@@ -2003,6 +2011,7 @@ Real body after inline code span.
             api_key: String::new(),
             min_cosine: None,
             prefix_mode: None,
+            idle_unload_secs: None,
         })
         .expect("build e5 auto provider");
         assert_eq!(e5_auto.resolved_prefix_mode(), ResolvedEmbeddingPrefixMode::E5);
@@ -2028,6 +2037,7 @@ Real body after inline code span.
             api_key: String::new(),
             min_cosine: None,
             prefix_mode: Some(EmbeddingPrefixMode::None),
+            idle_unload_secs: None,
         })
         .expect("build e5 none provider");
         assert_eq!(e5_none.resolved_prefix_mode(), ResolvedEmbeddingPrefixMode::None);
@@ -2046,6 +2056,7 @@ Real body after inline code span.
             api_key: String::new(),
             min_cosine: None,
             prefix_mode: None,
+            idle_unload_secs: None,
         })
         .expect("build bge auto provider");
         assert_eq!(bge_auto.resolved_prefix_mode(), ResolvedEmbeddingPrefixMode::None);
@@ -2064,6 +2075,7 @@ Real body after inline code span.
             api_key: String::new(),
             min_cosine: None,
             prefix_mode: Some(EmbeddingPrefixMode::E5),
+            idle_unload_secs: None,
         })
         .expect("build bge forced e5 provider");
         assert_eq!(bge_forced.resolved_prefix_mode(), ResolvedEmbeddingPrefixMode::E5);

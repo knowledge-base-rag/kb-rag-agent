@@ -180,7 +180,25 @@ By default, `kb-rag-agent` indexes notes locally with pure-Rust BM25, wikilink r
 
 E5-family models (such as `intfloat/multilingual-e5-small`) automatically receive `query: ` / `passage: ` prefixing and a calibrated `0.78` `min_cosine` default (overrideable via `KB_RAG_AGENT_EMBEDDINGS_PREFIX_MODE` and `KB_RAG_AGENT_EMBEDDINGS_MIN_COSINE`). If you have already linked a `config.json` via `kb-rag-agent setup` or `link`, you can also persist embedding settings via `kb-rag-agent configure-embeddings` (and revert to pure BM25 with `kb-rag-agent configure-embeddings --clear`).
 
-Vectors are quantized to scalar `i8` and cached strictly on your machine (`0600` file permissions) with **zero note text persisted** in the cache file.
+#### Zero-Ollama Built-In On-Device Embeddings (Opt-In `--features local-embed`)
+
+To run dense multilingual semantic search completely in-process with **pure Rust (`candle`) and zero Ollama / zero C++ or ONNX DLLs**, build with the opt-in `local-embed` Cargo feature (kept OFF by default so release binaries stay lean):
+
+```bash
+# Build or install with the opt-in pure-Rust candle backend
+cargo build --release -p kb-agent --features local-embed
+
+# Download & SHA-256-verify intfloat/multilingual-e5-small into ~/.cache/kb-rag-agent/models/
+# and enable it in config.json (or pass --download-only for standalone MCP mode)
+kb-rag-agent enable-semantic
+
+# Or launch standalone zero-cloud MCP directly with built-in on-device embeddings
+kb-rag-agent mcp --local-embed --vault /Users/you/Documents/ObsidianVault
+```
+
+- **100% offline reuse after initial download:** Model weights (`config.json`, `tokenizer.json`, `model.safetensors`) are SHA-256-verified, written atomically to `~/.cache/kb-rag-agent/models/<org>/<repo>/` (overrideable via `KB_RAG_AGENT_MODELS_CACHE_DIR` / `KB_RAG_AGENT_HF_ENDPOINT`), and reused offline with zero network calls.
+- **Automatic idle RAM unloading:** Loaded model weights are dropped from RAM after `300s` of inactivity by default (`--idle-unload-secs` / `KB_RAG_AGENT_EMBEDDINGS_IDLE_UNLOAD_SECS`, set `0` to keep resident) and reloaded transparently on the next query.
+- **Same privacy guarantees:** Vectors are quantized to scalar `i8` and cached strictly on your machine (`0600` file permissions) with **zero note text persisted** and **0 bytes of vault text or embeddings ever leaving your device**.
 
 ---
 

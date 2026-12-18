@@ -12,14 +12,15 @@ use kb_agent::cli_query::{format_search_human, format_status_human, parse_frontm
 use kb_agent::client::{AGENT_VERSION, AgentClient};
 use kb_agent::codex_oauth::{CodexLoginOptions, run_codex_oauth_login};
 use kb_agent::config::{
-    AgentConfig, AgentEmbeddingsConfig, AgentLlmConfig, EMBEDDING_PROVIDER_PRESETS, EmbeddingPrefixMode, IngestMode,
-    LLM_PROVIDER_PRESETS, OPENAI_CODEX_DEFAULT_BASE_URL, OPENAI_CODEX_DEFAULT_MODEL,
+    AgentConfig, AgentEmbeddingsConfig, AgentLlmConfig, DEFAULT_LOCAL_EMBED_IDLE_UNLOAD_SECS,
+    DEFAULT_LOCAL_EMBED_MODEL, EMBEDDING_PROVIDER_PRESETS, EmbeddingPrefixMode, IngestMode, LLM_PROVIDER_PRESETS,
+    LOCAL_EMBED_PROVIDER_ID, OPENAI_CODEX_DEFAULT_BASE_URL, OPENAI_CODEX_DEFAULT_MODEL,
     OPENAI_CODEX_DEFAULT_REASONING_EFFORT, OPENAI_CODEX_PROVIDER_ID, VaultMount, canonical_embedding_provider_id,
     canonical_llm_provider_id, canonicalize_and_validate_mounts, clean_canonical_vault_path, default_config_path,
-    default_ingest_cache_dir, default_vector_cache_dir, embedding_provider_display_label,
-    find_embedding_provider_preset, find_llm_provider_preset, is_loopback_endpoint_url, is_openai_codex_provider,
-    load_config, provider_display_label, resolve_vault_mount_specs, save_config, validate_agent_llm_base_url,
-    validate_agent_llm_model, validate_codex_reasoning_effort,
+    default_ingest_cache_dir, default_models_cache_dir, default_vector_cache_dir, embedding_provider_display_label,
+    find_embedding_provider_preset, find_llm_provider_preset, is_local_embed_provider, is_loopback_endpoint_url,
+    is_openai_codex_provider, load_config, provider_display_label, resolve_vault_mount_specs, save_config,
+    validate_agent_llm_base_url, validate_agent_llm_model, validate_codex_reasoning_effort,
 };
 use kb_agent::embeddings::{
     EmbeddingProvider, HttpEmbeddingProvider, default_min_cosine_for_model, is_e5_model_id,
@@ -27,6 +28,12 @@ use kb_agent::embeddings::{
 };
 use kb_agent::ingest::{approve_staging_draft, ingest_status, ingest_vault_documents};
 use kb_agent::llm_relay::AgentLlmRelay;
+#[cfg(feature = "local-embed")]
+use kb_agent::local_embed::LocalCandleEmbeddingProvider;
+use kb_agent::local_embed::{
+    DEFAULT_HF_HUB_BASE_URL, LOCAL_EMBED_FEATURE_ENABLED, ensure_model_files, local_embed_unavailable_error,
+    model_dir_for_id,
+};
 use kb_agent::local_index::{EmbeddingRuntime, SearchFilters, SharedVaultIndex};
 use kb_agent::mcp::{
     McpServerConfig, run_stdio_server_with_config, spawn_detached_stdin, vault_search_json_payload,
@@ -149,13 +156,16 @@ struct ConfigureLlmArgs {
 
 #[derive(Debug, clap::Args)]
 struct ConfigureEmbeddingsArgs {
-    /// Embedding provider preset ID (ollama, lmstudio, vllm, openai, qwen/dashscope, openrouter, jina, custom).
+    /// Use the built-in pure-Rust on-device embedding provider (`candle`, zero Ollama; requires `--features local-embed`).
+    #[arg(long, default_value_t = false, conflicts_with = "clear")]
+    local_embed: bool,
+    /// Embedding provider preset ID (local, ollama, lmstudio, vllm, openai, qwen/dashscope, openrouter, jina, custom).
     #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_PROVIDER")]
     provider: Option<String>,
     /// OpenAI-compatible `/v1` or Ollama `/api/embed` base URL (e.g. http://127.0.0.1:11434/v1).
     #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_BASE_URL")]
     base_url: Option<String>,
-    /// Embedding model ID (e.g. bge-m3, qwen3-embedding:0.6b, nomic-embed-text, text-embedding-3-small).
+    /// Embedding model ID (e.g. intfloat/multilingual-e5-small, bge-m3, nomic-embed-text, text-embedding-3-small).
     #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_MODEL")]
     model: Option<String>,
     /// Optional API key (prefer KB_RAG_AGENT_EMBEDDINGS_API_KEY env var or --api-key-stdin to avoid shell history).
@@ -170,9 +180,44 @@ struct ConfigureEmbeddingsArgs {
     /// Asymmetric query/passage text prefix mode (`auto` [default: E5 query:/passage: for E5 models], `e5`, or `none`).
     #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_PREFIX_MODE")]
     prefix_mode: Option<String>,
+    /// Unload built-in on-device (`local`) model weights from RAM after this many seconds of inactivity (default 300; `0` disables unloading).
+    #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_IDLE_UNLOAD_SECS")]
+    idle_unload_secs: Option<u64>,
     /// Remove saved embeddings configuration (reverts to pure BM25 local search).
     #[arg(long, default_value_t = false)]
     clear: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct EnableSemanticArgs {
+    /// Built-in pure-Rust on-device embedding model ID (defaults to `intfloat/multilingual-e5-small`).
+    #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_MODEL", default_value = DEFAULT_LOCAL_EMBED_MODEL)]
+    model: String,
+    /// Optional calibrated cosine similarity floor (0.0..=1.0; defaults to 0.78 for E5 models, 0.42 otherwise).
+    #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_MIN_COSINE")]
+    min_cosine: Option<f32>,
+    /// Asymmetric query/passage text prefix mode (`auto` [default: E5 query:/passage: for E5 models], `e5`, or `none`).
+    #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_PREFIX_MODE")]
+    prefix_mode: Option<String>,
+    /// Unload model weights from RAM after this many seconds of inactivity (`0` keeps weights resident until exit).
+    #[arg(
+        long,
+        env = "KB_RAG_AGENT_EMBEDDINGS_IDLE_UNLOAD_SECS",
+        default_value_t = DEFAULT_LOCAL_EMBED_IDLE_UNLOAD_SECS
+    )]
+    idle_unload_secs: u64,
+    /// Optional custom HuggingFace Hub / mirror base URL for initial model download (e.g. https://hf-mirror.com).
+    #[arg(long, env = "KB_RAG_AGENT_HF_ENDPOINT")]
+    hf_endpoint: Option<String>,
+    /// Only download and SHA-256-verify model files into the local cache without updating `config.json`.
+    #[arg(long, default_value_t = false)]
+    download_only: bool,
+    /// Save `config.json` without downloading weights immediately (weights will lazy-download on first use).
+    #[arg(long, default_value_t = false, conflicts_with = "download_only")]
+    no_download: bool,
+    /// Force re-download and SHA-256 verification of model files even if already cached locally.
+    #[arg(long, default_value_t = false)]
+    force_download: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -371,6 +416,9 @@ struct McpArgs {
     /// Repeatable vault-relative glob pattern(s) to exclude from indexing, search, list, grep, and reads (e.g. `--exclude-glob '_templates/**' --exclude-glob 'archive/**'`) without modifying files inside the vault.
     #[arg(long, action = clap::ArgAction::Append, value_name = "GLOB")]
     exclude_glob: Vec<String>,
+    /// Enable built-in pure-Rust on-device (`candle`) hybrid semantic search without Ollama or `config.json` (requires `--features local-embed`).
+    #[arg(long, default_value_t = false)]
+    local_embed: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -414,6 +462,13 @@ enum Commands {
     /// Vectors are quantized to scalar `i8` and cached strictly on this PC/NAS (0600, zero chunk
     /// text persisted). Embedding secrets and vectors are NEVER sent to KB-RAG servers.
     ConfigureEmbeddings(Box<ConfigureEmbeddingsArgs>),
+
+    /// Enable built-in pure-Rust on-device semantic search (`candle`, zero Ollama; requires `--features local-embed`).
+    ///
+    /// Lazy-downloads and SHA-256-verifies a compact multilingual embedding model (default
+    /// `intfloat/multilingual-e5-small`) into `~/.cache/kb-rag-agent/models/` for 100% offline reuse
+    /// with automatic idle RAM unloading. Zero bytes of vault text or embeddings leave this machine.
+    EnableSemantic(Box<EnableSemanticArgs>),
 
     /// Optional third-party ChatGPT (Codex) OAuth 2.0 sign-in for local Agent LLM Relay.
     ///
@@ -884,6 +939,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
 
         Commands::ConfigureEmbeddings(args) => {
             let ConfigureEmbeddingsArgs {
+                local_embed,
                 provider,
                 base_url,
                 model,
@@ -891,6 +947,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 api_key_stdin,
                 min_cosine,
                 prefix_mode,
+                idle_unload_secs,
                 clear,
             } = *args;
             if !config_path.exists() {
@@ -911,6 +968,11 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 return Ok(());
             }
 
+            let effective_provider = if local_embed {
+                Some(LOCAL_EMBED_PROVIDER_ID.to_owned())
+            } else {
+                provider
+            };
             let parsed_prefix_mode = prefix_mode
                 .as_deref()
                 .map(str::trim)
@@ -918,19 +980,24 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 .map(str::parse::<EmbeddingPrefixMode>)
                 .transpose()?;
             let emb_cfg = resolve_configure_embeddings_input(
-                provider,
+                effective_provider,
                 base_url,
                 model,
                 api_key,
                 api_key_stdin,
                 min_cosine,
                 parsed_prefix_mode,
+                idle_unload_secs,
                 cfg.embeddings.as_ref(),
             )?;
             let valid = emb_cfg.normalized_and_validated()?;
+            if is_local_embed_provider(&valid.provider) && !LOCAL_EMBED_FEATURE_ENABLED {
+                return Err(local_embed_unavailable_error());
+            }
             let label = embedding_provider_display_label(&valid.provider);
             let has_key = !valid.api_key.is_empty();
-            let is_local = is_loopback_endpoint_url(&valid.base_url);
+            let is_builtin_local = is_local_embed_provider(&valid.provider);
+            let is_local = is_builtin_local || is_loopback_endpoint_url(&valid.base_url);
             let effective_min_cosine = valid
                 .min_cosine
                 .unwrap_or_else(|| default_min_cosine_for_model(&valid.model));
@@ -951,20 +1018,145 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 config_path.display()
             );
             println!("  Provider:    {label}");
-            println!("  Base URL:    {}", valid.base_url);
-            println!("  Model:       {}", valid.model);
-            println!("  Min Cosine:  {effective_min_cosine:.2} ({min_cosine_source})");
+            if is_builtin_local {
+                let effective_idle = valid.idle_unload_secs.unwrap_or(DEFAULT_LOCAL_EMBED_IDLE_UNLOAD_SECS);
+                let models_dir = resolve_models_cache_dir()?;
+                let model_dir = model_dir_for_id(&models_dir, &valid.model)?;
+                println!("  Model:       {}", valid.model);
+                println!("  Model Cache: {}", model_dir.display());
+                println!(
+                    "  Idle Unload: {}",
+                    if effective_idle == 0 {
+                        "disabled (weights stay resident)".to_owned()
+                    } else {
+                        format!("{effective_idle}s inactivity")
+                    }
+                );
+                println!("  Min Cosine:  {effective_min_cosine:.2} ({min_cosine_source})");
+                println!("  Prefix Mode: {configured_prefix_mode} (active: {active_prefix_mode})");
+            } else {
+                println!("  Base URL:    {}", valid.base_url);
+                println!("  Model:       {}", valid.model);
+                println!("  Min Cosine:  {effective_min_cosine:.2} ({min_cosine_source})");
+                println!("  Prefix Mode: {configured_prefix_mode} (active: {active_prefix_mode})");
+                println!(
+                    "  Auth:        {}",
+                    if has_key {
+                        "API key configured (stored locally only in 0600 config.json, NEVER sent to KB-RAG server)"
+                    } else {
+                        "none (local unauthenticated endpoint)"
+                    }
+                );
+            }
+            println!();
+            println!(
+                "{}",
+                format_embeddings_privacy_notice(&valid.provider, &valid.base_url, is_local)
+            );
+            Ok(())
+        }
+
+        Commands::EnableSemantic(args) => {
+            let EnableSemanticArgs {
+                model,
+                min_cosine,
+                prefix_mode,
+                idle_unload_secs,
+                hf_endpoint,
+                download_only,
+                no_download,
+                force_download,
+            } = *args;
+            if !LOCAL_EMBED_FEATURE_ENABLED {
+                return Err(local_embed_unavailable_error());
+            }
+            let parsed_prefix_mode = prefix_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::parse::<EmbeddingPrefixMode>)
+                .transpose()?;
+            let emb_cfg = AgentEmbeddingsConfig {
+                provider: LOCAL_EMBED_PROVIDER_ID.to_owned(),
+                base_url: String::new(),
+                model,
+                api_key: String::new(),
+                min_cosine,
+                prefix_mode: parsed_prefix_mode,
+                idle_unload_secs: Some(idle_unload_secs),
+            }
+            .normalized_and_validated()?;
+
+            let models_dir = resolve_models_cache_dir()?;
+            let hf_url = hf_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_HF_HUB_BASE_URL);
+
+            if !no_download {
+                println!(
+                    "Preparing pure-Rust on-device embedding model '{}' in {}...",
+                    emb_cfg.model,
+                    models_dir.display()
+                );
+                let files = ensure_model_files(&emb_cfg.model, &models_dir, hf_url, force_download, false).await?;
+                let total_mb = files.total_bytes() as f64 / (1024.0 * 1024.0);
+                if files.downloaded_any {
+                    println!(
+                        "Downloaded & verified '{}' ({total_mb:.1} MiB) at {} (ready for 100% offline use).",
+                        files.model_id,
+                        files.model_dir.display()
+                    );
+                } else {
+                    println!(
+                        "Reusing cached '{}' ({total_mb:.1} MiB) at {} (0 network bytes transferred).",
+                        files.model_id,
+                        files.model_dir.display()
+                    );
+                }
+            }
+
+            let effective_min_cosine = emb_cfg
+                .min_cosine
+                .unwrap_or_else(|| default_min_cosine_for_model(&emb_cfg.model));
+            let configured_prefix_mode = emb_cfg.prefix_mode.unwrap_or_default();
+            let active_prefix_mode = resolve_embedding_prefix_mode(&emb_cfg.model, configured_prefix_mode);
+
+            if !download_only {
+                if config_path.exists() {
+                    let mut cfg = load_config(&config_path)?;
+                    cfg.embeddings = Some(emb_cfg.clone());
+                    save_config(&config_path, &cfg)?;
+                    println!(
+                        "Enabled built-in on-device semantic search in {}:",
+                        config_path.display()
+                    );
+                } else {
+                    println!(
+                        "Model ready for standalone zero-cloud MCP mode (no {} found; nothing written to config.json).",
+                        config_path.display()
+                    );
+                    println!("Run MCP with built-in on-device embeddings via:");
+                    println!("  kb-rag-agent mcp --local-embed --vault /path/to/vault");
+                    println!("Or set `KB_RAG_AGENT_EMBEDDINGS_PROVIDER=local` in your MCP client config.");
+                }
+            }
+
+            println!("  Provider:    {}", embedding_provider_display_label(&emb_cfg.provider));
+            println!("  Model:       {}", emb_cfg.model);
+            println!("  Min Cosine:  {effective_min_cosine:.2}");
             println!("  Prefix Mode: {configured_prefix_mode} (active: {active_prefix_mode})");
             println!(
-                "  Auth:        {}",
-                if has_key {
-                    "API key configured (stored locally only in 0600 config.json, NEVER sent to KB-RAG server)"
+                "  Idle Unload: {}",
+                if idle_unload_secs == 0 {
+                    "disabled (weights stay resident)".to_owned()
                 } else {
-                    "none (local unauthenticated endpoint)"
+                    format!("{idle_unload_secs}s inactivity")
                 }
             );
             println!();
-            println!("{}", format_embeddings_privacy_notice(&valid.base_url, is_local));
+            println!("{}", format_embeddings_privacy_notice(&emb_cfg.provider, "", true));
             Ok(())
         }
 
@@ -1863,6 +2055,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 instructions,
                 as_of_no_mtime_fallback,
                 exclude_glob,
+                local_embed,
             } = *args;
             #[inline(never)]
             #[allow(clippy::too_many_arguments)]
@@ -1875,8 +2068,12 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 instructions: Option<String>,
                 as_of_no_mtime_fallback: Option<bool>,
                 exclude_glob: Vec<String>,
+                local_embed: bool,
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>>>> {
                 Box::pin(async move {
+                    if local_embed && !LOCAL_EMBED_FEATURE_ENABLED {
+                        return Err(local_embed_unavailable_error());
+                    }
                     let instructions = match instructions {
                         Some(raw) => {
                             let trimmed = raw.trim();
@@ -1917,10 +2114,17 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                             .as_ref()
                             .is_some_and(AgentConfig::as_of_no_mtime_fallback_enabled)
                     });
-                    let resolved_embeddings = resolve_embeddings_from_env(persisted_embeddings);
+                    let resolved_embeddings = if local_embed {
+                        resolve_local_embed_cli_override(persisted_embeddings)
+                    } else {
+                        resolve_embeddings_from_env(persisted_embeddings)
+                    };
                     let embeddings_runtime = match build_optional_embeddings_runtime(resolved_embeddings.as_ref()) {
                         Ok(rt) => rt,
                         Err(err) => {
+                            if local_embed {
+                                return Err(err);
+                            }
                             warn!(error = %err, "invalid local embeddings config for MCP; continuing in pure BM25 mode");
                             None
                         }
@@ -2089,6 +2293,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 instructions,
                 as_of_no_mtime_fallback,
                 exclude_glob,
+                local_embed,
             )
             .await
         }
@@ -2717,6 +2922,13 @@ fn build_optional_llm_relay(
     }
 }
 
+fn resolve_models_cache_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("KB_RAG_AGENT_MODELS_CACHE_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    default_models_cache_dir()
+}
+
 fn build_optional_embeddings_runtime(cfg: Option<&AgentEmbeddingsConfig>) -> Result<Option<EmbeddingRuntime>> {
     let Some(emb_cfg) = cfg else {
         return Ok(None);
@@ -2724,7 +2936,27 @@ fn build_optional_embeddings_runtime(cfg: Option<&AgentEmbeddingsConfig>) -> Res
     let valid = emb_cfg
         .normalized_and_validated()
         .context("invalid local embeddings configuration in agent config")?;
-    let provider: Arc<dyn EmbeddingProvider> = Arc::new(HttpEmbeddingProvider::new(&valid)?);
+    let provider: Arc<dyn EmbeddingProvider> = if is_local_embed_provider(&valid.provider) {
+        #[cfg(feature = "local-embed")]
+        {
+            let models_dir = resolve_models_cache_dir()?;
+            let hf_endpoint = std::env::var("KB_RAG_AGENT_HF_ENDPOINT")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Arc::new(LocalCandleEmbeddingProvider::from_config(
+                &valid,
+                models_dir,
+                hf_endpoint,
+            )?)
+        }
+        #[cfg(not(feature = "local-embed"))]
+        {
+            return Err(local_embed_unavailable_error());
+        }
+    } else {
+        Arc::new(HttpEmbeddingProvider::new(&valid)?)
+    };
     let cache_dir = std::env::var_os("KB_RAG_AGENT_VECTOR_CACHE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -2732,8 +2964,10 @@ fn build_optional_embeddings_runtime(cfg: Option<&AgentEmbeddingsConfig>) -> Res
     Ok(Some(EmbeddingRuntime::new(provider, cache_dir, valid.min_cosine)))
 }
 
-fn format_embeddings_privacy_notice(base_url: &str, is_loopback: bool) -> String {
-    if is_loopback {
+fn format_embeddings_privacy_notice(provider: &str, base_url: &str, is_loopback: bool) -> String {
+    if is_local_embed_provider(provider) {
+        "Privacy: 100% on-device pure-Rust candle model (zero Ollama, zero network inference).\n  Model weights are cached locally under ~/.cache/kb-rag-agent/models/ and reused 100% offline; quantized i8 vectors are cached locally (0600, zero chunk text persisted) and 0 bytes of vault text or embeddings ever leave this machine.".to_owned()
+    } else if is_loopback {
         format!(
             "Privacy: 100% on-device local endpoint ({base_url}).\n  Note chunks are embedded strictly on this machine; quantized i8 vectors are cached locally (0600, zero chunk text persisted) and NEVER sent to KB-RAG servers."
         )
@@ -2743,7 +2977,7 @@ fn format_embeddings_privacy_notice(base_url: &str, is_loopback: bool) -> String
             .and_then(|u| u.host_str().map(ToOwned::to_owned))
             .unwrap_or_else(|| base_url.to_owned());
         format!(
-            "Privacy Notice: Non-loopback embeddings endpoint selected ({host}).\n  Contextual chunks from indexed notes (excluding .kb-rag-ignore, secrets, _staging/, and review_status: pending) will be sent directly from this agent to your chosen endpoint ({base_url}) to compute vectors.\n  Quantized i8 vectors are cached strictly on this machine (0600, zero chunk text persisted) and NEVER sent to KB-RAG servers.\n  For 100% offline on-device embeddings, run Ollama locally at http://127.0.0.1:11434/v1."
+            "Privacy Notice: Non-loopback embeddings endpoint selected ({host}).\n  Contextual chunks from indexed notes (excluding .kb-rag-ignore, secrets, _staging/, and review_status: pending) will be sent directly from this agent to your chosen endpoint ({base_url}) to compute vectors.\n  Quantized i8 vectors are cached strictly on this machine (0600, zero chunk text persisted) and NEVER sent to KB-RAG servers.\n  For 100% offline on-device embeddings, run `kb-rag-agent enable-semantic` (with `--features local-embed`) or Ollama locally at http://127.0.0.1:11434/v1."
         )
     }
 }
@@ -2757,6 +2991,7 @@ fn resolve_configure_embeddings_input(
     api_key_stdin: bool,
     min_cosine: Option<f32>,
     prefix_mode: Option<EmbeddingPrefixMode>,
+    idle_unload_secs: Option<u64>,
     existing: Option<&AgentEmbeddingsConfig>,
 ) -> Result<AgentEmbeddingsConfig> {
     let stdin_key = if api_key_stdin {
@@ -2776,7 +3011,8 @@ fn resolve_configure_embeddings_input(
         || api_key.is_some()
         || stdin_key.is_some()
         || min_cosine.is_some()
-        || prefix_mode.is_some();
+        || prefix_mode.is_some()
+        || idle_unload_secs.is_some();
 
     let resolved_provider = if let Some(p) = provider.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
         canonical_embedding_provider_id(&p)
@@ -2803,20 +3039,30 @@ fn resolve_configure_embeddings_input(
         }
     };
 
+    let is_builtin_local = is_local_embed_provider(&resolved_provider);
     let preset = find_embedding_provider_preset(&resolved_provider);
     let same_provider = existing.is_some_and(|c| canonical_embedding_provider_id(&c.provider) == resolved_provider);
-    let default_url = same_provider
-        .then(|| existing.map(|c| c.base_url.as_str()).filter(|s| !s.is_empty()))
-        .flatten()
-        .or_else(|| preset.map(|p| p.default_base_url).filter(|s| !s.is_empty()))
-        .unwrap_or("");
+    let default_url = if is_builtin_local {
+        ""
+    } else {
+        same_provider
+            .then(|| existing.map(|c| c.base_url.as_str()).filter(|s| !s.is_empty()))
+            .flatten()
+            .or_else(|| preset.map(|p| p.default_base_url).filter(|s| !s.is_empty()))
+            .unwrap_or("")
+    };
     let default_model = same_provider
         .then(|| existing.map(|c| c.model.as_str()).filter(|s| !s.is_empty()))
         .flatten()
         .or_else(|| preset.map(|p| p.default_model).filter(|s| !s.is_empty()))
         .unwrap_or("");
 
-    let resolved_base_url = if let Some(u) = base_url.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+    let resolved_base_url = if is_builtin_local {
+        base_url
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+    } else if let Some(u) = base_url.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
         u
     } else if has_non_interactive && !default_url.is_empty() {
         default_url.to_owned()
@@ -2861,7 +3107,9 @@ fn resolve_configure_embeddings_input(
         });
 
     let requires_key = preset.is_some_and(|p| p.requires_api_key);
-    let resolved_api_key = if let Some(k) = stdin_key.or(api_key) {
+    let resolved_api_key = if is_builtin_local {
+        stdin_key.or(api_key).map(|k| k.trim().to_owned()).unwrap_or_default()
+    } else if let Some(k) = stdin_key.or(api_key) {
         k.trim().to_owned()
     } else if has_non_interactive {
         if same_endpoint {
@@ -2900,6 +3148,11 @@ fn resolve_configure_embeddings_input(
         min_cosine.or_else(|| same_model_family.then(|| existing.and_then(|c| c.min_cosine)).flatten());
     let resolved_prefix_mode =
         prefix_mode.or_else(|| same_model.then(|| existing.and_then(|c| c.prefix_mode)).flatten());
+    let resolved_idle_unload_secs = idle_unload_secs.or_else(|| {
+        same_provider
+            .then(|| existing.and_then(|c| c.idle_unload_secs))
+            .flatten()
+    });
 
     Ok(AgentEmbeddingsConfig {
         provider: resolved_provider,
@@ -2908,7 +3161,25 @@ fn resolve_configure_embeddings_input(
         api_key: resolved_api_key,
         min_cosine: resolved_min_cosine,
         prefix_mode: resolved_prefix_mode,
+        idle_unload_secs: resolved_idle_unload_secs,
     })
+}
+
+fn resolve_local_embed_cli_override(persisted: Option<AgentEmbeddingsConfig>) -> Option<AgentEmbeddingsConfig> {
+    let env_model = std::env::var("KB_RAG_AGENT_EMBEDDINGS_MODEL").ok();
+    let env_min_cosine = std::env::var("KB_RAG_AGENT_EMBEDDINGS_MIN_COSINE").ok();
+    let env_prefix_mode = std::env::var("KB_RAG_AGENT_EMBEDDINGS_PREFIX_MODE").ok();
+    let env_idle_unload_secs = std::env::var("KB_RAG_AGENT_EMBEDDINGS_IDLE_UNLOAD_SECS").ok();
+    resolve_embeddings_from_env_values(
+        persisted,
+        Some(LOCAL_EMBED_PROVIDER_ID),
+        None,
+        env_model.as_deref(),
+        None,
+        env_min_cosine.as_deref(),
+        env_prefix_mode.as_deref(),
+        env_idle_unload_secs.as_deref(),
+    )
 }
 
 fn resolve_embeddings_from_env(persisted: Option<AgentEmbeddingsConfig>) -> Option<AgentEmbeddingsConfig> {
@@ -2918,6 +3189,7 @@ fn resolve_embeddings_from_env(persisted: Option<AgentEmbeddingsConfig>) -> Opti
     let env_api_key = std::env::var("KB_RAG_AGENT_EMBEDDINGS_API_KEY").ok();
     let env_min_cosine = std::env::var("KB_RAG_AGENT_EMBEDDINGS_MIN_COSINE").ok();
     let env_prefix_mode = std::env::var("KB_RAG_AGENT_EMBEDDINGS_PREFIX_MODE").ok();
+    let env_idle_unload_secs = std::env::var("KB_RAG_AGENT_EMBEDDINGS_IDLE_UNLOAD_SECS").ok();
     resolve_embeddings_from_env_values(
         persisted,
         env_provider.as_deref(),
@@ -2926,6 +3198,7 @@ fn resolve_embeddings_from_env(persisted: Option<AgentEmbeddingsConfig>) -> Opti
         env_api_key.as_deref(),
         env_min_cosine.as_deref(),
         env_prefix_mode.as_deref(),
+        env_idle_unload_secs.as_deref(),
     )
 }
 
@@ -2938,6 +3211,7 @@ fn resolve_embeddings_from_env_values(
     raw_api_key: Option<&str>,
     raw_min_cosine: Option<&str>,
     raw_prefix_mode: Option<&str>,
+    raw_idle_unload_secs: Option<&str>,
 ) -> Option<AgentEmbeddingsConfig> {
     let env_provider = raw_provider
         .map(str::trim)
@@ -2970,6 +3244,16 @@ fn resolve_embeddings_from_env_values(
                     None
                 }
             });
+    let env_idle_unload_secs = raw_idle_unload_secs
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| match s.parse::<u64>() {
+            Ok(secs) => Some(secs),
+            Err(err) => {
+                warn!(error = %err, "ignoring invalid KB_RAG_AGENT_EMBEDDINGS_IDLE_UNLOAD_SECS");
+                None
+            }
+        });
 
     if env_provider.is_none()
         && env_base_url.is_none()
@@ -2977,12 +3261,13 @@ fn resolve_embeddings_from_env_values(
         && env_api_key.is_none()
         && env_min_cosine.is_none()
         && env_prefix_mode.is_none()
+        && env_idle_unload_secs.is_none()
     {
         return persisted;
     }
 
-    // Tuning-only env vars (`min_cosine`, `prefix_mode`) must never fabricate an invalid empty
-    // embeddings config when no endpoint/provider/model is configured.
+    // Tuning-only env vars (`min_cosine`, `prefix_mode`, `idle_unload_secs`) must never fabricate
+    // an invalid empty embeddings config when no endpoint/provider/model is configured.
     if persisted.is_none()
         && env_provider.is_none()
         && env_base_url.is_none()
@@ -2998,20 +3283,25 @@ fn resolve_embeddings_from_env_values(
             .or_else(|| persisted.as_ref().map(|c| c.provider.as_str()))
             .unwrap_or("custom"),
     );
+    let is_builtin_local = is_local_embed_provider(&provider);
     let same_provider = persisted
         .as_ref()
         .is_some_and(|c| canonical_embedding_provider_id(&c.provider) == provider);
     let preset = find_embedding_provider_preset(&provider);
-    let base_url = env_base_url
-        .or_else(|| {
-            if same_provider {
-                persisted.as_ref().map(|c| c.base_url.clone())
-            } else {
-                None
-            }
-        })
-        .or_else(|| preset.map(|p| p.default_base_url.to_owned()).filter(|s| !s.is_empty()))
-        .unwrap_or_default();
+    let base_url = if is_builtin_local {
+        env_base_url.unwrap_or_default()
+    } else {
+        env_base_url
+            .or_else(|| {
+                if same_provider {
+                    persisted.as_ref().map(|c| c.base_url.clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| preset.map(|p| p.default_base_url.to_owned()).filter(|s| !s.is_empty()))
+            .unwrap_or_default()
+    };
     let model = env_model
         .or_else(|| {
             if same_provider {
@@ -3037,15 +3327,19 @@ fn resolve_embeddings_from_env_values(
         && persisted
             .as_ref()
             .is_some_and(|c| is_e5_model_id(&c.model) == is_e5_model_id(&model));
-    let api_key = env_api_key
-        .or_else(|| {
-            if same_endpoint {
-                persisted.as_ref().map(|c| c.api_key.clone())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default();
+    let api_key = if is_builtin_local {
+        env_api_key.unwrap_or_default()
+    } else {
+        env_api_key
+            .or_else(|| {
+                if same_endpoint {
+                    persisted.as_ref().map(|c| c.api_key.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+    };
     let min_cosine = env_min_cosine.or_else(|| {
         if same_model_family {
             persisted.as_ref().and_then(|c| c.min_cosine)
@@ -3060,6 +3354,13 @@ fn resolve_embeddings_from_env_values(
             None
         }
     });
+    let idle_unload_secs = env_idle_unload_secs.or_else(|| {
+        if same_provider {
+            persisted.as_ref().and_then(|c| c.idle_unload_secs)
+        } else {
+            None
+        }
+    });
 
     Some(AgentEmbeddingsConfig {
         provider,
@@ -3068,6 +3369,7 @@ fn resolve_embeddings_from_env_values(
         api_key,
         min_cosine,
         prefix_mode,
+        idle_unload_secs,
     })
 }
 
@@ -5096,21 +5398,38 @@ mod tests {
             other => panic!("expected ConfigureEmbeddings, got {other:?}"),
         }
 
-        let resolved =
-            resolve_configure_embeddings_input(Some("ollama".to_owned()), None, None, None, false, None, None, None)
-                .expect("resolve ollama preset defaults")
-                .normalized_and_validated()
-                .expect("validate ollama preset");
+        let resolved = resolve_configure_embeddings_input(
+            Some("ollama".to_owned()),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("resolve ollama preset defaults")
+        .normalized_and_validated()
+        .expect("validate ollama preset");
         assert_eq!(resolved.base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(resolved.model, "bge-m3");
         assert_eq!(resolved.prefix_mode, None);
 
-        let local_notice =
-            format_embeddings_privacy_notice(&resolved.base_url, is_loopback_endpoint_url(&resolved.base_url));
+        let local_notice = format_embeddings_privacy_notice(
+            &resolved.provider,
+            &resolved.base_url,
+            is_loopback_endpoint_url(&resolved.base_url),
+        );
         assert!(local_notice.contains("100% on-device"));
         assert!(local_notice.contains("NEVER sent to KB-RAG servers"));
 
+        let builtin_notice = format_embeddings_privacy_notice("local", "", true);
+        assert!(builtin_notice.contains("pure-Rust candle"));
+        assert!(builtin_notice.contains("0 bytes"));
+
         let cloud_notice = format_embeddings_privacy_notice(
+            "openai",
             "https://api.openai.com/v1",
             is_loopback_endpoint_url("https://api.openai.com/v1"),
         );
@@ -5126,6 +5445,7 @@ mod tests {
             api_key: "sk-embedding-secret-never-sent".to_owned(),
             min_cosine: Some(0.4),
             prefix_mode: None,
+            idle_unload_secs: None,
         };
         let hb = build_heartbeat_request(
             "online".to_owned(),
@@ -5189,6 +5509,7 @@ mod tests {
             api_key: String::new(),
             min_cosine: Some(0.81),
             prefix_mode: Some(EmbeddingPrefixMode::None),
+            idle_unload_secs: None,
         };
 
         // Updating endpoint on the SAME model preserves both explicit min_cosine and prefix_mode.
@@ -5198,6 +5519,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             None,
             Some(&existing_e5),
@@ -5216,6 +5538,7 @@ mod tests {
             false,
             None,
             None,
+            None,
             Some(&existing_e5),
         )
         .expect("same-family switch");
@@ -5230,6 +5553,7 @@ mod tests {
             Some("BAAI/bge-base-en-v1.5".to_owned()),
             None,
             false,
+            None,
             None,
             None,
             Some(&existing_e5),
@@ -5247,6 +5571,7 @@ mod tests {
             api_key: String::new(),
             min_cosine: Some(0.42),
             prefix_mode: None,
+            idle_unload_secs: None,
         };
         let bge_to_e5 = resolve_configure_embeddings_input(
             Some("custom".to_owned()),
@@ -5254,6 +5579,7 @@ mod tests {
             Some("intfloat/multilingual-e5-small".to_owned()),
             None,
             false,
+            None,
             None,
             None,
             Some(&existing_bge),
@@ -5271,6 +5597,7 @@ mod tests {
             false,
             Some(0.65),
             Some(EmbeddingPrefixMode::E5),
+            None,
             Some(&existing_e5),
         )
         .expect("explicit override on switch");
@@ -5278,13 +5605,22 @@ mod tests {
         assert_eq!(explicit_override.prefix_mode, Some(EmbeddingPrefixMode::E5));
 
         // Env resolution: tuning-only env vars with no persisted config return None (never fabricate empty URL/model).
-        assert!(resolve_embeddings_from_env_values(None, None, None, None, None, None, Some("auto")).is_none());
-        assert!(resolve_embeddings_from_env_values(None, None, None, None, None, Some("0.78"), None).is_none());
+        assert!(resolve_embeddings_from_env_values(None, None, None, None, None, None, Some("auto"), None).is_none());
+        assert!(resolve_embeddings_from_env_values(None, None, None, None, None, Some("0.78"), None, None).is_none());
+        assert!(resolve_embeddings_from_env_values(None, None, None, None, None, None, None, Some("120")).is_none());
 
         // Env resolution: invalid prefix_mode falls back cleanly; cross-family model override drops stale min_cosine & prefix_mode.
-        let env_invalid_prefix =
-            resolve_embeddings_from_env_values(Some(existing_e5.clone()), None, None, None, None, None, Some("bogus"))
-                .expect("persisted config preserved on invalid env prefix_mode");
+        let env_invalid_prefix = resolve_embeddings_from_env_values(
+            Some(existing_e5.clone()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("bogus"),
+            None,
+        )
+        .expect("persisted config preserved on invalid env prefix_mode");
         assert_eq!(env_invalid_prefix.prefix_mode, Some(EmbeddingPrefixMode::None));
         assert_eq!(env_invalid_prefix.min_cosine, Some(0.81));
 
@@ -5293,6 +5629,7 @@ mod tests {
             None,
             None,
             Some("BAAI/bge-base-en-v1.5"),
+            None,
             None,
             None,
             None,
@@ -5310,11 +5647,138 @@ mod tests {
             None,
             None,
             Some("E5"),
+            None,
         )
         .expect("env model override within e5 family");
         assert_eq!(env_same_family.model, "intfloat/multilingual-e5-base");
         assert_eq!(env_same_family.min_cosine, Some(0.81));
         assert_eq!(env_same_family.prefix_mode, Some(EmbeddingPrefixMode::E5));
+    }
+
+    #[test]
+    fn cli_parses_enable_semantic_local_embed_flags_and_feature_gate_behavior() {
+        use clap::Parser;
+        use kb_agent::config::{AgentEmbeddingsConfig, DEFAULT_LOCAL_EMBED_MODEL, LOCAL_EMBED_PROVIDER_ID};
+
+        use super::{
+            Cli, Commands, build_optional_embeddings_runtime, resolve_configure_embeddings_input,
+            resolve_embeddings_from_env_values,
+        };
+
+        // 1. `enable-semantic` subcommand parsing.
+        let parsed = Cli::try_parse_from([
+            "kb-rag-agent",
+            "enable-semantic",
+            "--model",
+            "intfloat/multilingual-e5-small",
+            "--idle-unload-secs",
+            "120",
+            "--download-only",
+        ])
+        .expect("parse enable-semantic");
+        match parsed.command {
+            Commands::EnableSemantic(args) => {
+                assert_eq!(args.model, DEFAULT_LOCAL_EMBED_MODEL);
+                assert_eq!(args.idle_unload_secs, 120);
+                assert!(args.download_only);
+                assert!(!args.no_download);
+                assert!(!args.force_download);
+            }
+            other => panic!("expected EnableSemantic, got {other:?}"),
+        }
+
+        // 2. `configure-embeddings --local-embed` & `mcp --local-embed` parsing.
+        let cfg_cli = Cli::try_parse_from([
+            "kb-rag-agent",
+            "configure-embeddings",
+            "--local-embed",
+            "--idle-unload-secs",
+            "60",
+        ])
+        .expect("parse configure-embeddings --local-embed");
+        match cfg_cli.command {
+            Commands::ConfigureEmbeddings(args) => {
+                assert!(args.local_embed);
+                assert_eq!(args.idle_unload_secs, Some(60));
+            }
+            other => panic!("expected ConfigureEmbeddings, got {other:?}"),
+        }
+
+        let mcp_cli = Cli::try_parse_from(["kb-rag-agent", "mcp", "--local-embed", "--vault", "/tmp/kb"])
+            .expect("parse mcp --local-embed");
+        match mcp_cli.command {
+            Commands::Mcp(args) => assert!(args.local_embed),
+            other => panic!("expected Mcp, got {other:?}"),
+        }
+
+        // 3. Switching from Ollama -> local via configure-embeddings or env clears stale base_url & api_key.
+        let persisted_ollama = AgentEmbeddingsConfig {
+            provider: "ollama".to_owned(),
+            base_url: "http://127.0.0.1:11434/v1".to_owned(),
+            model: "bge-m3".to_owned(),
+            api_key: "sk-stale".to_owned(),
+            min_cosine: Some(0.42),
+            prefix_mode: None,
+            idle_unload_secs: None,
+        };
+        let resolved_local = resolve_configure_embeddings_input(
+            Some(LOCAL_EMBED_PROVIDER_ID.to_owned()),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            Some(180),
+            Some(&persisted_ollama),
+        )
+        .expect("resolve local preset")
+        .normalized_and_validated()
+        .expect("validate local preset");
+        assert_eq!(resolved_local.provider, LOCAL_EMBED_PROVIDER_ID);
+        assert!(resolved_local.base_url.is_empty());
+        assert!(resolved_local.api_key.is_empty());
+        assert_eq!(resolved_local.model, DEFAULT_LOCAL_EMBED_MODEL);
+        assert_eq!(resolved_local.idle_unload_secs, Some(180));
+
+        let env_local = resolve_embeddings_from_env_values(
+            Some(persisted_ollama),
+            Some("candle"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("90"),
+        )
+        .expect("env override to local")
+        .normalized_and_validated()
+        .expect("validate env local");
+        assert_eq!(env_local.provider, LOCAL_EMBED_PROVIDER_ID);
+        assert!(env_local.base_url.is_empty());
+        assert!(env_local.api_key.is_empty());
+        assert_eq!(env_local.model, DEFAULT_LOCAL_EMBED_MODEL);
+        assert_eq!(env_local.idle_unload_secs, Some(90));
+
+        // 4. Runtime construction obeys the `local-embed` Cargo feature gate cleanly.
+        let runtime_res = build_optional_embeddings_runtime(Some(&resolved_local));
+        #[cfg(feature = "local-embed")]
+        {
+            let rt = runtime_res
+                .expect("local-embed feature build constructs candle runtime")
+                .expect("runtime present");
+            assert_eq!(rt.provider.model_id(), DEFAULT_LOCAL_EMBED_MODEL);
+            assert_eq!(rt.provider.cache_key(), "intfloat/multilingual-e5-small|prefix=e5");
+            assert!((rt.min_cosine - kb_agent::embeddings::E5_DEFAULT_EMBEDDINGS_MIN_COSINE).abs() < 1e-6);
+        }
+        #[cfg(not(feature = "local-embed"))]
+        {
+            let err = match runtime_res {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("default build without local-embed must return clear error"),
+            };
+            assert!(err.contains("--features local-embed"), "got: {err}");
+        }
     }
 
     #[test]
