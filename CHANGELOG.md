@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`--features local-embed` CI guard & release packaging decision:**
+  - Added a dedicated `Check (local-embed)` CI job in `.github/workflows/ci.yml` running `cargo clippy -p kb-agent --all-targets --features local-embed -- -D warnings` and `cargo test -p kb-agent --features local-embed` on `ubuntu-latest` so the opt-in pure-Rust `candle` embedding backend stays continuously verified while keeping default release binaries lean.
+  - Documented the `v0.12.0` release packaging decision in `README.md`: keep `release.yml` shipping lean default binaries (`20.09 MiB` stripped / `8.40 MiB` `.gz` vs. `23.40 MiB` / `9.51 MiB` `.gz` and ~2.4× longer clean release compile time with `--features local-embed`), with `cargo install kb-agent --features local-embed` as the supported opt-in path.
+
+### Changed
+
+- **Lower peak RAM for `--features local-embed` (`LocalCandleEmbeddingProvider`):**
+  - Replaced full-file `std::fs::read` safetensors loading with a safe-Rust streaming `SimpleBackend` (`StreamingSafetensorsBackend`, zero `unsafe` mmap, zero duplicate 449 MiB buffer), pre-scaled `Q` before attention `matmul` with eager intermediate tensor drops, and switched `DEFAULT_LOCAL_EMBED_BATCH_SIZE` from `16` to `4` with order-preserving length-bucketed micro-batching.
+  - Verified on real `intfloat/multilingual-e5-small` weights (100% offline cache reuse): cut indexing peak RSS by `-70.4%` (`2,990 MiB -> 884 MiB`) and peak physical footprint by `-62.2%` (`3,066 MiB -> 1,159 MiB`) with bit-exact embedding parity (`0.00e0` diff) and automatic idle-unload reclamation down to `38.2 MiB` physical footprint.
+
 ## [0.11.0] - 2026-12-18
 
 ### Added

@@ -38,8 +38,9 @@ pub const LOCAL_EMBED_FEATURE_ENABLED: bool = cfg!(feature = "local-embed");
 /// Default public HuggingFace Hub base URL used strictly for initial lazy download of model files.
 pub const DEFAULT_HF_HUB_BASE_URL: &str = "https://huggingface.co";
 
-/// Default batch size for CPU on-device embedding inference (balances throughput and peak RAM).
-pub const DEFAULT_LOCAL_EMBED_BATCH_SIZE: usize = 16;
+/// Default batch size for CPU on-device embedding inference (balances throughput and peak RAM:
+/// keeps `[B, H, S, S]` attention buffers small enough to fit L2/SLC cache while cutting peak RSS).
+pub const DEFAULT_LOCAL_EMBED_BATCH_SIZE: usize = 4;
 
 /// Connect timeout for initial HuggingFace Hub model download.
 const MODEL_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -637,9 +638,222 @@ async fn download_file_atomic_verified(
 #[cfg(feature = "local-embed")]
 mod candle_backend {
     use super::*;
-    use candle_core::{DType, Device, IndexOp, Tensor};
+    use candle_core::{DType, Device, IndexOp, Shape, Tensor};
+    use candle_nn::var_builder::SimpleBackend;
     use candle_nn::{Activation, Embedding, LayerNorm, Linear, Module, VarBuilder, embedding, linear};
+    use std::collections::HashMap;
+    use std::io::{Read, Seek, SeekFrom};
     use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+
+    /// Safety cap on `.safetensors` JSON header size (16 MiB).
+    const MAX_SAFETENSORS_HEADER_BYTES: usize = 16 * 1024 * 1024;
+    /// Reusable streaming read chunk size for zero-copy F32 tensor loading (256 KiB, divisible by 4).
+    const STREAM_READ_CHUNK_BYTES: usize = 256 * 1024;
+
+    #[derive(Debug, Clone, Deserialize)]
+    struct SafetensorEntryRaw {
+        dtype: String,
+        shape: Vec<usize>,
+        data_offsets: [u64; 2],
+    }
+
+    #[derive(Debug, Clone)]
+    struct SafetensorEntry {
+        dtype: String,
+        shape: Vec<usize>,
+        start: u64,
+        end: u64,
+    }
+
+    /// Safe-Rust streaming safetensors [`SimpleBackend`] that reads only requested tensors directly
+    /// from disk one at a time (zero `unsafe` mmap, zero duplicate full-file `Vec<u8>` buffer).
+    struct StreamingSafetensorsBackend {
+        file: Mutex<File>,
+        data_start: u64,
+        tensors: HashMap<String, SafetensorEntry>,
+    }
+
+    impl StreamingSafetensorsBackend {
+        fn open(path: &Path) -> Result<Self> {
+            let mut file =
+                File::open(path).with_context(|| format!("failed to open model weights '{}'", path.display()))?;
+            let file_len = file
+                .metadata()
+                .with_context(|| format!("failed to stat model weights '{}'", path.display()))?
+                .len();
+            if file_len > MAX_WEIGHTS_FILE_BYTES as u64 {
+                bail!(
+                    "model weights '{}' ({file_len} bytes) exceed safety limit ({MAX_WEIGHTS_FILE_BYTES} bytes)",
+                    path.display()
+                );
+            }
+            if file_len < 8 {
+                bail!(
+                    "invalid safetensors file '{}': shorter than 8-byte header length",
+                    path.display()
+                );
+            }
+
+            let mut len_buf = [0u8; 8];
+            file.read_exact(&mut len_buf)
+                .with_context(|| format!("failed to read safetensors header length from '{}'", path.display()))?;
+            let header_len_u64 = u64::from_le_bytes(len_buf);
+            if header_len_u64 == 0 || header_len_u64 > MAX_SAFETENSORS_HEADER_BYTES as u64 {
+                bail!(
+                    "invalid safetensors header length {header_len_u64} in '{}' (limit {MAX_SAFETENSORS_HEADER_BYTES} bytes)",
+                    path.display()
+                );
+            }
+            let data_start = 8u64
+                .checked_add(header_len_u64)
+                .context("safetensors header length overflow")?;
+            if data_start > file_len {
+                bail!(
+                    "safetensors header length ({header_len_u64}) exceeds file size ({file_len}) in '{}'",
+                    path.display()
+                );
+            }
+            let data_len = file_len - data_start;
+
+            let mut header_bytes = vec![0u8; header_len_u64 as usize];
+            file.read_exact(&mut header_bytes)
+                .with_context(|| format!("failed to read safetensors header from '{}'", path.display()))?;
+            let raw_map: HashMap<String, serde_json::Value> = serde_json::from_slice(&header_bytes)
+                .with_context(|| format!("failed to parse safetensors header JSON in '{}'", path.display()))?;
+
+            let mut tensors = HashMap::with_capacity(raw_map.len());
+            for (name, val) in raw_map {
+                if name == "__metadata__" {
+                    continue;
+                }
+                let entry: SafetensorEntryRaw = serde_json::from_value(val)
+                    .with_context(|| format!("invalid safetensors metadata entry '{name}' in '{}'", path.display()))?;
+                let [start, end] = entry.data_offsets;
+                if start > end || end > data_len {
+                    bail!(
+                        "safetensors tensor '{name}' has out-of-bounds offsets [{start}, {end}] (data length {data_len})"
+                    );
+                }
+                tensors.insert(
+                    name,
+                    SafetensorEntry {
+                        dtype: entry.dtype,
+                        shape: entry.shape,
+                        start,
+                        end,
+                    },
+                );
+            }
+
+            Ok(Self {
+                file: Mutex::new(file),
+                data_start,
+                tensors,
+            })
+        }
+
+        fn parse_dtype(raw: &str) -> candle_core::Result<DType> {
+            match raw {
+                "F32" => Ok(DType::F32),
+                "F16" => Ok(DType::F16),
+                "BF16" => Ok(DType::BF16),
+                "F64" => Ok(DType::F64),
+                "I64" => Ok(DType::I64),
+                "U32" => Ok(DType::U32),
+                "U8" => Ok(DType::U8),
+                other => Err(candle_core::Error::Msg(format!(
+                    "unsupported safetensors dtype '{other}'"
+                ))),
+            }
+        }
+    }
+
+    impl SimpleBackend for StreamingSafetensorsBackend {
+        fn get(
+            &self,
+            s: Shape,
+            name: &str,
+            _h: candle_nn::Init,
+            dtype: DType,
+            dev: &Device,
+        ) -> candle_core::Result<Tensor> {
+            let tensor = self.get_unchecked(name, dtype, dev)?;
+            if tensor.shape() != &s {
+                return Err(candle_core::Error::UnexpectedShape {
+                    msg: format!("shape mismatch for safetensors tensor '{name}'"),
+                    expected: s,
+                    got: tensor.shape().clone(),
+                });
+            }
+            Ok(tensor)
+        }
+
+        fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> candle_core::Result<Tensor> {
+            let entry = self
+                .tensors
+                .get(name)
+                .ok_or_else(|| candle_core::Error::CannotFindTensor { path: name.to_owned() })?;
+            let src_dtype = Self::parse_dtype(&entry.dtype)?;
+            let elem_count = entry
+                .shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| candle_core::Error::Msg(format!("tensor '{name}' element count overflow")))?;
+            let expected_bytes = elem_count
+                .checked_mul(src_dtype.size_in_bytes())
+                .ok_or_else(|| candle_core::Error::Msg(format!("tensor '{name}' byte length overflow")))?;
+            let actual_bytes = usize::try_from(entry.end - entry.start)
+                .map_err(|_| candle_core::Error::Msg(format!("tensor '{name}' byte span exceeds usize")))?;
+            if actual_bytes != expected_bytes {
+                return Err(candle_core::Error::Msg(format!(
+                    "tensor '{name}' byte length mismatch: expected {expected_bytes}, got {actual_bytes}"
+                )));
+            }
+
+            let abs_start = self
+                .data_start
+                .checked_add(entry.start)
+                .ok_or_else(|| candle_core::Error::Msg(format!("tensor '{name}' offset overflow")))?;
+            let mut file = self.file.lock().unwrap_or_else(|p| p.into_inner());
+            file.seek(SeekFrom::Start(abs_start))
+                .map_err(|err| candle_core::Error::Msg(format!("failed to seek tensor '{name}': {err}")))?;
+
+            // Fast zero-copy path for F32 -> F32: stream directly into Vec<f32> via 256 KiB buffer
+            // and move into Tensor::from_vec without holding a duplicate raw byte buffer.
+            if src_dtype == DType::F32 && dtype == DType::F32 {
+                let mut values = Vec::with_capacity(elem_count);
+                let mut chunk_buf = vec![0u8; STREAM_READ_CHUNK_BYTES.min(actual_bytes.max(4))];
+                let mut remaining = actual_bytes;
+                while remaining > 0 {
+                    let to_read = remaining.min(chunk_buf.len());
+                    file.read_exact(&mut chunk_buf[..to_read])
+                        .map_err(|err| candle_core::Error::Msg(format!("failed to read tensor '{name}': {err}")))?;
+                    for &bytes in chunk_buf[..to_read].as_chunks::<4>().0 {
+                        values.push(f32::from_le_bytes(bytes));
+                    }
+                    remaining -= to_read;
+                }
+                drop(file);
+                return Tensor::from_vec(values, entry.shape.as_slice(), dev);
+            }
+
+            let mut raw = vec![0u8; actual_bytes];
+            file.read_exact(&mut raw)
+                .map_err(|err| candle_core::Error::Msg(format!("failed to read tensor '{name}': {err}")))?;
+            drop(file);
+            let tensor = Tensor::from_raw_buffer(&raw, src_dtype, &entry.shape, dev)?;
+            drop(raw);
+            if src_dtype != dtype {
+                tensor.to_dtype(dtype)
+            } else {
+                Ok(tensor)
+            }
+        }
+
+        fn contains_tensor(&self, name: &str) -> bool {
+            self.tensors.contains_key(name)
+        }
+    }
 
     #[derive(Debug, Clone, Deserialize)]
     struct HfModelConfig {
@@ -909,14 +1123,22 @@ mod candle_backend {
                 .transpose(1, 2)?
                 .contiguous()?;
 
-            let scores = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * self.scale)?;
+            let q = (q * self.scale)?;
+            let kt = k.transpose(2, 3)?.contiguous()?;
+            drop(k);
+            let scores = q.matmul(&kt)?;
+            drop(q);
+            drop(kt);
             let scores = scores.broadcast_add(extended_mask)?;
             let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+            drop(scores);
             let ctx = probs
                 .matmul(&v)?
                 .transpose(1, 2)?
                 .contiguous()?
                 .reshape((batch, seq_len, hidden))?;
+            drop(probs);
+            drop(v);
             let projected = self.output_dense.forward(&ctx)?;
             Ok(self.output_layer_norm.forward(&(projected + hidden_states)?)?)
         }
@@ -1129,14 +1351,11 @@ mod candle_backend {
                 ..Default::default()
             }));
 
-            // Safe Rust loading (zero `unsafe` mmap): read safetensors bytes, extract tensors into
-            // `BertEncoder`, then drop the raw buffer immediately so only model tensors remain resident.
-            let weights_bytes = std::fs::read(&files.weights_path)
-                .with_context(|| format!("failed to read model weights '{}'", files.weights_path.display()))?;
-            let vb = VarBuilder::from_slice_safetensors(&weights_bytes, DType::F32, &Device::Cpu)
-                .with_context(|| format!("failed to parse safetensors '{}'", files.weights_path.display()))?;
+            // Safe-Rust streaming safetensors load (zero `unsafe` mmap, zero duplicate full-file
+            // `Vec<u8>` buffer): reads only tensors requested by `BertEncoder` directly from disk.
+            let backend = StreamingSafetensorsBackend::open(&files.weights_path)?;
+            let vb = VarBuilder::from_backend(Box::new(backend), DType::F32, Device::Cpu);
             let encoder = BertEncoder::load(&cfg, pooling, vb)?;
-            drop(weights_bytes);
 
             info!(
                 model = %files.model_id,
@@ -1511,11 +1730,32 @@ mod candle_backend {
                     .as_ref()
                     .context("loaded on-device embedding model unexpectedly absent")?;
 
-                let mut all_vectors = Vec::with_capacity(inputs.len());
-                for chunk in inputs.chunks(batch_size) {
-                    let vecs = model.encoder.encode_batch(&model.tokenizer, chunk)?;
-                    all_vectors.extend(vecs);
-                }
+                let all_vectors = if inputs.len() <= batch_size {
+                    model.encoder.encode_batch(&model.tokenizer, &inputs)?
+                } else {
+                    // Length-bucketed micro-batching avoids padding short chunks to the longest
+                    // outlier across a 32-chunk indexing batch while preserving exact caller order.
+                    let mut order: Vec<usize> = (0..inputs.len()).collect();
+                    order.sort_by_key(|&idx| inputs[idx].len());
+                    let mut out: Vec<Option<Vec<f32>>> = vec![None; inputs.len()];
+                    for idx_chunk in order.chunks(batch_size) {
+                        let batch_texts: Vec<String> = idx_chunk.iter().map(|&i| inputs[i].clone()).collect();
+                        let vecs = model.encoder.encode_batch(&model.tokenizer, &batch_texts)?;
+                        if vecs.len() != idx_chunk.len() {
+                            bail!(
+                                "on-device embedding batch size mismatch: expected {}, got {}",
+                                idx_chunk.len(),
+                                vecs.len()
+                            );
+                        }
+                        for (&orig_idx, vec) in idx_chunk.iter().zip(vecs) {
+                            out[orig_idx] = Some(vec);
+                        }
+                    }
+                    out.into_iter()
+                        .map(|opt| opt.context("missing embedding vector after length-bucketed batching"))
+                        .collect::<Result<Vec<_>>>()?
+                };
                 state.mark_used();
                 state.spawn_reaper_if_needed_on(&rt_handle);
                 Ok(all_vectors)
@@ -2279,6 +2519,111 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             assert!(!provider.is_loaded(), "expected idle unload after vault search");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn length_bucketed_micro_batching_preserves_caller_order_and_matches_solo() {
+            let root = temp_test_dir("candle_length_bucket");
+            let models_dir = root.join("models");
+            let model_id = "test-org/tiny-e5-bucket";
+            write_synthetic_transformer_model(&model_dir_for_id(&models_dir, model_id).unwrap(), "bert", false, false);
+
+            let cfg = AgentEmbeddingsConfig {
+                provider: LOCAL_EMBED_PROVIDER_ID.to_owned(),
+                base_url: String::new(),
+                model: model_id.to_owned(),
+                api_key: String::new(),
+                min_cosine: None,
+                prefix_mode: Some(EmbeddingPrefixMode::Auto),
+                idle_unload_secs: Some(0),
+            };
+            let provider = LocalCandleEmbeddingProvider::from_config(&cfg, models_dir, None)
+                .expect("build candle provider")
+                .with_batch_size(2);
+
+            // Deliberately interleave long, tiny, medium, and short inputs across 5 items (> batch_size=2).
+            let inputs = vec![
+                "finance quarterly margin alpha finance quarterly margin alpha finance quarterly".to_owned(),
+                "rust".to_owned(),
+                "obsidian search vault".to_owned(),
+                "alpha".to_owned(),
+                "rust vault search obsidian rust vault search obsidian".to_owned(),
+            ];
+            let batched = provider.embed_passages(&inputs).await.expect("bucketed batch embed");
+            assert_eq!(batched.len(), inputs.len());
+
+            for (idx, text) in inputs.iter().enumerate() {
+                let solo = provider
+                    .embed_passages(std::slice::from_ref(text))
+                    .await
+                    .expect("solo embed");
+                assert_eq!(batched[idx].len(), solo[0].len());
+                let max_diff: f32 = batched[idx]
+                    .iter()
+                    .zip(solo[0].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff < 1e-5,
+                    "input[{idx}] ('{text}') mismatch after length-bucketed batching: max_diff={max_diff}"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn streaming_safetensors_loader_rejects_corrupt_header_and_oob_offsets() {
+            let root = temp_test_dir("candle_corrupt_st");
+            let models_dir = root.join("models");
+            let model_id = "test-org/corrupt-st";
+            let model_dir = model_dir_for_id(&models_dir, model_id).unwrap();
+            write_synthetic_transformer_model(&model_dir, "bert", false, false);
+
+            let cfg = AgentEmbeddingsConfig {
+                provider: LOCAL_EMBED_PROVIDER_ID.to_owned(),
+                base_url: String::new(),
+                model: model_id.to_owned(),
+                api_key: String::new(),
+                min_cosine: None,
+                prefix_mode: None,
+                idle_unload_secs: Some(0),
+            };
+            let weights_path = model_dir.join("model.safetensors");
+
+            // 1. Truncated file (< 8 bytes)
+            std::fs::write(&weights_path, [1u8, 2, 3]).unwrap();
+            let provider = LocalCandleEmbeddingProvider::from_config(&cfg, models_dir.clone(), None).unwrap();
+            let err = provider
+                .embed_query("rust")
+                .await
+                .expect_err("truncated safetensors must fail");
+            assert!(err.to_string().contains("shorter than 8-byte header"), "got: {err:#}");
+
+            // 2. Oversized header length (> MAX_SAFETENSORS_HEADER_BYTES)
+            let huge_len = (32u64 * 1024 * 1024).to_le_bytes();
+            std::fs::write(&weights_path, huge_len).unwrap();
+            let err = provider
+                .embed_query("rust")
+                .await
+                .expect_err("oversized header must fail");
+            assert!(
+                err.to_string().contains("invalid safetensors header length"),
+                "got: {err:#}"
+            );
+
+            // 3. Out-of-bounds tensor data_offsets
+            let bad_header =
+                br#"{"embeddings.word_embeddings.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,9999]}}"#;
+            let mut bad_file = Vec::new();
+            bad_file.extend_from_slice(&(bad_header.len() as u64).to_le_bytes());
+            bad_file.extend_from_slice(bad_header);
+            bad_file.extend_from_slice(&[0u8; 16]);
+            std::fs::write(&weights_path, &bad_file).unwrap();
+            let err = provider.embed_query("rust").await.expect_err("oob offsets must fail");
+            assert!(err.to_string().contains("out-of-bounds offsets"), "got: {err:#}");
 
             let _ = std::fs::remove_dir_all(&root);
         }
