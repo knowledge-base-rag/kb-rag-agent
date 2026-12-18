@@ -88,7 +88,7 @@ The local stdio server exposes five verified read-only MCP tools and writes all 
 
 - **`--vault-scope <external|in-repo>`** (env: `KB_RAG_MCP_VAULT_SCOPE`, default: `external`): Controls MCP `initialize` server instructions and `tools/list` descriptions. Use `external` (default) for personal/out-of-workspace vaults so coding agents keep using native `rg`/`glob`/`read_file` inside the active git repo; use `in-repo` when mounting a repository-local docs or research knowledge base.
 - **`--instructions <TEXT>`** (env: `KB_RAG_MCP_INSTRUCTIONS`): Overrides the default `initialize` `instructions` string sent to the MCP client for either scope.
-- **`--exclude-glob <GLOB>`** (repeatable on `kb-rag-agent mcp`): Excludes matching vault-relative paths (e.g., `--exclude-glob '_templates/**' --exclude-glob 'archive/**'`) across indexing, live reloads, `vault_search`, `vault_list`, `vault_grep`, and `vault_read_verified` without creating or modifying `.kb-rag-ignore` inside the vault.
+- **`--exclude-glob <GLOB>`** (repeatable on `kb-rag-agent mcp`, `kb-rag-agent search`, and `kb-rag-agent status`): Excludes matching vault-relative paths (e.g., `--exclude-glob '_templates/**' --exclude-glob 'archive/**'`) across indexing, live reloads, `vault_search`, `vault_list`, `vault_grep`, `vault_read_verified`, and one-shot CLI search/status without creating or modifying `.kb-rag-ignore` inside the vault.
 
 ### One-Shot Local CLI (`kb-rag-agent search` & `kb-rag-agent status`)
 
@@ -115,7 +115,7 @@ kb-rag-agent status \
   --json
 ```
 
-`--frontmatter` is repeatable and supports `=`, `!=`, `>=`, `<=`, `>`, `<`, and `~=` (substring/contains). Both `search` and `status` also accept `--path` (or `KB_RAG_VAULT_PATH`), `--ingest-mode` (`KB_RAG_INGEST_MODE`), and `--as-of-no-mtime-fallback` (`KB_RAG_AS_OF_NO_MTIME_FALLBACK`).
+`--frontmatter` is repeatable and supports `=`, `!=`, `>=`, `<=`, `>`, `<`, and `~=` (substring/contains). Both `search` and `status` also accept repeatable `--exclude-glob <GLOB>`, `--path` (or `KB_RAG_VAULT_PATH`), `--ingest-mode` (`KB_RAG_INGEST_MODE`), and `--as-of-no-mtime-fallback` (`KB_RAG_AS_OF_NO_MTIME_FALLBACK`).
 
 ### Configure Claude Desktop / Cursor / Windsurf
 

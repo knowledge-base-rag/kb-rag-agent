@@ -77,6 +77,21 @@ pub fn parse_frontmatter_filter_specs(specs: &[String]) -> Result<Vec<TunnelFron
     specs.iter().map(|s| parse_frontmatter_filter_spec(s)).collect()
 }
 
+/// Validate and normalize repeatable `--exclude-glob <GLOB>` CLI arguments, matching
+/// `kb-rag-agent mcp --exclude-glob` semantics across one-shot `search` and `status` commands.
+pub fn parse_exclude_globs(specs: &[String]) -> Result<Vec<String>> {
+    specs
+        .iter()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("--exclude-glob must not be empty");
+            }
+            Ok(trimmed.to_owned())
+        })
+        .collect()
+}
+
 /// Format [`VaultSearchOutput`] as compact, deterministic human-readable text for CLI stdout.
 #[must_use]
 pub fn format_search_human(result: &VaultSearchOutput) -> String {
@@ -239,6 +254,24 @@ mod tests {
             assert!(
                 parse_frontmatter_filter_spec(bad).is_err(),
                 "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_exclude_globs_trims_and_rejects_empty() {
+        let parsed =
+            parse_exclude_globs(&[" _templates/** ".to_owned(), "archive/**".to_owned()]).expect("valid exclude globs");
+        assert_eq!(parsed, vec!["_templates/**".to_owned(), "archive/**".to_owned()]);
+
+        for bad in [
+            vec!["".to_owned()],
+            vec!["   ".to_owned()],
+            vec!["_templates/**".to_owned(), " \t ".to_owned()],
+        ] {
+            assert!(
+                parse_exclude_globs(&bad).is_err(),
+                "expected empty exclude-glob {bad:?} to fail"
             );
         }
     }
