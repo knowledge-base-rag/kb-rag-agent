@@ -333,6 +333,9 @@ struct Bm25Index {
     /// Robust median-based reference document length (harmonic midpoint for even `doc_count`)
     /// so outlier 400KB+ transcripts do not inflate length normalization for concise notes.
     ref_doc_len: f64,
+    /// Deferred dirty flag so batch `add_doc`/`remove_doc` mutations inside `apply_delta`
+    /// recompute `ref_doc_len` once via [`Self::refresh_ref_doc_len`] instead of per document.
+    ref_doc_len_dirty: bool,
     /// Indexed by note slot (`doc_idx`). Vacant slots hold `0.0`.
     doc_lens: Vec<f64>,
     /// token -> Vec<(note_slot, weighted_tf)>
@@ -546,8 +549,16 @@ impl Bm25Index {
         Self {
             doc_count,
             ref_doc_len,
+            ref_doc_len_dirty: false,
             doc_lens,
             postings,
+        }
+    }
+
+    fn refresh_ref_doc_len(&mut self) {
+        if self.ref_doc_len_dirty {
+            self.ref_doc_len = compute_ref_doc_len(&self.doc_lens);
+            self.ref_doc_len_dirty = false;
         }
     }
 
@@ -578,7 +589,7 @@ impl Bm25Index {
 
         self.doc_lens[doc_idx] = 0.0;
         self.doc_count = self.doc_count.saturating_sub(1);
-        self.ref_doc_len = compute_ref_doc_len(&self.doc_lens);
+        self.ref_doc_len_dirty = true;
     }
 
     fn add_doc(&mut self, doc_idx: usize, note: &IndexedNote) {
@@ -588,7 +599,7 @@ impl Bm25Index {
         }
         self.doc_lens[doc_idx] = effective_len;
         self.doc_count += 1;
-        self.ref_doc_len = compute_ref_doc_len(&self.doc_lens);
+        self.ref_doc_len_dirty = true;
 
         let doc_id = doc_idx as u32;
         for (tok, tf) in tf_map {
@@ -600,16 +611,16 @@ impl Bm25Index {
         self.postings.get(tok).is_some_and(|p| !p.is_empty())
     }
 
-    /// Returns `(per_doc_scores, total_query_idf)` where each entry is `(bm25_score, matched_idf, matched_primary)`.
-    /// `matched_primary` is `true` iff at least one primary query token (`weight >= 0.99`) matched the document,
-    /// preventing redundant sub-tokens of an already-indexed atomic identifier (e.g. `cr`/`019` from `CR-019`)
-    /// from OR-flooding unrelated notes.
-    fn score_query_weighted(&self, weighted_tokens: &[(String, f64)]) -> (Vec<(f64, f64, bool)>, f64) {
+    /// Returns `(per_doc_scores, total_query_idf)` where each entry is `(bm25_score, matched_idf, matched_primary_count)`.
+    /// `matched_primary_count` counts how many distinct primary query tokens (`weight >= 0.99`) matched the document,
+    /// both preventing redundant sub-tokens of an already-indexed atomic identifier (e.g. `cr`/`019` from `CR-019`)
+    /// from OR-flooding unrelated notes and allowing exact-literal body scanning to skip partial matches in O(1).
+    fn score_query_weighted(&self, weighted_tokens: &[(String, f64)]) -> (Vec<(f64, f64, u32)>, f64) {
         if self.doc_count == 0 || weighted_tokens.is_empty() {
             return (Vec::new(), 0.0);
         }
 
-        let mut scores = vec![(0.0_f64, 0.0_f64, false); self.doc_lens.len()];
+        let mut scores = vec![(0.0_f64, 0.0_f64, 0_u32); self.doc_lens.len()];
         let mut total_query_idf = 0.0_f64;
         let n = self.doc_count as f64;
         let ref_doc_len = self.ref_doc_len.max(1.0);
@@ -642,7 +653,7 @@ impl Bm25Index {
                 entry.0 += term_score;
                 entry.1 += weighted_idf;
                 if is_primary {
-                    entry.2 = true;
+                    entry.2 = entry.2.saturating_add(1);
                 }
             }
         }
@@ -1787,9 +1798,12 @@ impl LocalVaultIndex {
             self.rebuild_sorted_orders();
         }
 
-        // 5. Build BM25 in bulk only for cold load or mass edits/compaction.
+        // 5. Build BM25 in bulk only for cold load or mass edits/compaction; otherwise refresh
+        // the median reference document length once after all incremental mutations.
         if bulk_bm25 {
             self.bm25 = Bm25Index::build(&self.notes);
+        } else {
+            self.bm25.refresh_ref_doc_len();
         }
 
         // 6. Update wikilinks (full re-resolve when file path set changed; O(degree) incremental otherwise).
@@ -3032,7 +3046,8 @@ impl LocalVaultIndex {
             .filter(|(_, w)| *w >= 0.99)
             .map(|(tok, _)| tok.clone())
             .collect();
-        let has_primary_tokens = !primary_query_tokens.is_empty();
+        let primary_token_count = primary_query_tokens.len();
+        let has_primary_tokens = primary_token_count > 0;
         let literal_needle = collapse_ascii_whitespace(&query_norm);
         let check_exact_literal = is_phrase_or_literal_query(&literal_needle, &weighted_query_tokens);
         let asks_for_historical = query_asks_for_draft_or_historical(&query_norm);
@@ -3054,14 +3069,16 @@ impl LocalVaultIndex {
             let mut score = 0.0_f64;
             let mut matched_idf = 0.0_f64;
             let mut bm25_matched = false;
+            let mut matched_primary_count = 0_u32;
 
-            if let Some(&(bm25_val, m_idf, matched_primary)) = bm25_scores.get(doc_idx)
+            if let Some(&(bm25_val, m_idf, primary_hits)) = bm25_scores.get(doc_idx)
                 && m_idf > 0.0
-                && (!has_primary_tokens || matched_primary)
+                && (!has_primary_tokens || primary_hits > 0)
             {
                 score += bm25_val;
                 matched_idf = m_idf;
                 bm25_matched = true;
+                matched_primary_count = primary_hits;
             }
 
             if note.title_norm == query_norm {
@@ -3087,7 +3104,11 @@ impl LocalVaultIndex {
                 if total_query_idf > 0.0 {
                     score *= 0.40 + 0.95 * coverage * coverage;
                 }
-                let exact_literal = if check_exact_literal {
+                // A verbatim match of `literal_needle` must contain every primary query token,
+                // so skip full-body line scans in O(1) for partial-token matches.
+                let can_be_exact_literal = check_exact_literal
+                    && (!has_primary_tokens || (matched_primary_count as usize) >= primary_token_count);
+                let exact_literal = if can_be_exact_literal {
                     note_exact_literal_match(note, &literal_needle, &mut literal_scratch)
                 } else {
                     ExactLiteralMatch::None
@@ -3253,14 +3274,17 @@ impl LocalVaultIndex {
                 })
                 .collect();
         } else {
-            // Substring fallback when query is punctuation-heavy or very short.
+            // Substring fallback when query is punctuation-heavy or very short (enforce identifier
+            // boundaries and HTML comment suppression so filtered atomic queries never leak substrings).
             engine = "local_substring_fallback";
             for (_, note) in self.live_notes_in_order() {
                 if !matches_filter(note) {
                     continue;
                 }
-                let title_hit = note.title_norm.contains(&query_norm);
-                let body_hit = !title_hit && normalize_t2s(note.body_for_search()).contains(&query_norm);
+                collapse_ascii_whitespace_into(&note.title_norm, &mut literal_scratch);
+                let title_hit = contains_literal_with_boundaries(&literal_scratch, &literal_needle);
+                let body_hit = !title_hit
+                    && note_exact_literal_match(note, &literal_needle, &mut literal_scratch) != ExactLiteralMatch::None;
                 if (title_hit || body_hit) && self.verify_note_source_freshness(note).is_ok() {
                     let mut score = if title_hit { 6.0 } else { 1.0 };
                     if !asks_for_historical {
@@ -7545,9 +7569,42 @@ fn line_matches_literal(trimmed: &str, literal_needle: &str, scratch: &mut Strin
     }
 }
 
+/// Strips `<!-- ... -->` HTML comment segments from `trimmed` while maintaining multi-line
+/// `in_html_comment` state across lines. Writes visible non-comment text into `out`.
+fn strip_html_comments_into(trimmed: &str, in_html_comment: &mut bool, out: &mut String) {
+    out.clear();
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        if *in_html_comment {
+            if let Some(close_pos) = rest.find("-->") {
+                rest = &rest[close_pos + 3..];
+                *in_html_comment = false;
+            } else {
+                break;
+            }
+        } else if let Some(open_pos) = rest.find("<!--") {
+            let before = &rest[..open_pos];
+            if !before.is_empty() {
+                if !out.is_empty() && !out.ends_with(' ') && !before.starts_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                out.push_str(before);
+            }
+            rest = &rest[open_pos + 4..];
+            *in_html_comment = true;
+        } else {
+            if !out.is_empty() && !out.ends_with(' ') && !rest.starts_with(char::is_whitespace) {
+                out.push(' ');
+            }
+            out.push_str(rest);
+            break;
+        }
+    }
+}
+
 /// Checks whether `note` contains `literal_needle` verbatim (case/T2S-normalized, ASCII-whitespace-collapsed,
 /// with ASCII identifier boundary checks) in its title, aliases, or searchable body (excluding YAML frontmatter,
-/// HTML comments, and non-factual ingest stubs).
+/// HTML comments — including mid-line comments and commented-out code fences — and non-factual ingest stubs).
 fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &mut String) -> ExactLiteralMatch {
     if literal_needle.is_empty() {
         return ExactLiteralMatch::None;
@@ -7567,6 +7624,7 @@ fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &
     let mut found_in_fence = false;
     let mut in_html_comment = false;
     let mut active_fence: Option<(u8, usize)> = None;
+    let mut visible_buf = String::new();
 
     for line in note.body_for_search().lines() {
         if is_non_factual_ingest_line(line) {
@@ -7582,35 +7640,30 @@ fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &
                 active_fence = None;
                 continue;
             }
-        } else if let Some((c, len, _)) = parse_fence_run(trimmed) {
+            if !trimmed.is_empty() && line_matches_literal(trimmed, literal_needle, scratch) {
+                found_in_fence = true;
+            }
+            continue;
+        }
+
+        // Outside code fences, resolve HTML comments BEFORE checking for opening code fences so
+        // commented-out fences (e.g. `<!--\n```python\n...\n-->`) never enter or stick fence state.
+        let visible = if in_html_comment || trimmed.contains("<!--") {
+            strip_html_comments_into(trimmed, &mut in_html_comment, &mut visible_buf);
+            visible_buf.trim()
+        } else {
+            trimmed
+        };
+
+        if visible.is_empty() {
+            continue;
+        }
+        if let Some((c, len, _)) = parse_fence_run(visible) {
             active_fence = Some((c, len));
             continue;
         }
-
-        let in_code_fence = active_fence.is_some();
-        if !in_code_fence {
-            if in_html_comment {
-                if trimmed.contains("-->") {
-                    in_html_comment = false;
-                }
-                continue;
-            }
-            if trimmed.starts_with("<!--") {
-                if !trimmed.contains("-->") {
-                    in_html_comment = true;
-                }
-                continue;
-            }
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if line_matches_literal(trimmed, literal_needle, scratch) {
-            if !in_code_fence {
-                return ExactLiteralMatch::Plain;
-            }
-            found_in_fence = true;
+        if line_matches_literal(visible, literal_needle, scratch) {
+            return ExactLiteralMatch::Plain;
         }
     }
 
@@ -11536,6 +11589,24 @@ Actual visible finding on line 5.
         assert!(nisa_paths.contains("research/CONSTRAINTS.md"));
         assert!(nisa_paths.contains("research/nisa-overview.md"));
 
+        // 4. Filtered CR-019 search into a folder that only has CR-0190 / XCR-019 must abstain (not leak via substring fallback).
+        std::fs::create_dir_all(dir.join("filtered")).expect("create filtered");
+        std::fs::write(
+            dir.join("filtered/superstring.md"),
+            "# Superstring Decoy\nSee CR-0190 and XCR-019.\n",
+        )
+        .expect("write superstring decoy");
+        let index2 = LocalVaultIndex::load(&dir, false).expect("reload index with filtered folder");
+        let filtered_cr = index2
+            .mcp_search("CR-019", Some("filtered/"), None, Some(10))
+            .expect("filtered CR-019 search");
+        assert_eq!(
+            filtered_cr.total_matches,
+            0,
+            "filtered CR-019 must not match CR-0190/XCR-019 via substring fallback: {:?}",
+            filtered_cr.hits.iter().map(|h| &h.file_path).collect::<Vec<_>>()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11567,10 +11638,10 @@ Actual visible finding on line 5.
         )
         .expect("write scattered");
 
-        // HTML comment decoy: V_floor in plain body, verbatim equation hidden inside HTML comment.
+        // HTML comment decoys: mid-line comment AND commented-out code fence must NEVER trigger exact_literal.
         std::fs::write(
             dir.join("notes/comment-decoy.md"),
-            "---\ntitle: Comment Decoy\nstatus: active\n---\n# Comment Decoy\n\nV_floor is discussed here.\n<!-- V_floor = 0.120 -->\n",
+            "---\ntitle: Comment Decoy\nstatus: active\n---\n# Comment Decoy\n\nV_floor is discussed here. <!-- V_floor = 0.120 -->\n<!--\n```python\nV_floor = 0.120\n```\n-->\n",
         )
         .expect("write comment decoy");
 
@@ -11581,7 +11652,8 @@ Actual visible finding on line 5.
         )
         .expect("write fenced verbatim");
 
-        // 3 longer notes containing verbatim `V_floor = 0.120` in plain body (including extra spaces and inline backticks).
+        // 3 longer notes containing verbatim `V_floor = 0.120` in plain body (including extra spaces,
+        // inline backticks, and an earlier unclosed fence inside an HTML comment that must not stick).
         let long_prose = "Detailed macroeconomic background and multi-regime sensitivity analysis.\n".repeat(40);
         std::fs::write(
             dir.join("notes/model-a.md"),
@@ -11600,7 +11672,7 @@ Actual visible finding on line 5.
         std::fs::write(
             dir.join("notes/model-c.md"),
             format!(
-                "---\ntitle: Regime Model C\n---\n# Regime Model C\n\n{long_prose}\nWe enforce V_floor = 0.120 across all equity mandates.\n"
+                "---\ntitle: Regime Model C\n---\n# Regime Model C\n\n<!--\n```python\nunclosed fence inside comment\n-->\n{long_prose}\nWe enforce V_floor = 0.120 across all equity mandates.\n"
             ),
         )
         .expect("write model-c");
@@ -11838,6 +11910,5 @@ Actual visible finding on line 5.
         );
 
         let _ = std::fs::remove_dir_all(&dir);
->>>>>>> 4adf721 (feat(search,mcp): preserve atomic identifiers, boost exact literals, calibrate mixed-length BM25, and add --exclude-glob (kb-rag-151))
     }
 }
