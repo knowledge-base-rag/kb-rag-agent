@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -36,6 +37,7 @@ const MAX_MCP_LIST_LIMIT: u32 = 200;
 const DEFAULT_MCP_GREP_LIMIT: u32 = 25;
 const MAX_MCP_GREP_LIMIT: u32 = 50;
 const MCP_GREP_MAX_CHARS_PER_HIT: usize = 160;
+const MCP_GREP_FILTERED_BATCH_SIZE: usize = 64;
 
 /// Configuration options for [`McpServer`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -520,8 +522,12 @@ impl McpServer {
                         file_id: Some(file.id),
                     },
                 });
-                let TunnelPayload::ReadFile(note) = read_resp.payload else {
-                    continue;
+                let note = match read_resp.payload {
+                    TunnelPayload::ReadFile(note) => note,
+                    TunnelPayload::Error(err) if err.code == "mount_unavailable" => {
+                        return tool_error_result(&err.code, &err.message);
+                    }
+                    _ => continue,
                 };
                 if !frontmatter
                     .iter()
@@ -688,6 +694,7 @@ impl McpServer {
             };
             vault_revision = tree.vault_revision;
 
+            let mut batch = Vec::with_capacity(MCP_GREP_FILTERED_BATCH_SIZE);
             for file in tree.files {
                 if file.kind != FileKind::Markdown {
                     continue;
@@ -709,8 +716,12 @@ impl McpServer {
                         file_id: Some(file.id),
                     },
                 });
-                let TunnelPayload::ReadFile(note) = read_resp.payload else {
-                    continue;
+                let note = match read_resp.payload {
+                    TunnelPayload::ReadFile(note) => note,
+                    TunnelPayload::Error(err) if err.code == "mount_unavailable" => {
+                        return tool_error_result(&err.code, &err.message);
+                    }
+                    _ => continue,
                 };
                 if !frontmatter
                     .iter()
@@ -724,31 +735,62 @@ impl McpServer {
                     continue;
                 }
 
-                let remaining = (limit + 1).saturating_sub(collected.len());
-                if remaining == 0 {
-                    break;
-                }
-                let opts = GrepOptions {
-                    max_hits: remaining,
-                    ..base_grep_opts.clone()
-                };
-                match grep_text_refs(
-                    std::iter::once(GrepFileRef {
-                        file_id: note.id,
-                        rel_path: &note.rel_path,
-                        content: &note.content,
-                    }),
-                    &opts,
-                ) {
-                    Ok(mut file_hits) => {
-                        collected.append(&mut file_hits);
-                        if collected.len() > limit {
-                            truncated = true;
-                            collected.truncate(limit);
-                            break;
-                        }
+                batch.push(note);
+                if batch.len() >= MCP_GREP_FILTERED_BATCH_SIZE {
+                    let remaining = (limit + 1).saturating_sub(collected.len());
+                    if remaining == 0 {
+                        break;
                     }
-                    Err(err) => return tool_error_result("invalid_args", err.to_string()),
+                    let opts = GrepOptions {
+                        max_hits: remaining,
+                        ..base_grep_opts.clone()
+                    };
+                    match grep_text_refs(
+                        batch.iter().map(|n| GrepFileRef {
+                            file_id: n.id,
+                            rel_path: &n.rel_path,
+                            content: &n.content,
+                        }),
+                        &opts,
+                    ) {
+                        Ok(mut batch_hits) => {
+                            collected.append(&mut batch_hits);
+                            batch.clear();
+                            if collected.len() > limit {
+                                truncated = true;
+                                collected.truncate(limit);
+                                break;
+                            }
+                        }
+                        Err(err) => return tool_error_result("invalid_args", err.to_string()),
+                    }
+                }
+            }
+
+            if !batch.is_empty() && !truncated {
+                let remaining = (limit + 1).saturating_sub(collected.len());
+                if remaining > 0 {
+                    let opts = GrepOptions {
+                        max_hits: remaining,
+                        ..base_grep_opts.clone()
+                    };
+                    match grep_text_refs(
+                        batch.iter().map(|n| GrepFileRef {
+                            file_id: n.id,
+                            rel_path: &n.rel_path,
+                            content: &n.content,
+                        }),
+                        &opts,
+                    ) {
+                        Ok(mut batch_hits) => {
+                            collected.append(&mut batch_hits);
+                            if collected.len() > limit {
+                                truncated = true;
+                                collected.truncate(limit);
+                            }
+                        }
+                        Err(err) => return tool_error_result("invalid_args", err.to_string()),
+                    }
                 }
             }
         } else {
@@ -775,7 +817,6 @@ impl McpServer {
                 }
             };
             vault_revision = self.index.mcp_status().vault_revision;
-            truncated = tool_res.truncated;
 
             let matched_files: Vec<String> = tool_res
                 .metadata
@@ -784,11 +825,8 @@ impl McpServer {
                 .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
                 .unwrap_or_default();
 
+            let mut materialized = Vec::with_capacity(matched_files.len());
             for rel_path in matched_files {
-                let remaining = limit.saturating_sub(collected.len());
-                if remaining == 0 {
-                    break;
-                }
                 let read_resp = self.index.handle_envelope(TunnelRequestEnvelope {
                     rpc_id: "local_mcp_vault_grep_materialize".to_owned(),
                     request: TunnelRequest::ReadFile {
@@ -796,22 +834,36 @@ impl McpServer {
                         file_id: None,
                     },
                 });
-                let TunnelPayload::ReadFile(note) = read_resp.payload else {
-                    continue;
-                };
-                let opts = GrepOptions {
-                    max_hits: remaining,
-                    ..base_grep_opts.clone()
-                };
+                match read_resp.payload {
+                    TunnelPayload::ReadFile(note) => materialized.push(note),
+                    TunnelPayload::Error(err) if err.code == "mount_unavailable" => {
+                        return tool_error_result(&err.code, &err.message);
+                    }
+                    _ => continue,
+                }
+            }
+
+            if !materialized.is_empty() {
                 match grep_text_refs(
-                    std::iter::once(GrepFileRef {
-                        file_id: note.id,
-                        rel_path: &note.rel_path,
-                        content: &note.content,
+                    materialized.iter().map(|n| GrepFileRef {
+                        file_id: n.id,
+                        rel_path: &n.rel_path,
+                        content: &n.content,
                     }),
-                    &opts,
+                    &base_grep_opts,
                 ) {
-                    Ok(mut file_hits) => collected.append(&mut file_hits),
+                    Ok(mut file_hits) => {
+                        let materialize_truncated = file_hits.len() > limit;
+                        if materialize_truncated {
+                            file_hits.truncate(limit);
+                        }
+                        collected = file_hits;
+                        truncated = if collected.is_empty() {
+                            false
+                        } else {
+                            materialize_truncated || (collected.len() == limit && tool_res.truncated)
+                        };
+                    }
                     Err(err) => return tool_error_result("invalid_args", err.to_string()),
                 }
             }
@@ -1337,30 +1389,61 @@ fn validate_mcp_path_prefix(
     let trailing_slash = trimmed.ends_with('/') || trimmed.ends_with('\\');
     let norm = normalize_rel_path(trimmed).map_err(|err| ("path_traversal_denied", err.to_string()))?;
 
-    let rules = default_ignore_rules();
-    let mut candidates = vec![norm.as_str()];
     let status = index.mcp_status();
-    if !status.mounts.is_empty()
-        && let Some((mount_name, inner)) = norm.split_once('/')
-        && status.mounts.iter().any(|m| m.name == mount_name)
-        && !inner.is_empty()
-    {
-        candidates.push(inner);
-    }
+    let roots = index.canonical_roots();
 
-    for candidate in candidates {
-        if rules.is_credential_file(candidate) {
+    let check_rules = |rules: &IgnoreRules, local_path: &str| -> Result<(), (&'static str, String)> {
+        if rules.is_credential_file(local_path) {
             return Err((
                 "secret_file_blocked",
                 format!("access denied: path_prefix '{norm}' matches credential/secret exclusion rules"),
             ));
         }
-        if rules.is_ignored(candidate) {
+        if rules.is_ignored(local_path) {
             return Err((
                 "excluded_path",
                 format!("access denied: path_prefix '{norm}' is excluded by vault ignore rules"),
             ));
         }
+        Ok(())
+    };
+
+    let check_mount_root = |root: &Path, local_path: &str| -> Result<(), (&'static str, String)> {
+        let rules = match IgnoreRules::from_vault_root(root) {
+            Ok(r) => r,
+            Err(kb_sync::SyncError::IgnoreRule(msg)) => {
+                return Err(("ignore_rules_error", format!("invalid vault ignore rules: {msg}")));
+            }
+            Err(_) => default_ignore_rules().clone(),
+        };
+        check_rules(&rules, local_path)
+    };
+
+    if !status.mounts.is_empty() {
+        let (head, tail) = match norm.split_once('/') {
+            Some((h, t)) => (h, Some(t)),
+            None => (norm.as_str(), None),
+        };
+        if let Some((mount_idx, _)) = status
+            .mounts
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.name.eq_ignore_ascii_case(head))
+        {
+            if let Some(inner) = tail.filter(|t| !t.is_empty()) {
+                if let Some(root) = roots.get(mount_idx) {
+                    check_mount_root(root, inner)?;
+                } else {
+                    check_rules(default_ignore_rules(), inner)?;
+                }
+            }
+        } else {
+            check_rules(default_ignore_rules(), &norm)?;
+        }
+    } else if let Some(root) = roots.first() {
+        check_mount_root(root, &norm)?;
+    } else {
+        check_rules(default_ignore_rules(), &norm)?;
     }
 
     let dir_prefix = format!("{norm}/");
@@ -2649,5 +2732,97 @@ mod tests {
             drop_elapsed < std::time::Duration::from_millis(500),
             "Tokio runtime drop hung for {drop_elapsed:?} despite detached stdin reader"
         );
+    }
+
+    #[test]
+    fn vault_list_and_grep_prefix_validation_enforces_per_mount_ignore_rules_without_false_positives() {
+        use crate::config::VaultMount;
+
+        let base = TempVault::new("mount_prefix_rules");
+        let notes_dir = base.dir.join("mount_notes");
+        let secret_named_dir = base.dir.join("mount_secret_kb");
+        std::fs::create_dir_all(notes_dir.join("drafts")).expect("mkdir drafts");
+        std::fs::create_dir_all(notes_dir.join("_staging")).expect("mkdir _staging");
+        std::fs::create_dir_all(secret_named_dir.join("docs")).expect("mkdir secret_kb docs");
+
+        std::fs::write(notes_dir.join(".kb-rag-ignore"), "drafts/\n").expect("write .kb-rag-ignore");
+        std::fs::write(notes_dir.join("overview.md"), "# Notes Overview\nVisible note.\n").expect("write overview");
+        std::fs::write(notes_dir.join("drafts/wip.md"), "# WIP\nsecret wip\n").expect("write wip");
+        std::fs::write(secret_named_dir.join("docs/guide.md"), "# Guide\nAlpha token.\n").expect("write guide");
+
+        let index = SharedVaultIndex::load_mounts(&[
+            VaultMount {
+                name: "Notes".to_owned(),
+                path: notes_dir,
+            },
+            VaultMount {
+                name: "my_secret_kb".to_owned(),
+                path: secret_named_dir,
+            },
+        ])
+        .expect("load multi-root mounts");
+        let mut server = McpServer::new(index, Arc::new(AtomicBool::new(true)));
+
+        // 1. Per-mount `.kb-rag-ignore` (drafts/) and case-insensitive mount `_staging/` fail closed.
+        for (tool, args) in [
+            ("vault_list", json!({ "path_prefix": "Notes/drafts/" })),
+            (
+                "vault_grep",
+                json!({ "pattern": "wip", "path_prefix": "notes/drafts/" }),
+            ),
+            ("vault_list", json!({ "path_prefix": "NOTES/_staging/" })),
+            (
+                "vault_grep",
+                json!({ "pattern": "x", "path_prefix": "NOTES/_staging/" }),
+            ),
+        ] {
+            let resp = server
+                .handle_line(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": args }
+                    })
+                    .to_string(),
+                )
+                .expect("excluded resp");
+            let (is_err, payload) = parse_tool_json(&resp);
+            assert!(is_err, "{tool} with {args} must fail closed");
+            assert_eq!(payload["error"], "excluded_path", "{tool} with {args}");
+        }
+
+        // 2. Mount named `my_secret_kb` must NOT be falsely rejected on `my_secret_kb` or `my_secret_kb/docs`.
+        let list_ok = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "vault_list", "arguments": { "path_prefix": "my_secret_kb/docs" } }
+                })
+                .to_string(),
+            )
+            .expect("list my_secret_kb/docs");
+        let (is_err, list_body) = parse_tool_json(&list_ok);
+        assert!(!is_err, "unexpected error for my_secret_kb/docs: {list_body}");
+        assert_eq!(list_body["total"], 1);
+        assert_eq!(list_body["notes"][0]["file_path"], "my_secret_kb/docs/guide.md");
+
+        let grep_ok = server
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "vault_grep", "arguments": { "pattern": "Alpha", "path_prefix": "my_secret_kb" } }
+                })
+                .to_string(),
+            )
+            .expect("grep my_secret_kb");
+        let (is_err, grep_body) = parse_tool_json(&grep_ok);
+        assert!(!is_err, "unexpected error for my_secret_kb: {grep_body}");
+        assert_eq!(grep_body["returned"], 1);
+        assert_eq!(grep_body["hits"][0]["file_path"], "my_secret_kb/docs/guide.md");
     }
 }
