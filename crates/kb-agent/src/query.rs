@@ -83,6 +83,18 @@ pub fn parse_flexible_timestamp(raw: &str, bound: DateBoundKind) -> Option<i64> 
         return Some(Utc.from_utc_datetime(&dt).timestamp());
     }
 
+    // Compact YYYYMMDD (e.g. yt-dlp `upload_date: "20250601"`).
+    if normalized.len() == 8
+        && normalized.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(d) = NaiveDate::parse_from_str(&normalized, "%Y%m%d")
+    {
+        let dt = match bound {
+            DateBoundKind::Start => d.and_hms_opt(0, 0, 0)?,
+            DateBoundKind::End => d.and_hms_opt(23, 59, 59)?,
+        };
+        return Some(Utc.from_utc_datetime(&dt).timestamp());
+    }
+
     // YYYY
     if normalized.len() == 4
         && normalized.bytes().all(|b| b.is_ascii_digit())
@@ -121,21 +133,7 @@ pub fn extract_note_date_ts(fm: &Value, updated_at: Option<DateTime<Utc>>, date_
         None | Some("updated_at") | Some("modified") | Some("mtime") => updated_at.map(|dt| dt.timestamp()),
         Some(field) => {
             let val = lookup_frontmatter_key(fm, field)?;
-            match val {
-                Value::String(s) => parse_flexible_timestamp(s, DateBoundKind::Start),
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        if (1000..=9999).contains(&i) {
-                            parse_flexible_timestamp(&i.to_string(), DateBoundKind::Start)
-                        } else {
-                            Some(i)
-                        }
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
+            parse_fm_timestamp_value(val, DateBoundKind::Start)
         }
     }
 }
@@ -274,6 +272,12 @@ pub fn extract_as_of_note_ts_with_strict(
         if let Some(val) = lookup_frontmatter_key(fm, key)
             && !is_empty_fm_value(val)
         {
+            // Many Obsidian/Hugo/Quartz/Jekyll vaults use boolean `published: true/false` flags
+            // alongside `date`/`created`/`year`; skip boolean `published` flags during default
+            // key discovery so those notes continue to resolve via their date fields.
+            if *key == "published" && val.is_boolean() {
+                continue;
+            }
             return parse_fm_timestamp_value(val, DateBoundKind::End);
         }
     }
@@ -285,16 +289,20 @@ pub fn extract_as_of_note_ts_with_strict(
 }
 
 /// Parses a frontmatter timestamp value using the requested day/month/year boundary.
+///
+/// Supports ISO/compact date strings, 4-digit integer years (`YYYY`), 8-digit compact integer
+/// dates (`YYYYMMDD`, e.g. `yt-dlp` `upload_date`), and genuine Unix epoch seconds (`>= 100_000_000`).
+/// Small malformed integers (e.g. `year: 25`) and invalid 8-digit dates fail closed (`None`) so they
+/// cannot decode as 1970-era timestamps and leak future notes into historical `as_of` queries.
 fn parse_fm_timestamp_value(val: &Value, bound: DateBoundKind) -> Option<i64> {
     match val {
         Value::String(s) => parse_flexible_timestamp(s, bound),
         Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                if (1000..=9999).contains(&i) {
-                    parse_flexible_timestamp(&i.to_string(), bound)
-                } else {
-                    Some(i)
-                }
+            let i = n.as_i64()?;
+            if (1000..=9999).contains(&i) || (10_000_000..=99_999_999).contains(&i) {
+                parse_flexible_timestamp(&i.to_string(), bound)
+            } else if i >= 100_000_000 {
+                Some(i)
             } else {
                 None
             }
@@ -1200,5 +1208,62 @@ mod tests {
             None
         );
         assert!(extract_as_of_note_ts_with_strict(&json!({}), Some(mtime_2017), Some("mtime"), false).is_some());
+
+        // 5. Boolean `published: true/false` flags (Obsidian Digital Garden/Hugo/Quartz/Jekyll)
+        //    are skipped during default key resolution so `date`/`year` still resolve, while
+        //    explicit `as_of_field: "published"` still fails closed on boolean values.
+        assert!(matches_as_of_filter(
+            &json!({"published": true, "date": "2017-06-01"}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        assert!(!matches_as_of_filter(
+            &json!({"published": true, "date": "2017-06-01"}),
+            Some(mtime_2026),
+            Some("published"),
+            cutoff_2018_12_31
+        ));
+
+        // 6. Compact `YYYYMMDD` `upload_date` (unquoted integer or quoted string, e.g. yt-dlp)
+        //    parses as a calendar date rather than 1970s epoch seconds, and malformed small integers
+        //    or invalid 8-digit dates fail closed instead of leaking into historical queries.
+        assert!(!matches_as_of_filter(
+            &json!({"upload_date": 20250601}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        assert!(matches_as_of_filter(
+            &json!({"upload_date": 20180510}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_06_30
+        ));
+        assert!(matches_as_of_filter(
+            &json!({"upload_date": "20180510"}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_06_30
+        ));
+        assert!(!matches_as_of_filter(
+            &json!({"year": 25}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        assert!(!matches_as_of_filter(
+            &json!({"upload_date": 20251345}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
+        // Genuine 10-digit Unix epoch seconds (e.g. 2017-07-14T02:40:00Z) still resolve cleanly.
+        assert!(matches_as_of_filter(
+            &json!({"known_at_ts": 1_500_000_000}),
+            Some(mtime_2026),
+            None,
+            cutoff_2018_12_31
+        ));
     }
 }

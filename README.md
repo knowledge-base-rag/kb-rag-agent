@@ -87,13 +87,14 @@ Add `kb-rag-agent` to your MCP client configuration (e.g., `claude_desktop_confi
 
 ### Frontmatter Metadata & Point-in-Time (`as_of`) Search Filters
 
-Both local stdio MCP `vault_search`, remote Streamable HTTP `/mcp`, and live tunnel `SearchNotes` accept optional structured filtering parameters:
+Local stdio MCP (`vault_search`, `vault_list`, `vault_grep`), remote Streamable HTTP `/mcp`, and live tunnel `SearchNotes` accept optional structured filtering parameters:
 
 - `frontmatter`: array of `{ "key", "op", "value" }` filters over YAML frontmatter fields.
 - `as_of`: ISO-8601 date/timestamp cutoff enforcing **fail-closed point-in-time retrieval** (`note_ts <= cutoff_ts`, excluding undated notes, notes superseded on/before `cutoff_ts`, and notes expired before `cutoff_ts`).
-- `as_of_field`: optional frontmatter timestamp field name (for example, `known_at_ts`).
+- `as_of_field`: optional frontmatter timestamp field name (for example, `known_at_ts`). When omitted, `as_of` checks `known_at_ts`, `effective_date`, `published_at`, `published`, `upload_date`, `date`, `updated`, `created`, `year` (supporting ISO dates, compact `YYYYMMDD`, and 4-digit `YYYY`), and finally filesystem mtime (`updated_at`) unless strict mode is enabled.
+- `strict_as_of`: optional boolean flag (requires `as_of`) that fails closed and excludes notes lacking explicit frontmatter timestamps instead of falling back to mutable filesystem mtime (`updated_at`). For strict PIT replay across an entire process (e.g. fresh `git clone` / worktrees), pass `--as-of-no-mtime-fallback` (or `KB_RAG_AS_OF_NO_MTIME_FALLBACK=true` / `"as_of_no_mtime_fallback": true` in `config.json`) to `mcp`, `run`, or `serve-once`.
 
-Filters are applied uniformly across BM25, quantized semantic embeddings, Reciprocal Rank Fusion (RRF), substring fallback, hit outlinks, and HippoRAG wikilink PPR. During tunnel registration, `kb-rag-agent` advertises the `search_filters` capability and echoes `filters_applied` metadata in search responses so servers fail closed instead of silently dropping filters on older agents.
+Filters are applied uniformly across BM25, quantized semantic embeddings, Reciprocal Rank Fusion (RRF), substring fallback, hit outlinks, and HippoRAG wikilink PPR. During tunnel registration, `kb-rag-agent` advertises the `search_filters` and `strict_as_of` capabilities and echoes `filters_applied` metadata in search responses so servers fail closed instead of silently dropping filters on older agents.
 
 ```json
 {

@@ -250,8 +250,14 @@ enum Commands {
         #[arg(long, env = "KB_RAG_INGEST_MODE")]
         ingest_mode: Option<IngestMode>,
         /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
-        #[arg(long, default_value_t = false, env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK")]
-        as_of_no_mtime_fallback: bool,
+        #[arg(
+            long,
+            env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
+        as_of_no_mtime_fallback: Option<bool>,
     },
 
     /// Run continuously: maintain a fast local pure-Rust index, watch filesystem changes, and serve live tunnel RPCs.
@@ -276,8 +282,14 @@ enum Commands {
         #[arg(long, env = "KB_RAG_INGEST_MODE")]
         ingest_mode: Option<IngestMode>,
         /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
-        #[arg(long, default_value_t = false, env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK")]
-        as_of_no_mtime_fallback: bool,
+        #[arg(
+            long,
+            env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
+        as_of_no_mtime_fallback: Option<bool>,
     },
 
     /// Check for and apply a SHA-256-verified self-update from the connected KB-RAG server.
@@ -328,8 +340,14 @@ enum Commands {
         #[arg(long, env = "KB_RAG_MCP_INSTRUCTIONS")]
         instructions: Option<String>,
         /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
-        #[arg(long, default_value_t = false, env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK")]
-        as_of_no_mtime_fallback: bool,
+        #[arg(
+            long,
+            env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
+        as_of_no_mtime_fallback: Option<bool>,
     },
 }
 
@@ -895,7 +913,8 @@ async fn main() -> Result<()> {
             let relay_meta = relay.as_ref().map(|r| r.metadata()).unwrap_or_default();
             let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
             let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
-            let effective_as_of_no_mtime_fallback = as_of_no_mtime_fallback || cfg.as_of_no_mtime_fallback_enabled();
+            let effective_as_of_no_mtime_fallback =
+                as_of_no_mtime_fallback.unwrap_or_else(|| cfg.as_of_no_mtime_fallback_enabled());
             let ingest_cache_dir = default_ingest_cache_dir().ok();
             let index = SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
                 .with_context(|| format!("failed to index vault(s): {}", format_mounts_summary(&mounts)))?
@@ -961,7 +980,8 @@ async fn main() -> Result<()> {
             let relay = build_optional_llm_relay(cfg.llm.as_ref(), Some(&config_path))?;
             let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
             let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
-            let effective_as_of_no_mtime_fallback = as_of_no_mtime_fallback || cfg.as_of_no_mtime_fallback_enabled();
+            let effective_as_of_no_mtime_fallback =
+                as_of_no_mtime_fallback.unwrap_or_else(|| cfg.as_of_no_mtime_fallback_enabled());
             let ingest_cache_dir = default_ingest_cache_dir().ok();
             let index =
                 SharedVaultIndex::load_mounts_with_ingest(&active_mounts, effective_ingest_mode, ingest_cache_dir)
@@ -1645,10 +1665,11 @@ async fn main() -> Result<()> {
             let effective_ingest_mode = ingest_mode
                 .or_else(|| persisted_cfg.as_ref().and_then(|c| c.ingest_mode))
                 .unwrap_or_default();
-            let effective_as_of_no_mtime_fallback = as_of_no_mtime_fallback
-                || persisted_cfg
+            let effective_as_of_no_mtime_fallback = as_of_no_mtime_fallback.unwrap_or_else(|| {
+                persisted_cfg
                     .as_ref()
-                    .is_some_and(AgentConfig::as_of_no_mtime_fallback_enabled);
+                    .is_some_and(AgentConfig::as_of_no_mtime_fallback_enabled)
+            });
             let resolved_embeddings = resolve_embeddings_from_env(persisted_embeddings);
             let embeddings_runtime = match build_optional_embeddings_runtime(resolved_embeddings.as_ref()) {
                 Ok(rt) => rt,
@@ -4985,13 +5006,14 @@ mod tests {
         use super::{Cli, Commands};
 
         let mcp_default = Cli::try_parse_from(["kb-rag-agent", "mcp"]).expect("parse mcp default");
-        match mcp_default.command {
+        let mcp_default_flag = match mcp_default.command {
             Commands::Mcp {
                 as_of_no_mtime_fallback,
                 ..
-            } => assert!(!as_of_no_mtime_fallback),
+            } => as_of_no_mtime_fallback,
             other => panic!("expected Mcp, got {other:?}"),
-        }
+        };
+        assert_eq!(mcp_default_flag, None);
 
         let mcp_strict =
             Cli::try_parse_from(["kb-rag-agent", "mcp", "--as-of-no-mtime-fallback"]).expect("parse mcp strict");
@@ -4999,9 +5021,20 @@ mod tests {
             Commands::Mcp {
                 as_of_no_mtime_fallback,
                 ..
-            } => assert!(as_of_no_mtime_fallback),
+            } => assert_eq!(as_of_no_mtime_fallback, Some(true)),
             other => panic!("expected Mcp, got {other:?}"),
         }
+
+        let mcp_override_false = Cli::try_parse_from(["kb-rag-agent", "mcp", "--as-of-no-mtime-fallback=false"])
+            .expect("parse mcp explicit false override");
+        let mcp_false_flag = match mcp_override_false.command {
+            Commands::Mcp {
+                as_of_no_mtime_fallback,
+                ..
+            } => as_of_no_mtime_fallback,
+            other => panic!("expected Mcp, got {other:?}"),
+        };
+        assert_eq!(mcp_false_flag, Some(false));
 
         let run_strict =
             Cli::try_parse_from(["kb-rag-agent", "run", "--as-of-no-mtime-fallback"]).expect("parse run strict");
@@ -5009,7 +5042,7 @@ mod tests {
             Commands::Run {
                 as_of_no_mtime_fallback,
                 ..
-            } => assert!(as_of_no_mtime_fallback),
+            } => assert_eq!(as_of_no_mtime_fallback, Some(true)),
             other => panic!("expected Run, got {other:?}"),
         }
 
@@ -5019,7 +5052,7 @@ mod tests {
             Commands::ServeOnce {
                 as_of_no_mtime_fallback,
                 ..
-            } => assert!(as_of_no_mtime_fallback),
+            } => assert_eq!(as_of_no_mtime_fallback, Some(true)),
             other => panic!("expected ServeOnce, got {other:?}"),
         }
 
@@ -5040,6 +5073,9 @@ mod tests {
         save_config(&cfg_path, &cfg).expect("save config");
         let loaded = load_config(&cfg_path).expect("load config");
         assert!(loaded.as_of_no_mtime_fallback_enabled());
+        // Explicit `--as-of-no-mtime-fallback=false` overrides saved `as_of_no_mtime_fallback: true` in config.json.
+        assert!(!mcp_false_flag.unwrap_or_else(|| loaded.as_of_no_mtime_fallback_enabled()));
+        assert!(mcp_default_flag.unwrap_or_else(|| loaded.as_of_no_mtime_fallback_enabled()));
 
         let legacy_json = r#"{"server":"https://kb.example.com","token":"kbr_live_legacy","vault_path":"/tmp"}"#;
         let legacy: AgentConfig = serde_json::from_str(legacy_json).expect("decode legacy config");
