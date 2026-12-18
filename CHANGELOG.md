@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-18
+
+### Added
+
+- **Local stdio MCP parity & clean `SIGTERM` shutdown (`#24`):**
+  - Exposed `vault_list` and `vault_grep` alongside `vault_search`, `vault_read_verified`, and `vault_status` in `kb-rag-agent mcp` (all 5 read-only tools) with consistent `filters_applied` echoes, `frontmatter`/`as_of`/`as_of_field` support, segment-boundary prefix rules, and batched grep execution.
+  - Added `--vault-scope <external|in-repo>` (`KB_RAG_MCP_VAULT_SCOPE`) and `--instructions` (`KB_RAG_MCP_INSTRUCTIONS`) to tailor MCP `initialize` instructions and tool descriptions for personal vs. repository-mounted knowledge bases.
+  - Handled `SIGTERM` cleanly so stdio MCP servers exit gracefully when terminated by MCP hosts or process supervisors.
+- **Standard Markdown link & Pandoc citation indexing for HippoRAG PPR (`#25`):**
+  - Indexed standard Markdown links (`[label](path.md)`, including root-relative mounts and percent-encoded `#` filenames) and Pandoc citations (`[@citekey]`) alongside Obsidian wikilinks so graph-based Personalized PageRank expansion works on standard Markdown and academic vaults.
+- **Expanded point-in-time (`as_of`) metadata keys & strict no-mtime-fallback mode (`#27`):**
+  - Added `published`, `upload_date`, and `year` (with compact `YYYYMMDD` and 4-digit year guards and boolean `published` rejection) to `DEFAULT_AS_OF_FM_KEYS`.
+  - Added `strict_as_of` request support, the `strict_as_of` tunnel capability, and process-wide `--as-of-no-mtime-fallback` (`KB_RAG_AS_OF_NO_MTIME_FALLBACK` / `as_of_no_mtime_fallback` in `config.json`) so point-in-time replay fails closed on fresh checkouts instead of falling back to filesystem mtime.
+- **Retrieval ranking upgrades & non-invasive `--exclude-glob` (`#28`):**
+  - Preserved atomic identifiers (e.g., error codes, tickers, SKUs, dotted/hyphenated IDs) during tokenization, boosted exact literal matches (with comment-safe scanning), and calibrated BM25 length normalization for mixed-length note corpora.
+  - Added repeatable `--exclude-glob <GLOB>` on `kb-rag-agent mcp` to exclude vault-relative paths across indexing, reloads, `vault_search`, `vault_list`, `vault_grep`, and `vault_read_verified` without writing `.kb-rag-ignore` inside the vault.
+- **One-shot `search` & `status` CLI subcommands and multi-mount `vault_status` clarity (`#26`):**
+  - Added `kb-rag-agent search` and `kb-rag-agent status` (with `--json`, `--frontmatter`, `--as-of`, `--as-of-field`, `--as-of-no-mtime-fallback`, `--path-prefix`, `--tag`, and `--limit`) for scriptable local vault inspection without running an MCP server or tunnel.
+  - Clarified multi-mount reporting in `vault_status` and added release-tag vs. `Cargo.toml`/`Cargo.lock` version verification in `.github/workflows/release.yml`.
+
+### Changed
+
+- **Workspace version & documentation (`#16`, `#21`, `#22`, `#26`):**
+  - Upgraded `base64` from `0.22.1` to `0.23.1`, synced `README.md` with `kb-eval-bench` `v0.10.0` + Wave 2 metrics and all `v0.11.0` MCP/CLI capabilities, and bumped workspace crates (`kb-agent`, `kb-vault`, `kb-sync`) to `0.11.0`.
+
+### Fixed
+
+- **PDF/DOCX ingest schema & table formatting (`#23`):**
+  - Bumped `INGEST_SCHEMA_VERSION` to `2` to automatically invalidate stale `schema_version=1` cache entries from pre-`kb-rag-134` / `v0.10.0` builds, and omitted synthetic Markdown table separator rows when extracting DOCX tables.
+- **Windows debug stack overflow (`#27`):**
+  - Dispatched the Tokio runtime on an explicit 8 MiB stack thread to prevent Windows debug-build stack overflows during CLI startup.
+
 ## [0.10.0] - 2026-12-17
 
 ### Added
@@ -46,6 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Defense-in-depth filesystem security:** Non-overridable hardcoded credential file blocking, `.kb-rag-ignore` support, TOCTOU-resistant canonical symlink containment, per-mount isolation, and confined `_staging/` drafts.
 - **Cross-platform packaging & verified updates:** Zero-sudo background services (`launchd`, `systemd --user`, Windows Task Scheduler), Unix/Windows installers, multi-arch Docker image (`linux/amd64`, `linux/arm64`), and SHA-256 verified self-updater with rollback.
 
-[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/knowledge-base-rag/kb-rag-agent/releases/tag/v0.9.0
