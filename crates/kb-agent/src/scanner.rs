@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use kb_sync::constants::{MAX_ATTACHMENT_BYTES, MAX_MARKDOWN_BYTES};
 use kb_sync::crypto::hash_bytes_blake3;
 use kb_sync::paths::{IgnoreRules, detect_mime_type, is_allowed_attachment_mime, is_markdown_path, normalize_rel_path};
@@ -76,7 +76,7 @@ pub(crate) struct CachedScanMeta {
     pub file_kind: FileKind,
     pub abs_path: PathBuf,
     pub size_bytes: u64,
-    pub remote_mtime: Option<DateTime<Utc>>,
+    pub remote_mtime: Option<Timestamp>,
     pub content_hash: String,
     pub mime_type: String,
     pub stamp: FileStamp,
@@ -524,7 +524,7 @@ where
         }
 
         let content_hash = hash_bytes_blake3(&raw_bytes);
-        let remote_mtime = metadata.modified().ok().map(DateTime::<Utc>::from);
+        let remote_mtime = metadata.modified().ok().and_then(|st| Timestamp::try_from(st).ok());
 
         let entry = ManifestEntry {
             rel_path: virtual_rel_path,

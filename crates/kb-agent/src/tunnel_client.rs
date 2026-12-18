@@ -726,7 +726,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "kb_rag_agent_caps_test_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         std::fs::create_dir_all(dir.join(".obsidian")).expect("create .obsidian");
         std::fs::write(dir.join("note.md"), "# Note\nhello").expect("write note");

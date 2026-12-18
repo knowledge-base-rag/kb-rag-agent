@@ -581,7 +581,7 @@ impl McpServer {
                 if let Some(updated_at) = f.updated_at
                     && let Some(obj) = item.as_object_mut()
                 {
-                    obj.insert("updated_at".to_owned(), json!(updated_at.to_rfc3339()));
+                    obj.insert("updated_at".to_owned(), json!(updated_at.to_string()));
                 }
                 item
             })
@@ -1646,7 +1646,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!(
                 "kb_rag_mcp_unit_{label}_{}_{}",
                 std::process::id(),
-                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+                jiff::Timestamp::now().as_nanosecond()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join(".obsidian")).expect("create .obsidian");

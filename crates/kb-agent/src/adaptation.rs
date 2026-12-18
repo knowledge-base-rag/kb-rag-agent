@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use jiff::Timestamp;
 use kb_sync::ignore::IgnoreRules;
 use kb_sync::paths::normalize_rel_path;
 use kb_vault::{is_compound_identifier, normalize_t2s, tokenize_bilingual};
@@ -131,7 +131,7 @@ impl VaultAdaptationState {
 
     /// Touch `updated_at` with an RFC3339 UTC timestamp.
     pub fn touch(&mut self) {
-        self.updated_at = Some(Utc::now().to_rfc3339());
+        self.updated_at = Some(Timestamp::now().to_string());
     }
 
     /// Validate and insert one or more glossary expansion targets for `term`.
@@ -1199,7 +1199,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "kb_rag_adaptation_{label}_{}_{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");

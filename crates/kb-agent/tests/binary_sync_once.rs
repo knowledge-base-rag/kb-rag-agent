@@ -27,7 +27,7 @@ impl TempDirGuard {
         let dir = std::env::temp_dir().join(format!(
             "kb_rag_agent_bin_{label}_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -384,7 +384,7 @@ fn compiled_kb_rag_agent_configure_llm_and_clear_keep_secret_out_of_output() {
     let dir = std::env::temp_dir().join(format!(
         "kb_agent_cfg_llm_cli_{}_{}",
         std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        jiff::Timestamp::now().as_nanosecond()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let vault_dir = dir.join("vault");

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +51,7 @@ pub struct ManifestEntry {
     pub file_kind: FileKind,
     pub size_bytes: u64,
     #[serde(default)]
-    pub remote_mtime: Option<DateTime<Utc>>,
+    pub remote_mtime: Option<Timestamp>,
     pub content_hash: String,
     #[serde(default)]
     pub mime_type: Option<String>,
@@ -93,7 +93,7 @@ pub struct IndexUpdateSummary {
     #[serde(default)]
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recorded_at: Option<DateTime<Utc>>,
+    pub recorded_at: Option<Timestamp>,
 }
 
 /// Generate a random RFC-4122 UUIDv4 string for [`IndexUpdateSummary::event_id`].
@@ -341,7 +341,7 @@ pub struct UploadedFilePayload {
     pub file_kind: FileKind,
     pub size_bytes: u64,
     #[serde(default)]
-    pub remote_mtime: Option<DateTime<Utc>>,
+    pub remote_mtime: Option<Timestamp>,
     pub content_hash: String,
     #[serde(default)]
     pub mime_type: Option<String>,
@@ -616,5 +616,51 @@ mod tests {
 
         assert!(AgentPlatform::from_str("macos-arm64").is_err());
         assert!(AgentPlatform::from_str("freebsd-x86_64").is_err());
+    }
+
+    #[test]
+    fn protocol_timestamps_roundtrip_rfc3339_wire_formats() {
+        for (raw_ts, expected_wire) in [
+            ("2025-03-14T10:30:00Z", "2025-03-14T10:30:00Z"),
+            ("2025-03-14T10:30:00+00:00", "2025-03-14T10:30:00Z"),
+            ("2025-03-14T19:30:00+09:00", "2025-03-14T10:30:00Z"),
+            ("2025-03-14T10:30:00.123456Z", "2025-03-14T10:30:00.123456Z"),
+            ("2025-03-14T10:30:00.123456789+00:00", "2025-03-14T10:30:00.123456789Z"),
+        ] {
+            let manifest_json = serde_json::json!({
+                "rel_path": "notes/a.md",
+                "file_kind": "markdown",
+                "size_bytes": 42,
+                "remote_mtime": raw_ts,
+                "content_hash": "abc"
+            });
+            let manifest: ManifestEntry =
+                serde_json::from_value(manifest_json).expect("deserialize ManifestEntry timestamp");
+            let reencoded = serde_json::to_value(&manifest).expect("serialize ManifestEntry");
+            assert_eq!(reencoded["remote_mtime"], expected_wire);
+
+            let update_json = serde_json::json!({
+                "event_id": "00000000-0000-4000-8000-000000000001",
+                "base_revision": 1,
+                "target_revision": 2,
+                "recorded_at": raw_ts
+            });
+            let update: IndexUpdateSummary =
+                serde_json::from_value(update_json).expect("deserialize IndexUpdateSummary timestamp");
+            let update_reencoded = serde_json::to_value(&update).expect("serialize IndexUpdateSummary");
+            assert_eq!(update_reencoded["recorded_at"], expected_wire);
+
+            let upload_json = serde_json::json!({
+                "rel_path": "notes/a.md",
+                "file_kind": "markdown",
+                "size_bytes": 42,
+                "remote_mtime": raw_ts,
+                "content_hash": "abc"
+            });
+            let upload: UploadedFilePayload =
+                serde_json::from_value(upload_json).expect("deserialize UploadedFilePayload timestamp");
+            let upload_reencoded = serde_json::to_value(&upload).expect("serialize UploadedFilePayload");
+            assert_eq!(upload_reencoded["remote_mtime"], expected_wire);
+        }
     }
 }
