@@ -7,13 +7,13 @@
 
 Zero-retention local Markdown, Obsidian, and PDF/DOCX tunnel agent and **standalone zero-cloud MCP server** with pure-Rust BM25, optional local hybrid semantic search, structured frontmatter & point-in-time (`as_of`) filtering, and zero-trust local document ingestion.
 
-- **Zero-cloud standalone MCP server (`kb-rag-agent mcp`):** Expose one or more local Markdown folders, Obsidian vaults, and verified PDF/DOCX extractions to Claude Desktop, Claude Code, Cursor, Windsurf, or any MCP client strictly over local stdio — no account, no cloud server, no network egress.
-- **Zero-trust local PDF & DOCX ingestion (`v0.10.0`):** Pure-Rust, zero-LLM, zero-C/C++-FFI ingestion with Strict Quarantine by default (`kb-rag-agent ingest run|status|approve`), opt-in `--ingest-mode auto-verified-only`, BLAKE3 stale-source fail-closed caching, and typed page/section citations (`DocumentPage` / `DocumentSection`).
-- **Frontmatter & point-in-time (`as_of`) filters (`v0.10.0`):** Fail-closed `frontmatter`, `as_of`, and `as_of_field` filtering across BM25, semantic embeddings, RRF fusion, and wikilink expansion, with capability-gated `search_filters` handshake and `filters_applied` echoes.
+- **Zero-cloud standalone MCP server & one-shot CLI (`kb-rag-agent mcp`, `search`, `status`):** Expose one or more local Markdown folders, Obsidian vaults, and verified PDF/DOCX extractions to Claude Desktop, Claude Code, Cursor, Windsurf, or any MCP client strictly over local stdio (`vault_search`, `vault_list`, `vault_grep`, `vault_read_verified`, `vault_status`) — or run one-shot `search`/`status` queries directly from scripts and terminals with no account, no cloud server, and no network egress.
+- **Zero-trust local PDF & DOCX ingestion:** Pure-Rust, zero-LLM, zero-C/C++-FFI ingestion with Strict Quarantine by default (`kb-rag-agent ingest run|status|approve`), opt-in `--ingest-mode auto-verified-only`, BLAKE3 stale-source fail-closed caching (`INGEST_SCHEMA_VERSION=2`), and typed page/section citations (`DocumentPage` / `DocumentSection`).
+- **Frontmatter & point-in-time (`as_of`) filters:** Fail-closed `frontmatter`, `as_of`, `as_of_field`, and strict `--as-of-no-mtime-fallback` filtering across BM25, semantic embeddings, RRF fusion, and graph expansion (wikilinks, standard Markdown links, and Pandoc citations), with capability-gated `search_filters`/`strict_as_of` handshake and `filters_applied` echoes.
 - **Live On-Demand Tunnel (`kb-rag-agent run`):** Optionally link your local vaults to a [KB-RAG](https://kb-rag.syzroy.com) web workspace (hosted or self-hosted) over outbound-only HTTPS/SSE with **0 bytes of note bodies or credentials stored on the server**, plus curated CN & Global Zero Data Retention (ZDR) LLM presets.
-- **Built-in defense-in-depth:** Hardcoded secret-file blocking (`.env*`, `*.key`, `*.pem`, `id_rsa*`, `*credentials*`, `*secret*`, `*.db`, etc.), `.kb-rag-ignore`, TOCTOU canonical symlink containment, and per-mount isolation.
+- **Built-in defense-in-depth:** Hardcoded secret-file blocking (`.env*`, `*.key`, `*.pem`, `id_rsa*`, `*credentials*`, `*secret*`, `*.db`, etc.), `.kb-rag-ignore`, non-invasive `--exclude-glob` runtime exclusions, TOCTOU canonical symlink containment, and per-mount isolation.
 
-See [THREAT_MODEL.md](THREAT_MODEL.md) for an honest breakdown of what stays on your machine vs. what traverses TLS when connected to a control plane, [SECURITY.md](SECURITY.md) for vulnerability reporting, and [CHANGELOG.md](CHANGELOG.md) for full `v0.10.0` release notes.
+See [THREAT_MODEL.md](THREAT_MODEL.md) for an honest breakdown of what stays on your machine vs. what traverses TLS when connected to a control plane, [SECURITY.md](SECURITY.md) for vulnerability reporting, and [CHANGELOG.md](CHANGELOG.md) for full `v0.11.0` release notes.
 
 ### Verifiable Benchmark Proof ([`kb-eval-bench`](https://github.com/knowledge-base-rag/kb-eval-bench))
 
@@ -60,9 +60,62 @@ kb-rag-agent mcp \
 
 # Opt-in verified-only PDF/DOCX indexing alongside Markdown
 kb-rag-agent mcp --vault ~/Documents/ObsidianVault --ingest-mode auto-verified-only
+
+# Exclude non-content folders at runtime without creating .kb-rag-ignore in the vault
+kb-rag-agent mcp \
+  --vault ~/Documents/ObsidianVault \
+  --exclude-glob '_templates/**' \
+  --exclude-glob 'archive/**'
+
+# Mount a knowledge base inside an active repository (in-repo tool framing + optional custom instructions)
+kb-rag-agent mcp \
+  --vault docs=./docs \
+  --vault-scope in-repo \
+  --instructions "Use these tools to search and verify citations in the project knowledge base."
 ```
 
-The local stdio server exposes three verified read-only MCP tools (`vault_search`, `vault_read_verified`, `vault_status`) and writes all logs strictly to `stderr` so `stdout` carries clean JSON-RPC 2.0 frames.
+The local stdio server exposes five verified read-only MCP tools and writes all logs strictly to `stderr` so `stdout` carries clean JSON-RPC 2.0 frames (with clean `SIGTERM` shutdown):
+
+| Tool | Purpose |
+| --- | --- |
+| `vault_search` | Hybrid BM25 (with atomic identifier preservation, exact-literal boost, and mixed-length calibration), optional quantized semantic embeddings + RRF, heading/tag/alias matching, and HippoRAG graph PPR across wikilinks, standard Markdown links, and Pandoc citations. Supports `path_prefix`, `tag`, `frontmatter`, `as_of`, `as_of_field`, and `strict_as_of`, echoing `filters_applied`. |
+| `vault_list` | List indexed notes and folders with optional `path_prefix` (or `prefix`), `tag`, `frontmatter`, `as_of`, `as_of_field`, and `strict_as_of` filtering. |
+| `vault_grep` | Run exact literal or bounded Rust regex grep across indexed notes with optional `path_prefix`, `tag`, `frontmatter`, `as_of`, `as_of_field`, and `strict_as_of` filtering. |
+| `vault_read_verified` | Read a bounded line range from an allowed note and return verbatim numbered lines, a deterministic `[E#]` locator (`path:start-end`), and SHA-256 + BLAKE3 snippet hashes. Enforces secret-file exclusion, `_staging/` exclusion, `--exclude-glob`, and symlink containment. |
+| `vault_status` | Return lightweight zero-content metadata (roots/mounts, per-mount and aggregate note counts, attachment count, revision, excluded secret-file count, staging-file count, and watcher state), with optional `refresh: true` to rescan mounts on demand. |
+
+#### Repository-Mounted Knowledge Bases & Runtime Exclusions
+
+- **`--vault-scope <external|in-repo>`** (env: `KB_RAG_MCP_VAULT_SCOPE`, default: `external`): Controls MCP `initialize` server instructions and `tools/list` descriptions. Use `external` (default) for personal/out-of-workspace vaults so coding agents keep using native `rg`/`glob`/`read_file` inside the active git repo; use `in-repo` when mounting a repository-local docs or research knowledge base.
+- **`--instructions <TEXT>`** (env: `KB_RAG_MCP_INSTRUCTIONS`): Overrides the default `initialize` `instructions` string sent to the MCP client for either scope.
+- **`--exclude-glob <GLOB>`** (repeatable on `kb-rag-agent mcp`): Excludes matching vault-relative paths (e.g., `--exclude-glob '_templates/**' --exclude-glob 'archive/**'`) across indexing, live reloads, `vault_search`, `vault_list`, `vault_grep`, and `vault_read_verified` without creating or modifying `.kb-rag-ignore` inside the vault.
+
+### One-Shot Local CLI (`kb-rag-agent search` & `kb-rag-agent status`)
+
+Query or inspect local folders directly from a terminal, CI job, or script without starting an MCP server or cloud tunnel:
+
+```bash
+# Ranked local search (human-readable or --json matching MCP vault_search schema)
+kb-rag-agent search "revenue recognition" \
+  --vault ~/Documents/ObsidianVault \
+  --path-prefix research \
+  --tag finance \
+  --frontmatter company=AAPL \
+  --as-of 2025-03-15 \
+  --as-of-field known_at_ts \
+  --as-of-no-mtime-fallback \
+  --limit 10 \
+  --json
+
+# Zero-content vault status (multi-mount summary + optional filtered note count)
+kb-rag-agent status \
+  --vault notes=~/Documents/ObsidianVault \
+  --vault papers=~/Research/Notes \
+  --as-of 2025-03-15 \
+  --json
+```
+
+`--frontmatter` is repeatable and supports `=`, `!=`, `>=`, `<=`, `>`, `<`, and `~=` (substring/contains). Both `search` and `status` also accept `--path` (or `KB_RAG_VAULT_PATH`), `--ingest-mode` (`KB_RAG_INGEST_MODE`), and `--as-of-no-mtime-fallback` (`KB_RAG_AS_OF_NO_MTIME_FALLBACK`).
 
 ### Configure Claude Desktop / Cursor / Windsurf
 
@@ -92,9 +145,9 @@ Local stdio MCP (`vault_search`, `vault_list`, `vault_grep`), remote Streamable 
 - `frontmatter`: array of `{ "key", "op", "value" }` filters over YAML frontmatter fields.
 - `as_of`: ISO-8601 date/timestamp cutoff enforcing **fail-closed point-in-time retrieval** (`note_ts <= cutoff_ts`, excluding undated notes, notes superseded on/before `cutoff_ts`, and notes expired before `cutoff_ts`).
 - `as_of_field`: optional frontmatter timestamp field name (for example, `known_at_ts`). When omitted, `as_of` checks `known_at_ts`, `effective_date`, `published_at`, `published`, `upload_date`, `date`, `updated`, `created`, `year` (supporting ISO dates, compact `YYYYMMDD`, and 4-digit `YYYY`), and finally filesystem mtime (`updated_at`) unless strict mode is enabled.
-- `strict_as_of`: optional boolean flag (requires `as_of`) that fails closed and excludes notes lacking explicit frontmatter timestamps instead of falling back to mutable filesystem mtime (`updated_at`). For strict PIT replay across an entire process (e.g. fresh `git clone` / worktrees), pass `--as-of-no-mtime-fallback` (or `KB_RAG_AS_OF_NO_MTIME_FALLBACK=true` / `"as_of_no_mtime_fallback": true` in `config.json`) to `mcp`, `run`, or `serve-once`.
+- `strict_as_of`: optional boolean flag (requires `as_of`) that fails closed and excludes notes lacking explicit frontmatter timestamps instead of falling back to mutable filesystem mtime (`updated_at`). For strict PIT replay across an entire process (e.g. fresh `git clone` / worktrees), pass `--as-of-no-mtime-fallback` (or `KB_RAG_AS_OF_NO_MTIME_FALLBACK=true` / `"as_of_no_mtime_fallback": true` in `config.json`) to `mcp`, `search`, `status`, `run`, or `serve-once` (use `--as-of-no-mtime-fallback=false` to override an active env/config default).
 
-Filters are applied uniformly across BM25, quantized semantic embeddings, Reciprocal Rank Fusion (RRF), substring fallback, hit outlinks, and HippoRAG wikilink PPR. During tunnel registration, `kb-rag-agent` advertises the `search_filters` and `strict_as_of` capabilities and echoes `filters_applied` metadata in search responses so servers fail closed instead of silently dropping filters on older agents.
+Filters are applied uniformly across BM25, quantized semantic embeddings, Reciprocal Rank Fusion (RRF), substring fallback, hit outlinks, and HippoRAG wikilink/Markdown-link/Pandoc-citation PPR. During tunnel registration, `kb-rag-agent` advertises the `search_filters` and `strict_as_of` capabilities and echoes `filters_applied` metadata in search responses so servers fail closed instead of silently dropping filters on older agents.
 
 ```json
 {
@@ -131,7 +184,7 @@ Vectors are quantized to scalar `i8` and cached strictly on your machine (`0600`
 
 ---
 
-## 2. Zero-Trust Local PDF & DOCX Ingestion (`v0.10.0`)
+## 2. Zero-Trust Local PDF & DOCX Ingestion
 
 `kb-rag-agent` extracts local `.pdf` and `.docx` documents directly on your device using a **pure-Rust, zero-LLM, zero-C/C++-FFI** pipeline (`pdf_oxide`, `zip`, `quick-xml`):
 
@@ -281,10 +334,10 @@ sha256sum -c SHA256SUMS.txt
 gh attestation verify kb-rag-agent-macos-aarch64.tar.gz --repo knowledge-base-rag/kb-rag-agent
 
 # Verify the GHCR multi-arch container image (SLSA provenance + attached SBOM)
-gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.10.0 \
+gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.11.0 \
   --repo knowledge-base-rag/kb-rag-agent
 docker buildx imagetools inspect --format '{{json .SBOM}}' \
-  ghcr.io/knowledge-base-rag/kb-rag-agent:0.10.0
+  ghcr.io/knowledge-base-rag/kb-rag-agent:0.11.0
 
 # Run the full local test and supply-chain check suite
 cargo fmt --all -- --check
@@ -305,5 +358,5 @@ cargo build --release --locked -p kb-agent --bin kb-rag-agent
 - [SECURITY.md](SECURITY.md) — Vulnerability disclosure policy and supported versions.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup, security invariants, and contribution guidelines.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Contributor Covenant v2.1 community standards.
-- [CHANGELOG.md](CHANGELOG.md) — Release history and `v0.10.0` release notes.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and `v0.11.0` release notes.
 - Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
