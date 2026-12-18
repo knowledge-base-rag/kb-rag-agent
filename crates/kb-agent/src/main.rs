@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use kb_agent::cli_query::{format_search_human, format_status_human, parse_frontmatter_filter_specs};
 use kb_agent::client::{AGENT_VERSION, AgentClient};
 use kb_agent::codex_oauth::{CodexLoginOptions, run_codex_oauth_login};
 use kb_agent::config::{
@@ -26,8 +27,12 @@ use kb_agent::embeddings::{
 };
 use kb_agent::ingest::{approve_staging_draft, ingest_status, ingest_vault_documents};
 use kb_agent::llm_relay::AgentLlmRelay;
-use kb_agent::local_index::{EmbeddingRuntime, SharedVaultIndex};
-use kb_agent::mcp::{McpServerConfig, run_stdio_server_with_config, spawn_detached_stdin};
+use kb_agent::local_index::{EmbeddingRuntime, SearchFilters, SharedVaultIndex};
+use kb_agent::mcp::{
+    McpServerConfig, run_stdio_server_with_config, spawn_detached_stdin, vault_search_json_payload,
+    vault_status_json_payload,
+};
+use kb_agent::query::parse_as_of_cutoff;
 use kb_agent::scanner::ScanError;
 use kb_agent::service::{
     ServiceLayout, SystemCommandRunner, install_service, service_status, stream_service_logs, uninstall_service,
@@ -43,7 +48,7 @@ use kb_agent::updater::{
 use kb_sync::mcp_contract::McpVaultScope;
 use kb_sync::protocol::{AgentPlatform, AgentUpdateCheckResponse, HeartbeatRequest, HeartbeatResponse};
 use kb_sync::semver::is_newer_version;
-use kb_sync::tunnel::{AgentLlmRelayMetadata, TunnelUpdateStatusResult};
+use kb_sync::tunnel::{AgentLlmRelayMetadata, SEARCH_FILTERS_APPLIED_METADATA_KEY, TunnelUpdateStatusResult};
 use notify::RecursiveMode;
 use notify_debouncer_full::new_debouncer;
 use rand::RngExt;
@@ -68,47 +73,310 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Debug, clap::Args)]
+struct SetupArgs {
+    /// Base URL of the KB-RAG server (defaults to https://kb-rag.syzroy.com).
+    #[arg(long, env = "KB_RAG_SERVER", default_value = DEFAULT_SERVER_URL)]
+    server: String,
+    /// Prompt for the KB-RAG server URL even when using the default hosted server.
+    #[arg(long, default_value_t = false)]
+    ask_server: bool,
+    /// Vault-scoped agent bearer token (kbr_live_...).
+    #[arg(long, env = "KB_RAG_TOKEN")]
+    token: Option<String>,
+    /// Local filesystem path to a single notes folder or Obsidian vault (also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
+    #[arg(long, conflicts_with = "vault")]
+    path: Option<PathBuf>,
+    /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2`.
+    #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
+    vault: Vec<String>,
+    /// Skip the optional local Agent LLM Relay step.
+    #[arg(long, default_value_t = false)]
+    skip_llm: bool,
+    /// Install and start the background service automatically without prompting.
+    #[arg(long, default_value_t = false, conflicts_with = "no_service")]
+    install_service: bool,
+    /// Skip installing the background service.
+    #[arg(long, default_value_t = false, conflicts_with = "install_service")]
+    no_service: bool,
+    /// Fail instead of prompting interactively when required inputs are missing.
+    #[arg(long, default_value_t = false)]
+    non_interactive: bool,
+    /// For optional ChatGPT (Codex) OAuth: use OpenAI Device Code flow (`https://auth.openai.com/codex/device`) for SSH/NAS/Docker/headless machines.
+    #[arg(long, default_value_t = false, conflicts_with = "manual_oauth")]
+    device_oauth: bool,
+    /// For optional ChatGPT (Codex) OAuth: skip the local port-1455 callback listener and paste the callback URL manually.
+    #[arg(long, default_value_t = false, conflicts_with = "device_oauth")]
+    manual_oauth: bool,
+    /// For optional ChatGPT (Codex) OAuth: print the sign-in URL without automatically opening the system browser.
+    #[arg(long, default_value_t = false)]
+    no_browser: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct ConfigureLlmArgs {
+    /// Provider preset ID (deepseek, bailian-intl, bailian-cn, tencent-tokenhub, volcano-ark, openrouter, fireworks, glm, openai, ollama, lmstudio, vllm, custom; legacy alias: qwen; or optional openai-codex/codex/chatgpt).
+    #[arg(long, env = "KB_RAG_AGENT_LLM_PROVIDER")]
+    provider: Option<String>,
+    /// OpenAI-compatible base URL (e.g. https://api.deepseek.com/v1, http://127.0.0.1:11434/v1, or https://chatgpt.com/backend-api/codex).
+    #[arg(long, env = "KB_RAG_AGENT_LLM_BASE_URL")]
+    base_url: Option<String>,
+    /// Default model ID (e.g. deepseek-flash, gpt-5.4, qwen2.5:14b, gpt-6.3-astra).
+    #[arg(long, env = "KB_RAG_AGENT_LLM_MODEL")]
+    model: Option<String>,
+    /// For optional openai-codex OAuth: reasoning effort level (low, medium, high, xhigh; defaults to medium).
+    #[arg(long, env = "KB_RAG_AGENT_LLM_REASONING_EFFORT")]
+    reasoning_effort: Option<String>,
+    /// API key (prefer KB_RAG_AGENT_LLM_API_KEY env var or --api-key-stdin to avoid shell history).
+    #[arg(long, env = "KB_RAG_AGENT_LLM_API_KEY")]
+    api_key: Option<String>,
+    /// Read API key from stdin (trimmed of trailing newline) so secrets never appear in CLI args.
+    #[arg(long, default_value_t = false)]
+    api_key_stdin: bool,
+    /// For optional openai-codex OAuth: use OpenAI Device Code flow (`https://auth.openai.com/codex/device`) for headless/SSH/NAS/Docker machines.
+    #[arg(long, default_value_t = false, conflicts_with = "manual")]
+    device: bool,
+    /// For optional openai-codex OAuth: skip the local port-1455 callback listener and paste the callback URL manually.
+    #[arg(long, default_value_t = false, conflicts_with = "device")]
+    manual: bool,
+    /// For optional openai-codex OAuth: print the sign-in URL without automatically opening the system browser.
+    #[arg(long, default_value_t = false)]
+    no_browser: bool,
+    /// Remove saved local LLM relay configuration (reverts to browser-only BYOK).
+    #[arg(long, default_value_t = false)]
+    clear: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct ConfigureEmbeddingsArgs {
+    /// Embedding provider preset ID (ollama, lmstudio, vllm, openai, qwen/dashscope, openrouter, jina, custom).
+    #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_PROVIDER")]
+    provider: Option<String>,
+    /// OpenAI-compatible `/v1` or Ollama `/api/embed` base URL (e.g. http://127.0.0.1:11434/v1).
+    #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_BASE_URL")]
+    base_url: Option<String>,
+    /// Embedding model ID (e.g. bge-m3, qwen3-embedding:0.6b, nomic-embed-text, text-embedding-3-small).
+    #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_MODEL")]
+    model: Option<String>,
+    /// Optional API key (prefer KB_RAG_AGENT_EMBEDDINGS_API_KEY env var or --api-key-stdin to avoid shell history).
+    #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_API_KEY")]
+    api_key: Option<String>,
+    /// Read API key from stdin (trimmed of trailing newline) so secrets never appear in CLI args.
+    #[arg(long, default_value_t = false)]
+    api_key_stdin: bool,
+    /// Optional calibrated cosine similarity floor (0.0..=1.0; defaults to 0.78 for E5 models, 0.42 otherwise) to protect Honest Abstention.
+    #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_MIN_COSINE")]
+    min_cosine: Option<f32>,
+    /// Asymmetric query/passage text prefix mode (`auto` [default: E5 query:/passage: for E5 models], `e5`, or `none`).
+    #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_PREFIX_MODE")]
+    prefix_mode: Option<String>,
+    /// Remove saved embeddings configuration (reverts to pure BM25 local search).
+    #[arg(long, default_value_t = false)]
+    clear: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct LoginOpenaiArgs {
+    /// Default Codex model ID (defaults to gpt-6.3-astra; e.g. gpt-5.4).
+    #[arg(long, env = "KB_RAG_AGENT_LLM_MODEL")]
+    model: Option<String>,
+    /// Codex reasoning effort level (low, medium, high, xhigh; defaults to medium).
+    #[arg(long, env = "KB_RAG_AGENT_LLM_REASONING_EFFORT")]
+    reasoning_effort: Option<String>,
+    /// Override Codex Responses API base URL (defaults to https://chatgpt.com/backend-api/codex).
+    #[arg(long, env = "KB_RAG_AGENT_LLM_BASE_URL")]
+    base_url: Option<String>,
+    /// Use OpenAI Device Code flow (`https://auth.openai.com/codex/device`) — recommended for headless/SSH/NAS/Docker environments or when port 1455 is busy.
+    #[arg(long, default_value_t = false, conflicts_with = "manual")]
+    device: bool,
+    /// Skip the local port-1455 callback listener and paste the redirected callback URL manually.
+    #[arg(long, default_value_t = false, conflicts_with = "device")]
+    manual: bool,
+    /// Print the sign-in URL without automatically opening the system browser.
+    #[arg(long, default_value_t = false)]
+    no_browser: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct SearchArgs {
+    /// Query string to search for (can also be passed via `--query` / `-q`).
+    #[arg(value_name = "QUERY", conflicts_with = "query_flag")]
+    query: Option<String>,
+    /// Query string to search for (alternative to positional QUERY).
+    #[arg(short = 'q', long = "query", value_name = "QUERY", conflicts_with = "query")]
+    query_flag: Option<String>,
+    /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2` (defaults to config.json).
+    #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
+    vault: Vec<String>,
+    /// Single local folder path (alias for single-root `--vault`; also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
+    #[arg(long, conflicts_with = "vault")]
+    path: Option<PathBuf>,
+    /// Optional relative folder or mount prefix filter (e.g. `papers` or `projects/2026`).
+    #[arg(long)]
+    path_prefix: Option<String>,
+    /// Optional tag filter (with or without leading `#`).
+    #[arg(long)]
+    tag: Option<String>,
+    /// Repeatable YAML frontmatter filter(s): `KEY=VALUE` (also supports `!=`, `>=`, `<=`, `>`, `<`, `~=`).
+    #[arg(long, action = clap::ArgAction::Append, value_name = "KEY=VALUE")]
+    frontmatter: Vec<String>,
+    /// Point-in-time cutoff (`YYYY-MM-DD`, `YYYY-MM`, `YYYY`, or RFC3339); excludes notes newer than cutoff.
+    #[arg(long, value_name = "TIMESTAMP")]
+    as_of: Option<String>,
+    /// Optional explicit frontmatter timestamp key evaluated by `--as-of` (requires `--as-of`).
+    #[arg(long, value_name = "KEY")]
+    as_of_field: Option<String>,
+    /// Maximum number of ranked hits to return.
+    #[arg(short = 'n', long)]
+    limit: Option<u32>,
+    /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
+    #[arg(long, env = "KB_RAG_INGEST_MODE")]
+    ingest_mode: Option<IngestMode>,
+    /// Fail closed on `--as-of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
+    #[arg(
+        long,
+        env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    as_of_no_mtime_fallback: Option<bool>,
+    /// Output machine-readable JSON matching the MCP `vault_search` payload schema.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct StatusArgs {
+    /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2` (defaults to config.json).
+    #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
+    vault: Vec<String>,
+    /// Single local folder path (alias for single-root `--vault`; also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
+    #[arg(long, conflicts_with = "vault")]
+    path: Option<PathBuf>,
+    /// Repeatable YAML frontmatter filter(s): `KEY=VALUE` (also supports `!=`, `>=`, `<=`, `>`, `<`, `~=`).
+    #[arg(long, action = clap::ArgAction::Append, value_name = "KEY=VALUE")]
+    frontmatter: Vec<String>,
+    /// Point-in-time cutoff (`YYYY-MM-DD`, `YYYY-MM`, `YYYY`, or RFC3339) for filtered note count.
+    #[arg(long, value_name = "TIMESTAMP")]
+    as_of: Option<String>,
+    /// Optional explicit frontmatter timestamp key evaluated by `--as-of` (requires `--as-of`).
+    #[arg(long, value_name = "KEY")]
+    as_of_field: Option<String>,
+    /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
+    #[arg(long, env = "KB_RAG_INGEST_MODE")]
+    ingest_mode: Option<IngestMode>,
+    /// Fail closed on `--as-of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
+    #[arg(
+        long,
+        env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    as_of_no_mtime_fallback: Option<bool>,
+    /// Output machine-readable JSON matching the MCP `vault_status` payload schema.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct ServeOnceArgs {
+    #[arg(long, default_value_t = 1)]
+    max_requests: usize,
+    #[arg(long, default_value_t = 30)]
+    timeout_secs: u64,
+    #[arg(long, env = "KB_RAG_SERVER")]
+    server: Option<String>,
+    #[arg(long, env = "KB_RAG_TOKEN")]
+    token: Option<String>,
+    /// Single local folder path (also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
+    #[arg(long, conflicts_with = "vault")]
+    path: Option<PathBuf>,
+    /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2`.
+    #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
+    vault: Vec<String>,
+    /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
+    #[arg(long, env = "KB_RAG_INGEST_MODE")]
+    ingest_mode: Option<IngestMode>,
+    /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
+    #[arg(
+        long,
+        env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    as_of_no_mtime_fallback: Option<bool>,
+}
+
+#[derive(Debug, clap::Args)]
+struct RunArgs {
+    /// Heartbeat and mount-sentinel check interval in seconds.
+    #[arg(long, default_value_t = 30, env = "KB_RAG_HEARTBEAT_SECS")]
+    heartbeat_secs: u64,
+    /// Disable automatic background self-updates (overrides config.json `auto_update`).
+    #[arg(long, default_value_t = false, env = "KB_RAG_NO_AUTO_UPDATE")]
+    no_auto_update: bool,
+    #[arg(long, env = "KB_RAG_SERVER")]
+    server: Option<String>,
+    #[arg(long, env = "KB_RAG_TOKEN")]
+    token: Option<String>,
+    /// Single local folder path (also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
+    #[arg(long, conflicts_with = "vault")]
+    path: Option<PathBuf>,
+    /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2`.
+    #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
+    vault: Vec<String>,
+    /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
+    #[arg(long, env = "KB_RAG_INGEST_MODE")]
+    ingest_mode: Option<IngestMode>,
+    /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
+    #[arg(
+        long,
+        env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    as_of_no_mtime_fallback: Option<bool>,
+}
+
+#[derive(Debug, clap::Args)]
+struct McpArgs {
+    /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2` (defaults to config.json).
+    #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
+    vault: Vec<String>,
+    /// Single local folder path (alias for single-root `--vault`; also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
+    #[arg(long, conflicts_with = "vault")]
+    path: Option<PathBuf>,
+    /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
+    #[arg(long, env = "KB_RAG_INGEST_MODE")]
+    ingest_mode: Option<IngestMode>,
+    /// Vault scope for MCP server instructions and tool descriptions (`external` [default] or `in-repo` for repo-mounted knowledge bases).
+    #[arg(long, env = "KB_RAG_MCP_VAULT_SCOPE", value_enum, default_value_t = CliMcpVaultScope::External)]
+    vault_scope: CliMcpVaultScope,
+    /// Optional custom MCP server `instructions` string returned during `initialize` (overrides default scope instructions).
+    #[arg(long, env = "KB_RAG_MCP_INSTRUCTIONS")]
+    instructions: Option<String>,
+    /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
+    #[arg(
+        long,
+        env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    as_of_no_mtime_fallback: Option<bool>,
+    /// Repeatable vault-relative glob pattern(s) to exclude from indexing, search, list, grep, and reads (e.g. `--exclude-glob '_templates/**' --exclude-glob 'archive/**'`) without modifying files inside the vault.
+    #[arg(long, action = clap::ArgAction::Append, value_name = "GLOB")]
+    exclude_glob: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Interactive guided setup wizard (token -> vault folder -> optional LLM relay -> background service).
-    Setup {
-        /// Base URL of the KB-RAG server (defaults to https://kb-rag.syzroy.com).
-        #[arg(long, env = "KB_RAG_SERVER", default_value = DEFAULT_SERVER_URL)]
-        server: String,
-        /// Prompt for the KB-RAG server URL even when using the default hosted server.
-        #[arg(long, default_value_t = false)]
-        ask_server: bool,
-        /// Vault-scoped agent bearer token (kbr_live_...).
-        #[arg(long, env = "KB_RAG_TOKEN")]
-        token: Option<String>,
-        /// Local filesystem path to a single notes folder or Obsidian vault (also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
-        #[arg(long, conflicts_with = "vault")]
-        path: Option<PathBuf>,
-        /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2`.
-        #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
-        vault: Vec<String>,
-        /// Skip the optional local Agent LLM Relay step.
-        #[arg(long, default_value_t = false)]
-        skip_llm: bool,
-        /// Install and start the background service automatically without prompting.
-        #[arg(long, default_value_t = false, conflicts_with = "no_service")]
-        install_service: bool,
-        /// Skip installing the background service.
-        #[arg(long, default_value_t = false, conflicts_with = "install_service")]
-        no_service: bool,
-        /// Fail instead of prompting interactively when required inputs are missing.
-        #[arg(long, default_value_t = false)]
-        non_interactive: bool,
-        /// For optional ChatGPT (Codex) OAuth: use OpenAI Device Code flow (`https://auth.openai.com/codex/device`) for SSH/NAS/Docker/headless machines.
-        #[arg(long, default_value_t = false, conflicts_with = "manual_oauth")]
-        device_oauth: bool,
-        /// For optional ChatGPT (Codex) OAuth: skip the local port-1455 callback listener and paste the callback URL manually.
-        #[arg(long, default_value_t = false, conflicts_with = "device_oauth")]
-        manual_oauth: bool,
-        /// For optional ChatGPT (Codex) OAuth: print the sign-in URL without automatically opening the system browser.
-        #[arg(long, default_value_t = false)]
-        no_browser: bool,
-    },
+    Setup(Box<SetupArgs>),
 
     /// Manage the zero-sudo per-user background service (macOS launchd, Linux systemd --user, Windows Task Scheduler).
     Service {
@@ -139,69 +407,13 @@ enum Commands {
     /// Ollama / LM Studio / vLLM. Optional third-party ChatGPT (Codex) OAuth is also supported
     /// (`--provider openai-codex`).
     /// Credentials stay strictly on this PC/NAS (0600 / NTFS ACL) and are NEVER sent to KB-RAG servers.
-    ConfigureLlm {
-        /// Provider preset ID (deepseek, bailian-intl, bailian-cn, tencent-tokenhub, volcano-ark, openrouter, fireworks, glm, openai, ollama, lmstudio, vllm, custom; legacy alias: qwen; or optional openai-codex/codex/chatgpt).
-        #[arg(long, env = "KB_RAG_AGENT_LLM_PROVIDER")]
-        provider: Option<String>,
-        /// OpenAI-compatible base URL (e.g. https://api.deepseek.com/v1, http://127.0.0.1:11434/v1, or https://chatgpt.com/backend-api/codex).
-        #[arg(long, env = "KB_RAG_AGENT_LLM_BASE_URL")]
-        base_url: Option<String>,
-        /// Default model ID (e.g. deepseek-flash, gpt-5.4, qwen2.5:14b, gpt-6.3-astra).
-        #[arg(long, env = "KB_RAG_AGENT_LLM_MODEL")]
-        model: Option<String>,
-        /// For optional openai-codex OAuth: reasoning effort level (low, medium, high, xhigh; defaults to medium).
-        #[arg(long, env = "KB_RAG_AGENT_LLM_REASONING_EFFORT")]
-        reasoning_effort: Option<String>,
-        /// API key (prefer KB_RAG_AGENT_LLM_API_KEY env var or --api-key-stdin to avoid shell history).
-        #[arg(long, env = "KB_RAG_AGENT_LLM_API_KEY")]
-        api_key: Option<String>,
-        /// Read API key from stdin (trimmed of trailing newline) so secrets never appear in CLI args.
-        #[arg(long, default_value_t = false)]
-        api_key_stdin: bool,
-        /// For optional openai-codex OAuth: use OpenAI Device Code flow (`https://auth.openai.com/codex/device`) for headless/SSH/NAS/Docker machines.
-        #[arg(long, default_value_t = false, conflicts_with = "manual")]
-        device: bool,
-        /// For optional openai-codex OAuth: skip the local port-1455 callback listener and paste the callback URL manually.
-        #[arg(long, default_value_t = false, conflicts_with = "device")]
-        manual: bool,
-        /// For optional openai-codex OAuth: print the sign-in URL without automatically opening the system browser.
-        #[arg(long, default_value_t = false)]
-        no_browser: bool,
-        /// Remove saved local LLM relay configuration (reverts to browser-only BYOK).
-        #[arg(long, default_value_t = false)]
-        clear: bool,
-    },
+    ConfigureLlm(Box<ConfigureLlmArgs>),
 
     /// Configure (or clear) local-only hybrid semantic search embeddings stored in config.json.
     ///
     /// Vectors are quantized to scalar `i8` and cached strictly on this PC/NAS (0600, zero chunk
     /// text persisted). Embedding secrets and vectors are NEVER sent to KB-RAG servers.
-    ConfigureEmbeddings {
-        /// Embedding provider preset ID (ollama, lmstudio, vllm, openai, qwen/dashscope, openrouter, jina, custom).
-        #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_PROVIDER")]
-        provider: Option<String>,
-        /// OpenAI-compatible `/v1` or Ollama `/api/embed` base URL (e.g. http://127.0.0.1:11434/v1).
-        #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_BASE_URL")]
-        base_url: Option<String>,
-        /// Embedding model ID (e.g. bge-m3, qwen3-embedding:0.6b, nomic-embed-text, text-embedding-3-small).
-        #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_MODEL")]
-        model: Option<String>,
-        /// Optional API key (prefer KB_RAG_AGENT_EMBEDDINGS_API_KEY env var or --api-key-stdin to avoid shell history).
-        #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_API_KEY")]
-        api_key: Option<String>,
-        /// Read API key from stdin (trimmed of trailing newline) so secrets never appear in CLI args.
-        #[arg(long, default_value_t = false)]
-        api_key_stdin: bool,
-        /// Optional calibrated cosine similarity floor (0.0..=1.0; defaults to 0.78 for E5 models, 0.42 otherwise) to protect Honest Abstention.
-        #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_MIN_COSINE")]
-        min_cosine: Option<f32>,
-        /// Asymmetric query/passage text prefix mode (`auto` [default: E5 query:/passage: for E5 models], `e5`, or `none`).
-        #[arg(long, env = "KB_RAG_AGENT_EMBEDDINGS_PREFIX_MODE")]
-        prefix_mode: Option<String>,
-        /// Remove saved embeddings configuration (reverts to pure BM25 local search).
-        #[arg(long, default_value_t = false)]
-        clear: bool,
-    },
+    ConfigureEmbeddings(Box<ConfigureEmbeddingsArgs>),
 
     /// Optional third-party ChatGPT (Codex) OAuth 2.0 sign-in for local Agent LLM Relay.
     ///
@@ -209,88 +421,13 @@ enum Commands {
     /// Device Code flow (`https://auth.openai.com/codex/device`, auto-selected on SSH/Docker/headless
     /// Linux). OAuth tokens stay strictly on this PC/NAS in 0600 config.json and are NEVER sent to
     /// KB-RAG servers. Prefer standard BYOK API keys or local Ollama/vLLM? Use `configure-llm`.
-    LoginOpenai {
-        /// Default Codex model ID (defaults to gpt-6.3-astra; e.g. gpt-5.4).
-        #[arg(long, env = "KB_RAG_AGENT_LLM_MODEL")]
-        model: Option<String>,
-        /// Codex reasoning effort level (low, medium, high, xhigh; defaults to medium).
-        #[arg(long, env = "KB_RAG_AGENT_LLM_REASONING_EFFORT")]
-        reasoning_effort: Option<String>,
-        /// Override Codex Responses API base URL (defaults to https://chatgpt.com/backend-api/codex).
-        #[arg(long, env = "KB_RAG_AGENT_LLM_BASE_URL")]
-        base_url: Option<String>,
-        /// Use OpenAI Device Code flow (`https://auth.openai.com/codex/device`) — recommended for headless/SSH/NAS/Docker environments or when port 1455 is busy.
-        #[arg(long, default_value_t = false, conflicts_with = "manual")]
-        device: bool,
-        /// Skip the local port-1455 callback listener and paste the redirected callback URL manually.
-        #[arg(long, default_value_t = false, conflicts_with = "device")]
-        manual: bool,
-        /// Print the sign-in URL without automatically opening the system browser.
-        #[arg(long, default_value_t = false)]
-        no_browser: bool,
-    },
+    LoginOpenai(Box<LoginOpenaiArgs>),
 
     /// Connect once over the outbound tunnel, serve up to `--max-requests` RPCs (or until timeout/EOF), and exit.
-    ServeOnce {
-        #[arg(long, default_value_t = 1)]
-        max_requests: usize,
-        #[arg(long, default_value_t = 30)]
-        timeout_secs: u64,
-        #[arg(long, env = "KB_RAG_SERVER")]
-        server: Option<String>,
-        #[arg(long, env = "KB_RAG_TOKEN")]
-        token: Option<String>,
-        /// Single local folder path (also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
-        #[arg(long, conflicts_with = "vault")]
-        path: Option<PathBuf>,
-        /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2`.
-        #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
-        vault: Vec<String>,
-        /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
-        #[arg(long, env = "KB_RAG_INGEST_MODE")]
-        ingest_mode: Option<IngestMode>,
-        /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
-        #[arg(
-            long,
-            env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true"
-        )]
-        as_of_no_mtime_fallback: Option<bool>,
-    },
+    ServeOnce(Box<ServeOnceArgs>),
 
     /// Run continuously: maintain a fast local pure-Rust index, watch filesystem changes, and serve live tunnel RPCs.
-    Run {
-        /// Heartbeat and mount-sentinel check interval in seconds.
-        #[arg(long, default_value_t = 30, env = "KB_RAG_HEARTBEAT_SECS")]
-        heartbeat_secs: u64,
-        /// Disable automatic background self-updates (overrides config.json `auto_update`).
-        #[arg(long, default_value_t = false, env = "KB_RAG_NO_AUTO_UPDATE")]
-        no_auto_update: bool,
-        #[arg(long, env = "KB_RAG_SERVER")]
-        server: Option<String>,
-        #[arg(long, env = "KB_RAG_TOKEN")]
-        token: Option<String>,
-        /// Single local folder path (also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
-        #[arg(long, conflicts_with = "vault")]
-        path: Option<PathBuf>,
-        /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2`.
-        #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
-        vault: Vec<String>,
-        /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
-        #[arg(long, env = "KB_RAG_INGEST_MODE")]
-        ingest_mode: Option<IngestMode>,
-        /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
-        #[arg(
-            long,
-            env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true"
-        )]
-        as_of_no_mtime_fallback: Option<bool>,
-    },
+    Run(Box<RunArgs>),
 
     /// Check for and apply a SHA-256-verified self-update from the connected KB-RAG server.
     Update {
@@ -323,35 +460,13 @@ enum Commands {
     },
 
     /// Run a local zero-retention stdio MCP JSON-RPC 2.0 server against the vault index (all logs go strictly to stderr).
-    Mcp {
-        /// Repeatable local folder mount(s): `--vault /path` or `--vault notes=/path1 --vault papers=/path2` (defaults to config.json).
-        #[arg(long, action = clap::ArgAction::Append, value_name = "[NAME=]PATH", conflicts_with = "path")]
-        vault: Vec<String>,
-        /// Single local folder path (alias for single-root `--vault`; also reads KB_RAG_VAULT_PATH when neither --path nor --vault is passed).
-        #[arg(long, conflicts_with = "vault")]
-        path: Option<PathBuf>,
-        /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
-        #[arg(long, env = "KB_RAG_INGEST_MODE")]
-        ingest_mode: Option<IngestMode>,
-        /// Vault scope for MCP server instructions and tool descriptions (`external` [default] or `in-repo` for repo-mounted knowledge bases).
-        #[arg(long, env = "KB_RAG_MCP_VAULT_SCOPE", value_enum, default_value_t = CliMcpVaultScope::External)]
-        vault_scope: CliMcpVaultScope,
-        /// Optional custom MCP server `instructions` string returned during `initialize` (overrides default scope instructions).
-        #[arg(long, env = "KB_RAG_MCP_INSTRUCTIONS")]
-        instructions: Option<String>,
-        /// Fail closed on `as_of` point-in-time queries when a note lacks explicit frontmatter timestamps instead of falling back to filesystem mtime (`updated_at`).
-        #[arg(
-            long,
-            env = "KB_RAG_AS_OF_NO_MTIME_FALLBACK",
-            num_args = 0..=1,
-            require_equals = true,
-            default_missing_value = "true"
-        )]
-        as_of_no_mtime_fallback: Option<bool>,
-        /// Repeatable vault-relative glob pattern(s) to exclude from indexing, search, list, grep, and reads (e.g. `--exclude-glob '_templates/**' --exclude-glob 'archive/**'`) without modifying files inside the vault.
-        #[arg(long, action = clap::ArgAction::Append, value_name = "GLOB")]
-        exclude_glob: Vec<String>,
-    },
+    Mcp(Box<McpArgs>),
+
+    /// Run a deterministic one-shot local search against one or more vaults without starting MCP stdio.
+    Search(Box<SearchArgs>),
+
+    /// Inspect zero-content local vault status, active mounts, and optional filtered note count without starting MCP stdio.
+    Status(Box<StatusArgs>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -449,10 +564,34 @@ enum ServiceCommands {
 }
 
 fn main() -> Result<()> {
+    // Windows defaults to a 1 MiB main-thread stack; run CLI parsing and command execution on an
+    // 8 MiB stack thread (matching Unix defaults) in addition to boxing heavy clap Args and async
+    // subcommand futures so debug and release binaries behave consistently on every OS.
+    match std::thread::Builder::new()
+        .name("kb-rag-agent-main".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(main_entry)
+        .context("failed to spawn main agent thread")?
+        .join()
+    {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn main_entry() -> Result<()> {
     let cli = Cli::parse();
+    let default_log_level = if matches!(cli.command, Commands::Search(_) | Commands::Status(_)) {
+        "warn"
+    } else {
+        "info"
+    };
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    if matches!(cli.command, Commands::Mcp { .. }) {
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_log_level));
+    if matches!(
+        cli.command,
+        Commands::Mcp(_) | Commands::Search(_) | Commands::Status(_)
+    ) {
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
             .with_writer(std::io::stderr)
@@ -467,44 +606,36 @@ fn main() -> Result<()> {
         None => default_config_path()?,
     };
 
-    // Windows defaults to a 1 MiB main-thread stack, which unoptimized debug builds of the
-    // multi-subcommand async dispatch future can overflow before polling even simple subcommands.
-    // Run the Tokio runtime on an 8 MiB stack thread (matching Unix defaults) so debug and release
-    // binaries behave consistently across Windows, macOS, and Linux.
-    match std::thread::Builder::new()
-        .name("kb-rag-agent-main".to_owned())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || {
+    match cli.command {
+        Commands::Search(args) => run_search_command(&config_path, *args),
+        Commands::Status(args) => run_status_command(&config_path, *args),
+        other => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .context("failed to initialize Tokio runtime")?;
-            rt.block_on(run_command(cli.command, config_path))
-        })
-        .context("failed to spawn main agent thread")?
-        .join()
-    {
-        Ok(res) => res,
-        Err(payload) => std::panic::resume_unwind(payload),
+            rt.block_on(run_async_command(other, config_path))
+        }
     }
 }
 
-async fn run_command(command: Commands, config_path: PathBuf) -> Result<()> {
+async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()> {
     match command {
-        Commands::Setup {
-            server,
-            ask_server,
-            token,
-            path,
-            vault,
-            skip_llm,
-            install_service: flag_install_service,
-            no_service,
-            non_interactive,
-            device_oauth,
-            manual_oauth,
-            no_browser,
-        } => {
+        Commands::Setup(args) => {
+            let SetupArgs {
+                server,
+                ask_server,
+                token,
+                path,
+                vault,
+                skip_llm,
+                install_service: flag_install_service,
+                no_service,
+                non_interactive,
+                device_oauth,
+                manual_oauth,
+                no_browser,
+            } = *args;
             let exe_path = std::env::current_exe().context("failed to locate current executable path")?;
             let runner = SystemCommandRunner;
             let layout = ServiceLayout::resolve_current(exe_path, config_path.clone(), &runner)?;
@@ -675,18 +806,19 @@ async fn run_command(command: Commands, config_path: PathBuf) -> Result<()> {
             Ok(())
         }
 
-        Commands::ConfigureLlm {
-            provider,
-            base_url,
-            model,
-            reasoning_effort,
-            api_key,
-            api_key_stdin,
-            device,
-            manual,
-            no_browser,
-            clear,
-        } => {
+        Commands::ConfigureLlm(args) => {
+            let ConfigureLlmArgs {
+                provider,
+                base_url,
+                model,
+                reasoning_effort,
+                api_key,
+                api_key_stdin,
+                device,
+                manual,
+                no_browser,
+                clear,
+            } = *args;
             if !config_path.exists() {
                 bail!(
                     "agent config not found at '{}'; run `kb-rag-agent link` first",
@@ -750,16 +882,17 @@ async fn run_command(command: Commands, config_path: PathBuf) -> Result<()> {
             Ok(())
         }
 
-        Commands::ConfigureEmbeddings {
-            provider,
-            base_url,
-            model,
-            api_key,
-            api_key_stdin,
-            min_cosine,
-            prefix_mode,
-            clear,
-        } => {
+        Commands::ConfigureEmbeddings(args) => {
+            let ConfigureEmbeddingsArgs {
+                provider,
+                base_url,
+                model,
+                api_key,
+                api_key_stdin,
+                min_cosine,
+                prefix_mode,
+                clear,
+            } = *args;
             if !config_path.exists() {
                 bail!(
                     "agent config not found at '{}'; run `kb-rag-agent link` first",
@@ -835,14 +968,15 @@ async fn run_command(command: Commands, config_path: PathBuf) -> Result<()> {
             Ok(())
         }
 
-        Commands::LoginOpenai {
-            model,
-            reasoning_effort,
-            base_url,
-            device,
-            manual,
-            no_browser,
-        } => {
+        Commands::LoginOpenai(args) => {
+            let LoginOpenaiArgs {
+                model,
+                reasoning_effort,
+                base_url,
+                device,
+                manual,
+                no_browser,
+            } = *args;
             if !config_path.exists() {
                 bail!(
                     "agent config not found at '{}'; run `kb-rag-agent link` first",
@@ -922,542 +1056,605 @@ async fn run_command(command: Commands, config_path: PathBuf) -> Result<()> {
             Ok(())
         }
 
-        Commands::ServeOnce {
-            max_requests,
-            timeout_secs,
-            server,
-            token,
-            path,
-            vault,
-            ingest_mode,
-            as_of_no_mtime_fallback,
-        } => {
-            let cfg = resolve_config(&config_path, server, token, path, vault)?;
-            let mounts = canonicalize_and_validate_mounts(&cfg.resolved_mounts()?)?;
-            let relay = build_optional_llm_relay(cfg.llm.as_ref(), Some(&config_path))?;
-            let relay_meta = relay.as_ref().map(|r| r.metadata()).unwrap_or_default();
-            let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
-            let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
-            let effective_as_of_no_mtime_fallback =
-                as_of_no_mtime_fallback.unwrap_or_else(|| cfg.as_of_no_mtime_fallback_enabled());
-            let ingest_cache_dir = default_ingest_cache_dir().ok();
-            let index = SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
-                .with_context(|| format!("failed to index vault(s): {}", format_mounts_summary(&mounts)))?
-                .with_embeddings(embeddings_runtime)
-                .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
-            let client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
-            let snap = index.heartbeat_snapshot();
-            let sent_event_ids: Vec<String> = snap.pending_index_updates.iter().map(|u| u.event_id.clone()).collect();
-            if let Ok(hb) = client
-                .heartbeat(&build_heartbeat_request(
-                    snap.status,
-                    snap.status_message,
-                    snap.vault_revision,
-                    snap.file_count,
-                    snap.staged_note_count,
-                    &relay_meta,
-                    snap.pending_index_updates,
-                ))
-                .await
-            {
-                index.sync_revision_floor(hb.vault_revision);
-                index.acknowledge_index_updates(&sent_event_ids);
+        Commands::ServeOnce(args) => {
+            let ServeOnceArgs {
+                max_requests,
+                timeout_secs,
+                server,
+                token,
+                path,
+                vault,
+                ingest_mode,
+                as_of_no_mtime_fallback,
+            } = *args;
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments)]
+            fn boxed_serve_once(
+                config_path: PathBuf,
+                max_requests: usize,
+                timeout_secs: u64,
+                server: Option<String>,
+                token: Option<String>,
+                path: Option<PathBuf>,
+                vault: Vec<String>,
+                ingest_mode: Option<IngestMode>,
+                as_of_no_mtime_fallback: Option<bool>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>>>> {
+                Box::pin(async move {
+                    let cfg = resolve_config(&config_path, server, token, path, vault)?;
+                    let mounts = canonicalize_and_validate_mounts(&cfg.resolved_mounts()?)?;
+                    let relay = build_optional_llm_relay(cfg.llm.as_ref(), Some(&config_path))?;
+                    let relay_meta = relay.as_ref().map(|r| r.metadata()).unwrap_or_default();
+                    let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
+                    let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
+                    let effective_as_of_no_mtime_fallback =
+                        as_of_no_mtime_fallback.unwrap_or_else(|| cfg.as_of_no_mtime_fallback_enabled());
+                    let ingest_cache_dir = default_ingest_cache_dir().ok();
+                    let index =
+                        SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
+                            .with_context(|| format!("failed to index vault(s): {}", format_mounts_summary(&mounts)))?
+                            .with_embeddings(embeddings_runtime)
+                            .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
+                    let client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
+                    let snap = index.heartbeat_snapshot();
+                    let sent_event_ids: Vec<String> =
+                        snap.pending_index_updates.iter().map(|u| u.event_id.clone()).collect();
+                    if let Ok(hb) = client
+                        .heartbeat(&build_heartbeat_request(
+                            snap.status,
+                            snap.status_message,
+                            snap.vault_revision,
+                            snap.file_count,
+                            snap.staged_note_count,
+                            &relay_meta,
+                            snap.pending_index_updates,
+                        ))
+                        .await
+                    {
+                        index.sync_revision_floor(hb.vault_revision);
+                        index.acknowledge_index_updates(&sent_event_ids);
+                    }
+
+                    let tunnel = TunnelClient::new(cfg.server, cfg.token)?.with_llm_relay(relay);
+                    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                    let mut embed_handle = index.spawn_embedding_worker(shutdown_rx.clone());
+
+                    let served = tokio::time::timeout(
+                        Duration::from_secs(timeout_secs.max(1)),
+                        tunnel.run_session(&index, Some(max_requests.max(1)), shutdown_rx),
+                    )
+                    .await
+                    .context("serve-once timed out waiting for tunnel RPCs")??;
+
+                    let _ = shutdown_tx.send(true);
+                    if tokio::time::timeout(Duration::from_secs(2), &mut embed_handle)
+                        .await
+                        .is_err()
+                    {
+                        embed_handle.abort();
+                    }
+                    println!(
+                        "Served {served} live tunnel RPCs (revision {}, {} files, {} staged)",
+                        snap.vault_revision, snap.file_count, snap.staged_note_count
+                    );
+                    Ok(())
+                })
             }
-
-            let tunnel = TunnelClient::new(cfg.server, cfg.token)?.with_llm_relay(relay);
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let mut embed_handle = index.spawn_embedding_worker(shutdown_rx.clone());
-
-            let served = tokio::time::timeout(
-                Duration::from_secs(timeout_secs.max(1)),
-                tunnel.run_session(&index, Some(max_requests.max(1)), shutdown_rx),
+            boxed_serve_once(
+                config_path,
+                max_requests,
+                timeout_secs,
+                server,
+                token,
+                path,
+                vault,
+                ingest_mode,
+                as_of_no_mtime_fallback,
             )
             .await
-            .context("serve-once timed out waiting for tunnel RPCs")??;
-
-            let _ = shutdown_tx.send(true);
-            if tokio::time::timeout(Duration::from_secs(2), &mut embed_handle)
-                .await
-                .is_err()
-            {
-                embed_handle.abort();
-            }
-            println!(
-                "Served {served} live tunnel RPCs (revision {}, {} files, {} staged)",
-                snap.vault_revision, snap.file_count, snap.staged_note_count
-            );
-            Ok(())
         }
 
-        Commands::Run {
-            heartbeat_secs,
-            no_auto_update,
-            server,
-            token,
-            path,
-            vault,
-            ingest_mode,
-            as_of_no_mtime_fallback,
-        } => {
-            let cfg = resolve_config(&config_path, server, token, path, vault)?;
-            let active_mounts = canonicalize_and_validate_mounts(&cfg.resolved_mounts()?)?;
-            let mounts_summary = format_mounts_summary(&active_mounts);
-            let relay = build_optional_llm_relay(cfg.llm.as_ref(), Some(&config_path))?;
-            let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
-            let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
-            let effective_as_of_no_mtime_fallback =
-                as_of_no_mtime_fallback.unwrap_or_else(|| cfg.as_of_no_mtime_fallback_enabled());
-            let ingest_cache_dir = default_ingest_cache_dir().ok();
-            let index =
-                SharedVaultIndex::load_mounts_with_ingest(&active_mounts, effective_ingest_mode, ingest_cache_dir)
+        Commands::Run(args) => {
+            let RunArgs {
+                heartbeat_secs,
+                no_auto_update,
+                server,
+                token,
+                path,
+                vault,
+                ingest_mode,
+                as_of_no_mtime_fallback,
+            } = *args;
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments)]
+            fn boxed_run(
+                config_path: PathBuf,
+                heartbeat_secs: u64,
+                no_auto_update: bool,
+                server: Option<String>,
+                token: Option<String>,
+                path: Option<PathBuf>,
+                vault: Vec<String>,
+                ingest_mode: Option<IngestMode>,
+                as_of_no_mtime_fallback: Option<bool>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>>>> {
+                Box::pin(async move {
+                    let cfg = resolve_config(&config_path, server, token, path, vault)?;
+                    let active_mounts = canonicalize_and_validate_mounts(&cfg.resolved_mounts()?)?;
+                    let mounts_summary = format_mounts_summary(&active_mounts);
+                    let relay = build_optional_llm_relay(cfg.llm.as_ref(), Some(&config_path))?;
+                    let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
+                    let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
+                    let effective_as_of_no_mtime_fallback =
+                        as_of_no_mtime_fallback.unwrap_or_else(|| cfg.as_of_no_mtime_fallback_enabled());
+                    let ingest_cache_dir = default_ingest_cache_dir().ok();
+                    let index = SharedVaultIndex::load_mounts_with_ingest(
+                        &active_mounts,
+                        effective_ingest_mode,
+                        ingest_cache_dir,
+                    )
                     .with_context(|| format!("failed to build local index for {mounts_summary}"))?
                     .with_embeddings(embeddings_runtime)
                     .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
-            let watch_paths = index.canonical_roots();
-            let http_client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
-            let inflight_tracker = InflightRpcTracker::new();
-            let (update_trigger_tx, mut update_trigger_rx) = mpsc::channel::<UpdateTriggerRequest>(4);
-            let tunnel = TunnelClient::new(cfg.server.clone(), cfg.token.clone())?
-                .with_llm_relay(relay)
-                .with_inflight_tracker(Arc::clone(&inflight_tracker))
-                .with_update_trigger(Some(update_trigger_tx));
+                    let watch_paths = index.canonical_roots();
+                    let http_client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
+                    let inflight_tracker = InflightRpcTracker::new();
+                    let (update_trigger_tx, mut update_trigger_rx) = mpsc::channel::<UpdateTriggerRequest>(4);
+                    let tunnel = TunnelClient::new(cfg.server.clone(), cfg.token.clone())?
+                        .with_llm_relay(relay)
+                        .with_inflight_tracker(Arc::clone(&inflight_tracker))
+                        .with_update_trigger(Some(update_trigger_tx));
 
-            let current_exe = std::env::current_exe().ok();
-            let current_platform = AgentPlatform::current();
-            let in_docker = is_running_in_docker();
-            let auto_update_enabled = cfg.auto_update_enabled()
-                && !no_auto_update
-                && !in_docker
-                && current_platform.is_some()
-                && current_exe.is_some();
-            let started_at = Instant::now();
-            let mut old_cleaned_up = false;
-            let mut failed_update_versions: HashSet<String> =
-                current_exe.as_deref().map(load_failed_versions).unwrap_or_default();
-            let mut update_in_progress = false;
-            let mut pending_auto_update: Option<(String, tokio::time::Instant)> = None;
-            let mut pending_restart_update: Option<StagedUpdate> = None;
-            let (staged_tx, mut staged_rx) =
-                mpsc::channel::<std::result::Result<StagedUpdate, (String, anyhow::Error)>>(2);
-            let (trigger_check_tx, mut trigger_check_rx) = mpsc::channel::<CompletedRemoteUpdateCheck>(4);
+                    let current_exe = std::env::current_exe().ok();
+                    let current_platform = AgentPlatform::current();
+                    let in_docker = is_running_in_docker();
+                    let auto_update_enabled = cfg.auto_update_enabled()
+                        && !no_auto_update
+                        && !in_docker
+                        && current_platform.is_some()
+                        && current_exe.is_some();
+                    let started_at = Instant::now();
+                    let mut old_cleaned_up = false;
+                    let mut failed_update_versions: HashSet<String> =
+                        current_exe.as_deref().map(load_failed_versions).unwrap_or_default();
+                    let mut update_in_progress = false;
+                    let mut pending_auto_update: Option<(String, tokio::time::Instant)> = None;
+                    let mut pending_restart_update: Option<StagedUpdate> = None;
+                    let (staged_tx, mut staged_rx) =
+                        mpsc::channel::<std::result::Result<StagedUpdate, (String, anyhow::Error)>>(2);
+                    let (trigger_check_tx, mut trigger_check_rx) = mpsc::channel::<CompletedRemoteUpdateCheck>(4);
 
-            let snap = index.heartbeat_snapshot();
-            let initial_relay_meta = tunnel.llm_relay_metadata();
-            let initial_event_ids: Vec<String> =
-                snap.pending_index_updates.iter().map(|u| u.event_id.clone()).collect();
-            match http_client
-                .heartbeat(&build_heartbeat_request(
-                    snap.status,
-                    snap.status_message,
-                    snap.vault_revision,
-                    snap.file_count,
-                    snap.staged_note_count,
-                    &initial_relay_meta,
-                    snap.pending_index_updates,
-                ))
-                .await
-            {
-                Ok(hb) => {
-                    index.sync_revision_floor(hb.vault_revision);
-                    index.acknowledge_index_updates(&initial_event_ids);
-                    maybe_schedule_auto_update(
-                        &hb,
-                        auto_update_enabled,
-                        update_in_progress,
-                        &failed_update_versions,
-                        &mut pending_auto_update,
-                    );
-                }
-                Err(err) => {
-                    warn!(error = %err, "initial heartbeat failed; tunnel will keep retrying");
-                }
-            }
+                    let snap = index.heartbeat_snapshot();
+                    let initial_relay_meta = tunnel.llm_relay_metadata();
+                    let initial_event_ids: Vec<String> =
+                        snap.pending_index_updates.iter().map(|u| u.event_id.clone()).collect();
+                    match http_client
+                        .heartbeat(&build_heartbeat_request(
+                            snap.status,
+                            snap.status_message,
+                            snap.vault_revision,
+                            snap.file_count,
+                            snap.staged_note_count,
+                            &initial_relay_meta,
+                            snap.pending_index_updates,
+                        ))
+                        .await
+                    {
+                        Ok(hb) => {
+                            index.sync_revision_floor(hb.vault_revision);
+                            index.acknowledge_index_updates(&initial_event_ids);
+                            maybe_schedule_auto_update(
+                                &hb,
+                                auto_update_enabled,
+                                update_in_progress,
+                                &failed_update_versions,
+                                &mut pending_auto_update,
+                            );
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "initial heartbeat failed; tunnel will keep retrying");
+                        }
+                    }
 
-            let (fs_tx, mut fs_rx) = mpsc::channel::<()>(16);
-            let mut debouncer = match start_vault_watcher(&watch_paths, fs_tx.clone()) {
-                Ok(d) => Some(d),
-                Err(err) => {
-                    warn!(
-                        error = %err,
+                    let (fs_tx, mut fs_rx) = mpsc::channel::<()>(16);
+                    let mut debouncer = match start_vault_watcher(&watch_paths, fs_tx.clone()) {
+                        Ok(d) => Some(d),
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                mounts = %mounts_summary,
+                                "filesystem watcher unavailable; falling back to periodic re-index on heartbeat ticks"
+                            );
+                            None
+                        }
+                    };
+
+                    let (cfg_tx, mut cfg_rx) = mpsc::channel::<()>(8);
+                    let mut cfg_debouncer = match start_config_watcher(&config_path, cfg_tx.clone()) {
+                        Ok(d) => Some(d),
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                config = %config_path.display(),
+                                "config watcher unavailable; falling back to periodic config polling for LLM hot-reload"
+                            );
+                            None
+                        }
+                    };
+                    let mut last_seen_config_hash = read_config_file_hash(&config_path).ok().flatten();
+                    let (relay_hb_tx, mut relay_hb_rx) = mpsc::channel::<(Vec<String>, Result<HeartbeatResponse>)>(4);
+                    let mut relay_heartbeat_in_flight = false;
+                    let mut relay_heartbeat_dirty = false;
+                    let mut last_config_reload_error: Option<String> = None;
+                    let mut last_warned_mounts: Option<ConfigMountsReloadStatus> = None;
+
+                    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                    let mut embed_handle = index.spawn_embedding_worker(shutdown_rx.clone());
+                    let tunnel_handle = tokio::spawn({
+                        let tunnel = tunnel.clone();
+                        let index = index.clone();
+                        let shutdown_rx = shutdown_rx.clone();
+                        async move {
+                            tunnel.run_forever(&index, shutdown_rx).await;
+                        }
+                    });
+
+                    info!(
+                        version = AGENT_VERSION,
+                        vault = %cfg.vault_path.display(),
                         mounts = %mounts_summary,
-                        "filesystem watcher unavailable; falling back to periodic re-index on heartbeat ticks"
+                        server = %cfg.server,
+                        revision = snap.vault_revision,
+                        file_count = snap.file_count,
+                        staged_note_count = snap.staged_note_count,
+                        heartbeat_secs,
+                        auto_update = auto_update_enabled,
+                        "kb-rag-agent serving live zero-retention tunnel"
                     );
-                    None
-                }
-            };
 
-            let (cfg_tx, mut cfg_rx) = mpsc::channel::<()>(8);
-            let mut cfg_debouncer = match start_config_watcher(&config_path, cfg_tx.clone()) {
-                Ok(d) => Some(d),
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        config = %config_path.display(),
-                        "config watcher unavailable; falling back to periodic config polling for LLM hot-reload"
-                    );
-                    None
-                }
-            };
-            let mut last_seen_config_hash = read_config_file_hash(&config_path).ok().flatten();
-            let (relay_hb_tx, mut relay_hb_rx) = mpsc::channel::<(Vec<String>, Result<HeartbeatResponse>)>(4);
-            let mut relay_heartbeat_in_flight = false;
-            let mut relay_heartbeat_dirty = false;
-            let mut last_config_reload_error: Option<String> = None;
-            let mut last_warned_mounts: Option<ConfigMountsReloadStatus> = None;
+                    let mut hb_interval = tokio::time::interval(Duration::from_secs(heartbeat_secs.max(5)));
+                    hb_interval.tick().await;
+                    let mut cfg_poll_interval = tokio::time::interval(CONFIG_RELOAD_POLL_INTERVAL);
+                    cfg_poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    cfg_poll_interval.tick().await;
 
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let mut embed_handle = index.spawn_embedding_worker(shutdown_rx.clone());
-            let tunnel_handle = tokio::spawn({
-                let tunnel = tunnel.clone();
-                let index = index.clone();
-                let shutdown_rx = shutdown_rx.clone();
-                async move {
-                    tunnel.run_forever(&index, shutdown_rx).await;
-                }
-            });
+                    // Pin the shutdown listener ONCE outside the loop so Unix SIGTERM signals are never
+                    // lost while another tokio::select! branch is executing.
+                    let shutdown = shutdown_signal();
+                    tokio::pin!(shutdown);
 
-            info!(
-                version = AGENT_VERSION,
-                vault = %cfg.vault_path.display(),
-                mounts = %mounts_summary,
-                server = %cfg.server,
-                revision = snap.vault_revision,
-                file_count = snap.file_count,
-                staged_note_count = snap.staged_note_count,
-                heartbeat_secs,
-                auto_update = auto_update_enabled,
-                "kb-rag-agent serving live zero-retention tunnel"
-            );
-
-            let mut hb_interval = tokio::time::interval(Duration::from_secs(heartbeat_secs.max(5)));
-            hb_interval.tick().await;
-            let mut cfg_poll_interval = tokio::time::interval(CONFIG_RELOAD_POLL_INTERVAL);
-            cfg_poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            cfg_poll_interval.tick().await;
-
-            // Pin the shutdown listener ONCE outside the loop so Unix SIGTERM signals are never
-            // lost while another tokio::select! branch is executing.
-            let shutdown = shutdown_signal();
-            tokio::pin!(shutdown);
-
-            loop {
-                tokio::select! {
-                    Some(()) = fs_rx.recv() => {
-                        while fs_rx.try_recv().is_ok() {}
-                        let idx_clone = index.clone();
-                        match tokio::task::spawn_blocking(move || idx_clone.reload()).await {
-                            Ok(Ok(true)) => {
-                                let snap = index.heartbeat_snapshot();
-                                info!(
-                                    revision = snap.vault_revision,
-                                    file_count = snap.file_count,
-                                    staged_note_count = snap.staged_note_count,
-                                    "local vault index updated"
-                                );
-                                if relay_heartbeat_in_flight {
-                                    relay_heartbeat_dirty = true;
-                                } else {
+                    loop {
+                        tokio::select! {
+                            Some(()) = fs_rx.recv() => {
+                                while fs_rx.try_recv().is_ok() {}
+                                let idx_clone = index.clone();
+                                match tokio::task::spawn_blocking(move || idx_clone.reload()).await {
+                                    Ok(Ok(true)) => {
+                                        let snap = index.heartbeat_snapshot();
+                                        info!(
+                                            revision = snap.vault_revision,
+                                            file_count = snap.file_count,
+                                            staged_note_count = snap.staged_note_count,
+                                            "local vault index updated"
+                                        );
+                                        if relay_heartbeat_in_flight {
+                                            relay_heartbeat_dirty = true;
+                                        } else {
+                                            relay_heartbeat_in_flight = true;
+                                            spawn_immediate_relay_heartbeat(&http_client, &index, &tunnel, &relay_hb_tx);
+                                        }
+                                    }
+                                    Ok(Ok(false)) => {}
+                                    Ok(Err(ScanError::MountUnavailable(reason))) => {
+                                        warn!(reason = %reason, "vault mount unavailable; reporting to server");
+                                        let live_relay_meta = tunnel.llm_relay_metadata();
+                                        let _ = http_client
+                                            .heartbeat(&build_heartbeat_request(
+                                                "mount_unavailable".to_owned(),
+                                                Some(reason),
+                                                index.status_snapshot().2,
+                                                0,
+                                                0,
+                                                &live_relay_meta,
+                                                Vec::new(),
+                                            ))
+                                            .await;
+                                    }
+                                    Ok(Err(err)) => {
+                                        error!(error = %err, "local vault re-index failed");
+                                    }
+                                    Err(err) => {
+                                        error!(error = %err, "reindex task panicked");
+                                    }
+                                }
+                            }
+                            Some(()) = cfg_rx.recv() => {
+                                while cfg_rx.try_recv().is_ok() {}
+                                sync_llm_config_hot_reload(
+                                    &config_path,
+                                    &active_mounts,
+                                    &tunnel,
+                                    &index,
+                                    &http_client,
+                                    &relay_hb_tx,
+                                    &mut last_seen_config_hash,
+                                    &mut relay_heartbeat_in_flight,
+                                    &mut relay_heartbeat_dirty,
+                                    &mut last_config_reload_error,
+                                    &mut last_warned_mounts,
+                                )
+                                .await;
+                            }
+                            _ = cfg_poll_interval.tick() => {
+                                if cfg_debouncer.is_none()
+                                    && config_path.parent().is_some_and(std::path::Path::exists)
+                                    && let Ok(new_debouncer) = start_config_watcher(&config_path, cfg_tx.clone())
+                                {
+                                    cfg_debouncer = Some(new_debouncer);
+                                }
+                                sync_llm_config_hot_reload(
+                                    &config_path,
+                                    &active_mounts,
+                                    &tunnel,
+                                    &index,
+                                    &http_client,
+                                    &relay_hb_tx,
+                                    &mut last_seen_config_hash,
+                                    &mut relay_heartbeat_in_flight,
+                                    &mut relay_heartbeat_dirty,
+                                    &mut last_config_reload_error,
+                                    &mut last_warned_mounts,
+                                )
+                                .await;
+                            }
+                            Some((sent_event_ids, hb_outcome)) = relay_hb_rx.recv() => {
+                                relay_heartbeat_in_flight = false;
+                                match hb_outcome {
+                                    Ok(hb) => {
+                                        index.sync_revision_floor(hb.vault_revision);
+                                        index.acknowledge_index_updates(&sent_event_ids);
+                                        maybe_schedule_auto_update(
+                                            &hb,
+                                            auto_update_enabled,
+                                            update_in_progress,
+                                            &failed_update_versions,
+                                            &mut pending_auto_update,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            error = %err,
+                                            "immediate metadata heartbeat failed; next scheduled heartbeat will retry"
+                                        );
+                                    }
+                                }
+                                if relay_heartbeat_dirty {
+                                    relay_heartbeat_dirty = false;
                                     relay_heartbeat_in_flight = true;
                                     spawn_immediate_relay_heartbeat(&http_client, &index, &tunnel, &relay_hb_tx);
                                 }
                             }
-                            Ok(Ok(false)) => {}
-                            Ok(Err(ScanError::MountUnavailable(reason))) => {
-                                warn!(reason = %reason, "vault mount unavailable; reporting to server");
-                                let live_relay_meta = tunnel.llm_relay_metadata();
-                                let _ = http_client
-                                    .heartbeat(&build_heartbeat_request(
-                                        "mount_unavailable".to_owned(),
-                                        Some(reason),
-                                        index.status_snapshot().2,
-                                        0,
-                                        0,
-                                        &live_relay_meta,
-                                        Vec::new(),
-                                    ))
-                                    .await;
-                            }
-                            Ok(Err(err)) => {
-                                error!(error = %err, "local vault re-index failed");
-                            }
-                            Err(err) => {
-                                error!(error = %err, "reindex task panicked");
-                            }
-                        }
-                    }
-                    Some(()) = cfg_rx.recv() => {
-                        while cfg_rx.try_recv().is_ok() {}
-                        sync_llm_config_hot_reload(
-                            &config_path,
-                            &active_mounts,
-                            &tunnel,
-                            &index,
-                            &http_client,
-                            &relay_hb_tx,
-                            &mut last_seen_config_hash,
-                            &mut relay_heartbeat_in_flight,
-                            &mut relay_heartbeat_dirty,
-                            &mut last_config_reload_error,
-                            &mut last_warned_mounts,
-                        )
-                        .await;
-                    }
-                    _ = cfg_poll_interval.tick() => {
-                        if cfg_debouncer.is_none()
-                            && config_path.parent().is_some_and(std::path::Path::exists)
-                            && let Ok(new_debouncer) = start_config_watcher(&config_path, cfg_tx.clone())
-                        {
-                            cfg_debouncer = Some(new_debouncer);
-                        }
-                        sync_llm_config_hot_reload(
-                            &config_path,
-                            &active_mounts,
-                            &tunnel,
-                            &index,
-                            &http_client,
-                            &relay_hb_tx,
-                            &mut last_seen_config_hash,
-                            &mut relay_heartbeat_in_flight,
-                            &mut relay_heartbeat_dirty,
-                            &mut last_config_reload_error,
-                            &mut last_warned_mounts,
-                        )
-                        .await;
-                    }
-                    Some((sent_event_ids, hb_outcome)) = relay_hb_rx.recv() => {
-                        relay_heartbeat_in_flight = false;
-                        match hb_outcome {
-                            Ok(hb) => {
-                                index.sync_revision_floor(hb.vault_revision);
-                                index.acknowledge_index_updates(&sent_event_ids);
-                                maybe_schedule_auto_update(
-                                    &hb,
-                                    auto_update_enabled,
-                                    update_in_progress,
-                                    &failed_update_versions,
-                                    &mut pending_auto_update,
-                                );
-                            }
-                            Err(err) => {
-                                warn!(
-                                    error = %err,
-                                    "immediate metadata heartbeat failed; next scheduled heartbeat will retry"
-                                );
-                            }
-                        }
-                        if relay_heartbeat_dirty {
-                            relay_heartbeat_dirty = false;
-                            relay_heartbeat_in_flight = true;
-                            spawn_immediate_relay_heartbeat(&http_client, &index, &tunnel, &relay_hb_tx);
-                        }
-                    }
-                    _ = hb_interval.tick() => {
-                        // Defer removing `<exe>.old` until healthy runtime exceeds the `<15s`
-                        // crash auto-rollback window AND no self-update is currently downloading/staging.
-                        if !old_cleaned_up && !update_in_progress && started_at.elapsed() >= OLD_BINARY_CLEANUP_DELAY {
-                            if let Some(ref exe) = current_exe {
-                                cleanup_old_binary(exe);
-                            }
-                            old_cleaned_up = true;
-                        }
-
-                        // Probe mount recovery when previously wedged in `mount_unavailable`:
-                        // SMB/NFS unmount+remount stops `notify` watches, so retrying `reload()`
-                        // and re-attaching the debouncer automatically recovers without restart.
-                        if index.has_mount_error() || debouncer.is_none() {
-                            let was_mount_error = index.has_mount_error();
-                            let idx_clone = index.clone();
-                            match tokio::task::spawn_blocking(move || idx_clone.reload()).await {
-                                Ok(Ok(changed)) => {
-                                    if was_mount_error {
-                                        info!(mounts = %mounts_summary, "vault mount recovered; re-attaching filesystem watcher");
-                                    } else if changed {
-                                        let (_, _, rev, count) = index.status_snapshot();
-                                        info!(revision = rev, file_count = count, "local vault index updated via polling");
+                            _ = hb_interval.tick() => {
+                                // Defer removing `<exe>.old` until healthy runtime exceeds the `<15s`
+                                // crash auto-rollback window AND no self-update is currently downloading/staging.
+                                if !old_cleaned_up && !update_in_progress && started_at.elapsed() >= OLD_BINARY_CLEANUP_DELAY {
+                                    if let Some(ref exe) = current_exe {
+                                        cleanup_old_binary(exe);
                                     }
-                                    if was_mount_error || debouncer.is_none() {
-                                        match start_vault_watcher(&watch_paths, fs_tx.clone()) {
-                                            Ok(new_debouncer) => {
-                                                debouncer = Some(new_debouncer);
+                                    old_cleaned_up = true;
+                                }
+
+                                // Probe mount recovery when previously wedged in `mount_unavailable`:
+                                // SMB/NFS unmount+remount stops `notify` watches, so retrying `reload()`
+                                // and re-attaching the debouncer automatically recovers without restart.
+                                if index.has_mount_error() || debouncer.is_none() {
+                                    let was_mount_error = index.has_mount_error();
+                                    let idx_clone = index.clone();
+                                    match tokio::task::spawn_blocking(move || idx_clone.reload()).await {
+                                        Ok(Ok(changed)) => {
+                                            if was_mount_error {
+                                                info!(mounts = %mounts_summary, "vault mount recovered; re-attaching filesystem watcher");
+                                            } else if changed {
+                                                let (_, _, rev, count) = index.status_snapshot();
+                                                info!(revision = rev, file_count = count, "local vault index updated via polling");
                                             }
-                                            Err(err) => {
-                                                if was_mount_error {
-                                                    debouncer = None;
-                                                    warn!(error = %err, "failed to re-attach watcher after mount recovery; continuing with periodic polling");
+                                            if was_mount_error || debouncer.is_none() {
+                                                match start_vault_watcher(&watch_paths, fs_tx.clone()) {
+                                                    Ok(new_debouncer) => {
+                                                        debouncer = Some(new_debouncer);
+                                                    }
+                                                    Err(err) => {
+                                                        if was_mount_error {
+                                                            debouncer = None;
+                                                            warn!(error = %err, "failed to re-attach watcher after mount recovery; continuing with periodic polling");
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                }
-                                Ok(Err(ScanError::MountUnavailable(reason))) => {
-                                    warn!(reason = %reason, "vault mount still unavailable");
-                                }
-                                Ok(Err(err)) => {
-                                    warn!(error = %err, "mount recovery reload failed");
-                                }
-                                Err(err) => {
-                                    error!(error = %err, "mount recovery task panicked");
-                                }
-                            }
-                        }
-
-                        if relay_heartbeat_in_flight {
-                            relay_heartbeat_dirty = true;
-                        } else {
-                            let snap = index.heartbeat_snapshot();
-                            let live_relay_meta = tunnel.llm_relay_metadata();
-                            let updates: Vec<_> = snap
-                                .pending_index_updates
-                                .into_iter()
-                                .take(kb_sync::protocol::MAX_HEARTBEAT_INDEX_UPDATES)
-                                .collect();
-                            let sent_event_ids: Vec<String> =
-                                updates.iter().map(|u| u.event_id.clone()).collect();
-                            match http_client
-                                .heartbeat(&build_heartbeat_request(
-                                    snap.status,
-                                    snap.status_message,
-                                    snap.vault_revision,
-                                    snap.file_count,
-                                    snap.staged_note_count,
-                                    &live_relay_meta,
-                                    updates,
-                                ))
-                                .await
-                            {
-                                Ok(hb) => {
-                                    index.sync_revision_floor(hb.vault_revision);
-                                    index.acknowledge_index_updates(&sent_event_ids);
-                                    maybe_schedule_auto_update(
-                                        &hb,
-                                        auto_update_enabled,
-                                        update_in_progress,
-                                        &failed_update_versions,
-                                        &mut pending_auto_update,
-                                    );
-                                }
-                                Err(err) => {
-                                    warn!(error = %err, "heartbeat failed");
-                                }
-                            }
-                        }
-                    }
-                    _ = wait_until_optional_deadline(pending_auto_update.as_ref().map(|(_, d)| *d)) => {
-                        if let Some((target_ver, _)) = pending_auto_update.take() {
-                            if !auto_update_enabled || update_in_progress || failed_update_versions.contains(&target_ver) {
-                                continue;
-                            }
-                            if inflight_tracker.active_count() > 0 {
-                                pending_auto_update =
-                                    Some((target_ver, tokio::time::Instant::now() + Duration::from_secs(5)));
-                                continue;
-                            }
-                            if let (Some(platform), Some(exe)) = (current_platform, current_exe.clone()) {
-                                update_in_progress = true;
-                                let client_clone = http_client.clone();
-                                let tx = staged_tx.clone();
-                                let ver_for_err = target_ver.clone();
-                                tokio::spawn(async move {
-                                    match check_and_stage_update(&client_clone, platform, AGENT_VERSION, &exe, false).await {
-                                        Ok(Some(staged)) => {
-                                            let _ = tx.send(Ok(staged)).await;
+                                        Ok(Err(ScanError::MountUnavailable(reason))) => {
+                                            warn!(reason = %reason, "vault mount still unavailable");
                                         }
-                                        Ok(None) => {
-                                            let _ = tx
-                                                .send(Err((
-                                                    ver_for_err,
-                                                    anyhow::anyhow!("no newer verified update asset available"),
-                                                )))
-                                                .await;
+                                        Ok(Err(err)) => {
+                                            warn!(error = %err, "mount recovery reload failed");
                                         }
                                         Err(err) => {
-                                            let _ = tx.send(Err((ver_for_err, err))).await;
+                                            error!(error = %err, "mount recovery task panicked");
                                         }
                                     }
-                                });
-                            }
-                        }
-                    }
-                    Some(req) = update_trigger_rx.recv() => {
-                        dispatch_remote_update_check(
-                            &http_client,
-                            current_platform,
-                            current_exe.as_ref(),
-                            in_docker,
-                            update_in_progress,
-                            &trigger_check_tx,
-                            req,
-                        );
-                    }
-                    Some(completed) = trigger_check_rx.recv() => {
-                        finalize_remote_update_trigger(
-                            &http_client,
-                            current_exe.as_ref(),
-                            &mut update_in_progress,
-                            &mut failed_update_versions,
-                            &mut pending_auto_update,
-                            &staged_tx,
-                            completed,
-                        );
-                    }
-                    Some(outcome) = staged_rx.recv() => {
-                        match outcome {
-                            Ok(staged) => {
-                                info!(
-                                    from = AGENT_VERSION,
-                                    to = %staged.target_version,
-                                    active_rpcs = inflight_tracker.active_count(),
-                                    "staged update passed SHA-256 and pre-flight checks; draining active RPCs"
-                                );
-                                let drained = inflight_tracker.wait_until_idle(RPC_DRAIN_TIMEOUT).await;
-                                if !drained {
-                                    warn!(
-                                        remaining_rpcs = inflight_tracker.active_count(),
-                                        "RPC drain timeout reached; proceeding with binary swap"
-                                    );
                                 }
-                                pending_restart_update = Some(staged);
+
+                                if relay_heartbeat_in_flight {
+                                    relay_heartbeat_dirty = true;
+                                } else {
+                                    let snap = index.heartbeat_snapshot();
+                                    let live_relay_meta = tunnel.llm_relay_metadata();
+                                    let updates: Vec<_> = snap
+                                        .pending_index_updates
+                                        .into_iter()
+                                        .take(kb_sync::protocol::MAX_HEARTBEAT_INDEX_UPDATES)
+                                        .collect();
+                                    let sent_event_ids: Vec<String> =
+                                        updates.iter().map(|u| u.event_id.clone()).collect();
+                                    match http_client
+                                        .heartbeat(&build_heartbeat_request(
+                                            snap.status,
+                                            snap.status_message,
+                                            snap.vault_revision,
+                                            snap.file_count,
+                                            snap.staged_note_count,
+                                            &live_relay_meta,
+                                            updates,
+                                        ))
+                                        .await
+                                    {
+                                        Ok(hb) => {
+                                            index.sync_revision_floor(hb.vault_revision);
+                                            index.acknowledge_index_updates(&sent_event_ids);
+                                            maybe_schedule_auto_update(
+                                                &hb,
+                                                auto_update_enabled,
+                                                update_in_progress,
+                                                &failed_update_versions,
+                                                &mut pending_auto_update,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            warn!(error = %err, "heartbeat failed");
+                                        }
+                                    }
+                                }
+                            }
+                            _ = wait_until_optional_deadline(pending_auto_update.as_ref().map(|(_, d)| *d)) => {
+                                if let Some((target_ver, _)) = pending_auto_update.take() {
+                                    if !auto_update_enabled || update_in_progress || failed_update_versions.contains(&target_ver) {
+                                        continue;
+                                    }
+                                    if inflight_tracker.active_count() > 0 {
+                                        pending_auto_update =
+                                            Some((target_ver, tokio::time::Instant::now() + Duration::from_secs(5)));
+                                        continue;
+                                    }
+                                    if let (Some(platform), Some(exe)) = (current_platform, current_exe.clone()) {
+                                        update_in_progress = true;
+                                        let client_clone = http_client.clone();
+                                        let tx = staged_tx.clone();
+                                        let ver_for_err = target_ver.clone();
+                                        tokio::spawn(async move {
+                                            match check_and_stage_update(&client_clone, platform, AGENT_VERSION, &exe, false).await {
+                                                Ok(Some(staged)) => {
+                                                    let _ = tx.send(Ok(staged)).await;
+                                                }
+                                                Ok(None) => {
+                                                    let _ = tx
+                                                        .send(Err((
+                                                            ver_for_err,
+                                                            anyhow::anyhow!("no newer verified update asset available"),
+                                                        )))
+                                                        .await;
+                                                }
+                                                Err(err) => {
+                                                    let _ = tx.send(Err((ver_for_err, err))).await;
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            Some(req) = update_trigger_rx.recv() => {
+                                dispatch_remote_update_check(
+                                    &http_client,
+                                    current_platform,
+                                    current_exe.as_ref(),
+                                    in_docker,
+                                    update_in_progress,
+                                    &trigger_check_tx,
+                                    req,
+                                );
+                            }
+                            Some(completed) = trigger_check_rx.recv() => {
+                                finalize_remote_update_trigger(
+                                    &http_client,
+                                    current_exe.as_ref(),
+                                    &mut update_in_progress,
+                                    &mut failed_update_versions,
+                                    &mut pending_auto_update,
+                                    &staged_tx,
+                                    completed,
+                                );
+                            }
+                            Some(outcome) = staged_rx.recv() => {
+                                match outcome {
+                                    Ok(staged) => {
+                                        info!(
+                                            from = AGENT_VERSION,
+                                            to = %staged.target_version,
+                                            active_rpcs = inflight_tracker.active_count(),
+                                            "staged update passed SHA-256 and pre-flight checks; draining active RPCs"
+                                        );
+                                        let drained = inflight_tracker.wait_until_idle(RPC_DRAIN_TIMEOUT).await;
+                                        if !drained {
+                                            warn!(
+                                                remaining_rpcs = inflight_tracker.active_count(),
+                                                "RPC drain timeout reached; proceeding with binary swap"
+                                            );
+                                        }
+                                        pending_restart_update = Some(staged);
+                                        let _ = shutdown_tx.send(true);
+                                        break;
+                                    }
+                                    Err((ver, err)) => {
+                                        update_in_progress = false;
+                                        if !ver.is_empty() {
+                                            failed_update_versions.insert(ver.clone());
+                                        }
+                                        warn!(
+                                            version = %ver,
+                                            error = %err,
+                                            "kb-rag-agent self-update aborted; skipping automatic retries for this version"
+                                        );
+                                    }
+                                }
+                            }
+                            _ = &mut shutdown => {
+                                info!("shutting down kb-rag-agent");
                                 let _ = shutdown_tx.send(true);
                                 break;
                             }
-                            Err((ver, err)) => {
-                                update_in_progress = false;
-                                if !ver.is_empty() {
-                                    failed_update_versions.insert(ver.clone());
-                                }
-                                warn!(
-                                    version = %ver,
-                                    error = %err,
-                                    "kb-rag-agent self-update aborted; skipping automatic retries for this version"
-                                );
-                            }
                         }
                     }
-                    _ = &mut shutdown => {
-                        info!("shutting down kb-rag-agent");
-                        let _ = shutdown_tx.send(true);
-                        break;
+
+                    drop(cfg_debouncer);
+                    drop(debouncer);
+                    let _ = tokio::time::timeout(Duration::from_secs(5), tunnel_handle).await;
+                    if tokio::time::timeout(Duration::from_secs(2), &mut embed_handle)
+                        .await
+                        .is_err()
+                    {
+                        embed_handle.abort();
                     }
-                }
-            }
 
-            drop(cfg_debouncer);
-            drop(debouncer);
-            let _ = tokio::time::timeout(Duration::from_secs(5), tunnel_handle).await;
-            if tokio::time::timeout(Duration::from_secs(2), &mut embed_handle)
-                .await
-                .is_err()
-            {
-                embed_handle.abort();
+                    if let Some(staged) = pending_restart_update {
+                        record_pending_update_target(&staged.target_exe, &staged.target_version);
+                        atomic_swap_binary(&staged.target_exe, &staged.staged_path)?;
+                        let restart_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+                        restart_after_update(&staged.target_exe, &restart_args)?;
+                    }
+                    Ok(())
+                })
             }
-
-            if let Some(staged) = pending_restart_update {
-                record_pending_update_target(&staged.target_exe, &staged.target_version);
-                atomic_swap_binary(&staged.target_exe, &staged.staged_path)?;
-                let restart_args: Vec<OsString> = std::env::args_os().skip(1).collect();
-                restart_after_update(&staged.target_exe, &restart_args)?;
-            }
-            Ok(())
+            boxed_run(
+                config_path,
+                heartbeat_secs,
+                no_auto_update,
+                server,
+                token,
+                path,
+                vault,
+                ingest_mode,
+                as_of_no_mtime_fallback,
+            )
+            .await
         }
 
         Commands::Update {
@@ -1657,217 +1854,371 @@ async fn run_command(command: Commands, config_path: PathBuf) -> Result<()> {
             }
         },
 
-        Commands::Mcp {
-            vault,
-            path,
-            ingest_mode,
-            vault_scope,
-            instructions,
-            as_of_no_mtime_fallback,
-            exclude_glob,
-        } => {
-            let instructions = match instructions {
-                Some(raw) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        bail!("--instructions must not be empty");
-                    }
-                    Some(trimmed.to_owned())
-                }
-                None => None,
-            };
-            let exclude_globs: Vec<String> = exclude_glob
-                .into_iter()
-                .map(|raw| {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        bail!("--exclude-glob must not be empty");
-                    }
-                    Ok(trimmed.to_owned())
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mcp_config = McpServerConfig {
-                vault_scope: vault_scope.into(),
+        Commands::Mcp(args) => {
+            let McpArgs {
+                vault,
+                path,
+                ingest_mode,
+                vault_scope,
                 instructions,
-            };
-            let mounts = resolve_mcp_mounts(&config_path, path, vault)?;
-            let mounts_summary = format_mounts_summary(&mounts);
-            let persisted_cfg = if config_path.exists() {
-                load_config(&config_path).ok()
-            } else {
-                None
-            };
-            let persisted_embeddings = persisted_cfg.as_ref().and_then(|c| c.embeddings.clone());
-            let effective_ingest_mode = ingest_mode
-                .or_else(|| persisted_cfg.as_ref().and_then(|c| c.ingest_mode))
-                .unwrap_or_default();
-            let effective_as_of_no_mtime_fallback = as_of_no_mtime_fallback.unwrap_or_else(|| {
-                persisted_cfg
-                    .as_ref()
-                    .is_some_and(AgentConfig::as_of_no_mtime_fallback_enabled)
-            });
-            let resolved_embeddings = resolve_embeddings_from_env(persisted_embeddings);
-            let embeddings_runtime = match build_optional_embeddings_runtime(resolved_embeddings.as_ref()) {
-                Ok(rt) => rt,
-                Err(err) => {
-                    warn!(error = %err, "invalid local embeddings config for MCP; continuing in pure BM25 mode");
-                    None
-                }
-            };
+                as_of_no_mtime_fallback,
+                exclude_glob,
+            } = *args;
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments)]
+            fn boxed_mcp(
+                config_path: PathBuf,
+                vault: Vec<String>,
+                path: Option<PathBuf>,
+                ingest_mode: Option<IngestMode>,
+                vault_scope: CliMcpVaultScope,
+                instructions: Option<String>,
+                as_of_no_mtime_fallback: Option<bool>,
+                exclude_glob: Vec<String>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>>>> {
+                Box::pin(async move {
+                    let instructions = match instructions {
+                        Some(raw) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                bail!("--instructions must not be empty");
+                            }
+                            Some(trimmed.to_owned())
+                        }
+                        None => None,
+                    };
+                    let exclude_globs: Vec<String> = exclude_glob
+                        .into_iter()
+                        .map(|raw| {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                bail!("--exclude-glob must not be empty");
+                            }
+                            Ok(trimmed.to_owned())
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mcp_config = McpServerConfig {
+                        vault_scope: vault_scope.into(),
+                        instructions,
+                    };
+                    let mounts = resolve_mcp_mounts(&config_path, path, vault)?;
+                    let mounts_summary = format_mounts_summary(&mounts);
+                    let persisted_cfg = if config_path.exists() {
+                        load_config(&config_path).ok()
+                    } else {
+                        None
+                    };
+                    let persisted_embeddings = persisted_cfg.as_ref().and_then(|c| c.embeddings.clone());
+                    let effective_ingest_mode = ingest_mode
+                        .or_else(|| persisted_cfg.as_ref().and_then(|c| c.ingest_mode))
+                        .unwrap_or_default();
+                    let effective_as_of_no_mtime_fallback = as_of_no_mtime_fallback.unwrap_or_else(|| {
+                        persisted_cfg
+                            .as_ref()
+                            .is_some_and(AgentConfig::as_of_no_mtime_fallback_enabled)
+                    });
+                    let resolved_embeddings = resolve_embeddings_from_env(persisted_embeddings);
+                    let embeddings_runtime = match build_optional_embeddings_runtime(resolved_embeddings.as_ref()) {
+                        Ok(rt) => rt,
+                        Err(err) => {
+                            warn!(error = %err, "invalid local embeddings config for MCP; continuing in pure BM25 mode");
+                            None
+                        }
+                    };
 
-            let ingest_cache_dir = default_ingest_cache_dir().ok();
-            let index = SharedVaultIndex::load_mounts_with_options(
-                &mounts,
-                effective_ingest_mode,
-                ingest_cache_dir,
-                exclude_globs,
-            )
-            .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
-            .with_embeddings(embeddings_runtime)
-            .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
-            let watch_paths = index.canonical_roots();
-            let status = index.mcp_status();
-            info!(
-                vault = %status.vault_root,
-                mounts = %mounts_summary,
-                notes = status.indexed_note_count,
-                revision = status.vault_revision,
-                excluded_secrets = status.excluded_secret_file_count,
-                staging_files = status.staging_file_count,
-                "kb-rag-agent local stdio MCP server ready"
-            );
-
-            let (fs_tx, mut fs_rx) = mpsc::channel::<()>(16);
-            let mut debouncer = match start_vault_watcher_with_debounce(
-                &watch_paths,
-                fs_tx.clone(),
-                Duration::from_millis(200),
-            ) {
-                Ok(d) => Some(d),
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "failed to start filesystem watcher for MCP mode; falling back to on-demand incremental rescan"
+                    let ingest_cache_dir = default_ingest_cache_dir().ok();
+                    let index = SharedVaultIndex::load_mounts_with_options(
+                        &mounts,
+                        effective_ingest_mode,
+                        ingest_cache_dir,
+                        exclude_globs,
+                    )
+                    .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
+                    .with_embeddings(embeddings_runtime)
+                    .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
+                    let watch_paths = index.canonical_roots();
+                    let status = index.mcp_status();
+                    info!(
+                        vault = %status.vault_root,
+                        mounts = %mounts_summary,
+                        notes = status.indexed_note_count,
+                        revision = status.vault_revision,
+                        excluded_secrets = status.excluded_secret_file_count,
+                        staging_files = status.staging_file_count,
+                        "kb-rag-agent local stdio MCP server ready"
                     );
-                    None
-                }
-            };
-            let watcher_active = Arc::new(AtomicBool::new(debouncer.is_some()));
 
-            let (watch_shutdown_tx, mut watch_shutdown_rx) = watch::channel(false);
-            let mut embed_handle = index.spawn_embedding_worker(watch_shutdown_rx.clone());
-            let watch_index = index.clone();
-            let watch_active_flag = Arc::clone(&watcher_active);
-            let watch_vault_paths = watch_paths.clone();
-            let watch_mounts_summary = mounts_summary.clone();
-            let watch_task = tokio::spawn(async move {
-                let mut recovery_interval = tokio::time::interval(Duration::from_secs(5));
-                recovery_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                recovery_interval.tick().await;
+                    let (fs_tx, mut fs_rx) = mpsc::channel::<()>(16);
+                    let mut debouncer = match start_vault_watcher_with_debounce(
+                        &watch_paths,
+                        fs_tx.clone(),
+                        Duration::from_millis(200),
+                    ) {
+                        Ok(d) => Some(d),
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "failed to start filesystem watcher for MCP mode; falling back to on-demand incremental rescan"
+                            );
+                            None
+                        }
+                    };
+                    let watcher_active = Arc::new(AtomicBool::new(debouncer.is_some()));
 
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = watch_shutdown_rx.changed() => {
-                            if *watch_shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
-                        maybe_evt = fs_rx.recv() => {
-                            if maybe_evt.is_none() {
-                                debouncer = None;
-                                watch_active_flag.store(false, Ordering::Relaxed);
-                                break;
-                            }
-                            while fs_rx.try_recv().is_ok() {}
-                            let idx = watch_index.clone();
-                            match tokio::task::spawn_blocking(move || idx.reload()).await {
-                                Ok(Ok(true)) => {
-                                    let snap = watch_index.mcp_status();
-                                    info!(
-                                        revision = snap.vault_revision,
-                                        notes = snap.indexed_note_count,
-                                        "MCP local vault index incrementally refreshed"
-                                    );
+                    let (watch_shutdown_tx, mut watch_shutdown_rx) = watch::channel(false);
+                    let mut embed_handle = index.spawn_embedding_worker(watch_shutdown_rx.clone());
+                    let watch_index = index.clone();
+                    let watch_active_flag = Arc::clone(&watcher_active);
+                    let watch_vault_paths = watch_paths.clone();
+                    let watch_mounts_summary = mounts_summary.clone();
+                    let watch_task = tokio::spawn(async move {
+                        let mut recovery_interval = tokio::time::interval(Duration::from_secs(5));
+                        recovery_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        recovery_interval.tick().await;
+
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = watch_shutdown_rx.changed() => {
+                                    if *watch_shutdown_rx.borrow() {
+                                        break;
+                                    }
                                 }
-                                Ok(Ok(false)) => {}
-                                Ok(Err(ScanError::MountUnavailable(reason))) => {
-                                    debouncer = None;
-                                    watch_active_flag.store(false, Ordering::Relaxed);
-                                    warn!(reason = %reason, "MCP vault mount became unavailable; will retry watcher attachment");
+                                maybe_evt = fs_rx.recv() => {
+                                    if maybe_evt.is_none() {
+                                        debouncer = None;
+                                        watch_active_flag.store(false, Ordering::Relaxed);
+                                        break;
+                                    }
+                                    while fs_rx.try_recv().is_ok() {}
+                                    let idx = watch_index.clone();
+                                    match tokio::task::spawn_blocking(move || idx.reload()).await {
+                                        Ok(Ok(true)) => {
+                                            let snap = watch_index.mcp_status();
+                                            info!(
+                                                revision = snap.vault_revision,
+                                                notes = snap.indexed_note_count,
+                                                "MCP local vault index incrementally refreshed"
+                                            );
+                                        }
+                                        Ok(Ok(false)) => {}
+                                        Ok(Err(ScanError::MountUnavailable(reason))) => {
+                                            debouncer = None;
+                                            watch_active_flag.store(false, Ordering::Relaxed);
+                                            warn!(reason = %reason, "MCP vault mount became unavailable; will retry watcher attachment");
+                                        }
+                                        Ok(Err(err)) => {
+                                            warn!(error = %err, "MCP local vault incremental refresh failed");
+                                        }
+                                        Err(err) => {
+                                            error!(error = %err, "MCP refresh task panicked");
+                                        }
+                                    }
                                 }
-                                Ok(Err(err)) => {
-                                    warn!(error = %err, "MCP local vault incremental refresh failed");
-                                }
-                                Err(err) => {
-                                    error!(error = %err, "MCP refresh task panicked");
-                                }
-                            }
-                        }
-                        _ = recovery_interval.tick() => {
-                            if watch_index.has_mount_error() || debouncer.is_none() {
-                                let idx = watch_index.clone();
-                                match tokio::task::spawn_blocking(move || idx.reload()).await {
-                                    Ok(Ok(_)) => {
-                                        match start_vault_watcher_with_debounce(
-                                            &watch_vault_paths,
-                                            fs_tx.clone(),
-                                            Duration::from_millis(200),
-                                        ) {
-                                            Ok(new_debouncer) => {
-                                                debouncer = Some(new_debouncer);
-                                                watch_active_flag.store(true, Ordering::Relaxed);
-                                                info!(mounts = %watch_mounts_summary, "MCP vault watcher recovered and re-attached");
+                                _ = recovery_interval.tick() => {
+                                    if watch_index.has_mount_error() || debouncer.is_none() {
+                                        let idx = watch_index.clone();
+                                        match tokio::task::spawn_blocking(move || idx.reload()).await {
+                                            Ok(Ok(_)) => {
+                                                match start_vault_watcher_with_debounce(
+                                                    &watch_vault_paths,
+                                                    fs_tx.clone(),
+                                                    Duration::from_millis(200),
+                                                ) {
+                                                    Ok(new_debouncer) => {
+                                                        debouncer = Some(new_debouncer);
+                                                        watch_active_flag.store(true, Ordering::Relaxed);
+                                                        info!(mounts = %watch_mounts_summary, "MCP vault watcher recovered and re-attached");
+                                                    }
+                                                    Err(err) => {
+                                                        debouncer = None;
+                                                        watch_active_flag.store(false, Ordering::Relaxed);
+                                                        warn!(error = %err, "MCP failed to re-attach filesystem watcher; continuing with on-demand refresh");
+                                                    }
+                                                }
                                             }
-                                            Err(err) => {
+                                            Ok(Err(ScanError::MountUnavailable(_))) => {
                                                 debouncer = None;
                                                 watch_active_flag.store(false, Ordering::Relaxed);
-                                                warn!(error = %err, "MCP failed to re-attach filesystem watcher; continuing with on-demand refresh");
+                                            }
+                                            Ok(Err(err)) => {
+                                                warn!(error = %err, "MCP recovery reload failed");
+                                            }
+                                            Err(err) => {
+                                                error!(error = %err, "MCP recovery reload task panicked");
                                             }
                                         }
                                     }
-                                    Ok(Err(ScanError::MountUnavailable(_))) => {
-                                        debouncer = None;
-                                        watch_active_flag.store(false, Ordering::Relaxed);
-                                    }
-                                    Ok(Err(err)) => {
-                                        warn!(error = %err, "MCP recovery reload failed");
-                                    }
-                                    Err(err) => {
-                                        error!(error = %err, "MCP recovery reload task panicked");
-                                    }
                                 }
                             }
                         }
+                        drop(debouncer);
+                        watch_active_flag.store(false, Ordering::Relaxed);
+                    });
+
+                    let stdin = tokio::io::BufReader::new(
+                        spawn_detached_stdin().context("failed to spawn detached MCP stdin reader")?,
+                    );
+                    let stdout = tokio::io::stdout();
+                    let result = tokio::select! {
+                        res = run_stdio_server_with_config(index, watcher_active, mcp_config, stdin, stdout) => res,
+                        _ = shutdown_signal() => {
+                            info!("received shutdown signal; stopping MCP stdio server");
+                            Ok(())
+                        }
+                    };
+
+                    let _ = watch_shutdown_tx.send(true);
+                    let _ = tokio::time::timeout(Duration::from_secs(2), watch_task).await;
+                    if tokio::time::timeout(Duration::from_secs(2), &mut embed_handle)
+                        .await
+                        .is_err()
+                    {
+                        embed_handle.abort();
                     }
-                }
-                drop(debouncer);
-                watch_active_flag.store(false, Ordering::Relaxed);
-            });
-
-            let stdin =
-                tokio::io::BufReader::new(spawn_detached_stdin().context("failed to spawn detached MCP stdin reader")?);
-            let stdout = tokio::io::stdout();
-            let result = tokio::select! {
-                res = run_stdio_server_with_config(index, watcher_active, mcp_config, stdin, stdout) => res,
-                _ = shutdown_signal() => {
-                    info!("received shutdown signal; stopping MCP stdio server");
-                    Ok(())
-                }
-            };
-
-            let _ = watch_shutdown_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(2), watch_task).await;
-            if tokio::time::timeout(Duration::from_secs(2), &mut embed_handle)
-                .await
-                .is_err()
-            {
-                embed_handle.abort();
+                    info!("MCP watcher and embedding tasks stopped cleanly");
+                    result
+                })
             }
-            info!("MCP watcher and embedding tasks stopped cleanly");
-            result
+            boxed_mcp(
+                config_path,
+                vault,
+                path,
+                ingest_mode,
+                vault_scope,
+                instructions,
+                as_of_no_mtime_fallback,
+                exclude_glob,
+            )
+            .await
+        }
+
+        Commands::Search(_) | Commands::Status(_) => {
+            unreachable!("sync CLI commands are dispatched directly in main()")
         }
     }
+}
+
+fn run_search_command(config_path: &std::path::Path, args: SearchArgs) -> Result<()> {
+    let SearchArgs {
+        query,
+        query_flag,
+        vault,
+        path,
+        path_prefix,
+        tag,
+        frontmatter,
+        as_of,
+        as_of_field,
+        limit,
+        ingest_mode,
+        as_of_no_mtime_fallback,
+        json,
+    } = args;
+    let query_str = query_flag
+        .or(query)
+        .map(|q| q.trim().to_owned())
+        .filter(|q| !q.is_empty())
+        .context("missing search query: pass positional QUERY or `--query <QUERY>`")?;
+    let parsed_frontmatter = parse_frontmatter_filter_specs(&frontmatter)?;
+    parse_as_of_cutoff(as_of.as_deref(), as_of_field.as_deref())
+        .map_err(|msg| anyhow::anyhow!("invalid_args: {msg}"))?;
+    let index = load_local_cli_index(config_path, path, vault, ingest_mode, as_of_no_mtime_fallback)?;
+
+    let filters = SearchFilters {
+        frontmatter: &parsed_frontmatter,
+        as_of: as_of.as_deref(),
+        as_of_field: as_of_field.as_deref(),
+        strict_as_of: false,
+    };
+    let filters_active = filters.is_active();
+    let result = index
+        .mcp_search_with_filters(&query_str, path_prefix.as_deref(), tag.as_deref(), limit, filters)
+        .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
+
+    if json {
+        let payload = vault_search_json_payload(&result, filters_active);
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        print!("{}", format_search_human(&result));
+    }
+    Ok(())
+}
+
+fn run_status_command(config_path: &std::path::Path, args: StatusArgs) -> Result<()> {
+    let StatusArgs {
+        vault,
+        path,
+        frontmatter,
+        as_of,
+        as_of_field,
+        ingest_mode,
+        as_of_no_mtime_fallback,
+        json,
+    } = args;
+    let parsed_frontmatter = parse_frontmatter_filter_specs(&frontmatter)?;
+    parse_as_of_cutoff(as_of.as_deref(), as_of_field.as_deref())
+        .map_err(|msg| anyhow::anyhow!("invalid_args: {msg}"))?;
+    let index = load_local_cli_index(config_path, path, vault, ingest_mode, as_of_no_mtime_fallback)?;
+
+    let filters = SearchFilters {
+        frontmatter: &parsed_frontmatter,
+        as_of: as_of.as_deref(),
+        as_of_field: as_of_field.as_deref(),
+        strict_as_of: false,
+    };
+    let filters_active = filters.is_active();
+    let filtered_note_count = if filters_active {
+        Some(
+            index
+                .count_matching_notes(filters)
+                .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?,
+        )
+    } else {
+        None
+    };
+
+    let snap = index.mcp_status();
+    if json {
+        let mut payload = vault_status_json_payload(&snap, false);
+        if let (Some(filtered), Some(obj)) = (filtered_note_count, payload.as_object_mut()) {
+            obj.insert(SEARCH_FILTERS_APPLIED_METADATA_KEY.to_owned(), serde_json::json!(true));
+            obj.insert("filtered_note_count".to_owned(), serde_json::json!(filtered));
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        print!("{}", format_status_human(&snap, AGENT_VERSION, filtered_note_count));
+    }
+    Ok(())
+}
+
+fn load_local_cli_index(
+    config_path: &std::path::Path,
+    path: Option<PathBuf>,
+    vault: Vec<String>,
+    ingest_mode: Option<IngestMode>,
+    as_of_no_mtime_fallback: Option<bool>,
+) -> Result<SharedVaultIndex> {
+    let mounts = resolve_mcp_mounts(config_path, path, vault)?;
+    let mounts_summary = format_mounts_summary(&mounts);
+    let persisted_cfg = if config_path.exists() {
+        load_config(config_path).ok()
+    } else {
+        None
+    };
+    let effective_ingest_mode = ingest_mode
+        .or_else(|| persisted_cfg.as_ref().and_then(|c| c.ingest_mode))
+        .unwrap_or_default();
+    let effective_as_of_no_mtime_fallback = as_of_no_mtime_fallback.unwrap_or_else(|| {
+        persisted_cfg
+            .as_ref()
+            .is_some_and(AgentConfig::as_of_no_mtime_fallback_enabled)
+    });
+    let ingest_cache_dir = default_ingest_cache_dir().ok();
+    let index = SharedVaultIndex::load_mounts_with_ingest(&mounts, effective_ingest_mode, ingest_cache_dir)
+        .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
+        .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback);
+    Ok(index)
 }
 
 async fn shutdown_signal() {
@@ -4173,17 +4524,11 @@ mod tests {
         ])
         .expect("parse configure-llm");
         match parsed.command {
-            Commands::ConfigureLlm {
-                provider,
-                model,
-                reasoning_effort,
-                clear,
-                ..
-            } => {
-                assert_eq!(provider.as_deref(), Some("openai-codex"));
-                assert_eq!(model.as_deref(), Some("gpt-6.3-astra"));
-                assert_eq!(reasoning_effort.as_deref(), Some("high"));
-                assert!(!clear);
+            Commands::ConfigureLlm(args) => {
+                assert_eq!(args.provider.as_deref(), Some("openai-codex"));
+                assert_eq!(args.model.as_deref(), Some("gpt-6.3-astra"));
+                assert_eq!(args.reasoning_effort.as_deref(), Some("high"));
+                assert!(!args.clear);
             }
             other => panic!("expected ConfigureLlm, got {other:?}"),
         }
@@ -4201,19 +4546,12 @@ mod tests {
         ])
         .expect("parse login-openai");
         match parsed_login.command {
-            Commands::LoginOpenai {
-                model,
-                reasoning_effort,
-                device,
-                manual,
-                no_browser,
-                ..
-            } => {
-                assert_eq!(model.as_deref(), Some("gpt-5.4"));
-                assert_eq!(reasoning_effort.as_deref(), Some("xhigh"));
-                assert!(!device);
-                assert!(manual);
-                assert!(no_browser);
+            Commands::LoginOpenai(args) => {
+                assert_eq!(args.model.as_deref(), Some("gpt-5.4"));
+                assert_eq!(args.reasoning_effort.as_deref(), Some("xhigh"));
+                assert!(!args.device);
+                assert!(args.manual);
+                assert!(args.no_browser);
             }
             other => panic!("expected LoginOpenai, got {other:?}"),
         }
@@ -4223,12 +4561,10 @@ mod tests {
             Cli::try_parse_from(["kb-rag-agent", "login-openai", "--device", "--model", "gpt-6.3-astra"])
                 .expect("parse login-openai --device");
         match parsed_device.command {
-            Commands::LoginOpenai {
-                device, manual, model, ..
-            } => {
-                assert!(device);
-                assert!(!manual);
-                assert_eq!(model.as_deref(), Some("gpt-6.3-astra"));
+            Commands::LoginOpenai(args) => {
+                assert!(args.device);
+                assert!(!args.manual);
+                assert_eq!(args.model.as_deref(), Some("gpt-6.3-astra"));
             }
             other => panic!("expected LoginOpenai --device, got {other:?}"),
         }
@@ -4395,7 +4731,7 @@ mod tests {
 
         let parsed_run = Cli::try_parse_from(["kb-rag-agent", "run", "--no-auto-update"]).expect("parse run flag");
         match parsed_run.command {
-            Commands::Run { no_auto_update, .. } => assert!(no_auto_update),
+            Commands::Run(args) => assert!(args.no_auto_update),
             other => panic!("expected Run, got {other:?}"),
         }
 
@@ -4610,11 +4946,11 @@ mod tests {
         ] {
             let parsed = Cli::try_parse_from(&subcmd).unwrap_or_else(|e| panic!("failed parsing {subcmd:?}: {e}"));
             let vaults = match parsed.command {
-                Commands::Link { vault, .. }
-                | Commands::Run { vault, .. }
-                | Commands::ServeOnce { vault, .. }
-                | Commands::Mcp { vault, .. }
-                | Commands::Setup { vault, .. } => vault,
+                Commands::Link { vault, .. } => vault,
+                Commands::Run(args) => args.vault,
+                Commands::ServeOnce(args) => args.vault,
+                Commands::Mcp(args) => args.vault,
+                Commands::Setup(args) => args.vault,
                 other => panic!("unexpected command: {other:?}"),
             };
             assert_eq!(vaults, vec!["notes=/tmp/a".to_owned(), "papers=/tmp/b".to_owned()]);
@@ -4750,19 +5086,12 @@ mod tests {
         ])
         .expect("parse configure-embeddings");
         match parsed.command {
-            Commands::ConfigureEmbeddings {
-                provider,
-                base_url,
-                model,
-                min_cosine,
-                clear,
-                ..
-            } => {
-                assert_eq!(provider.as_deref(), Some("ollama"));
-                assert_eq!(base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
-                assert_eq!(model.as_deref(), Some("bge-m3"));
-                assert_eq!(min_cosine, Some(0.42));
-                assert!(!clear);
+            Commands::ConfigureEmbeddings(args) => {
+                assert_eq!(args.provider.as_deref(), Some("ollama"));
+                assert_eq!(args.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
+                assert_eq!(args.model.as_deref(), Some("bge-m3"));
+                assert_eq!(args.min_cosine, Some(0.42));
+                assert!(!args.clear);
             }
             other => panic!("expected ConfigureEmbeddings, got {other:?}"),
         }
@@ -4840,8 +5169,9 @@ mod tests {
             ])
             .expect("parse configure-embeddings with --prefix-mode");
             match parsed.command {
-                Commands::ConfigureEmbeddings { prefix_mode, .. } => {
-                    let parsed_mode = prefix_mode
+                Commands::ConfigureEmbeddings(args) => {
+                    let parsed_mode = args
+                        .prefix_mode
                         .as_deref()
                         .unwrap()
                         .parse::<EmbeddingPrefixMode>()
@@ -4997,14 +5327,10 @@ mod tests {
         let default_cli =
             Cli::try_parse_from(["kb-rag-agent", "mcp", "--vault", "/tmp/kb"]).expect("parse default mcp");
         match default_cli.command {
-            Commands::Mcp {
-                vault_scope,
-                instructions,
-                ..
-            } => {
-                assert_eq!(vault_scope, CliMcpVaultScope::External);
-                assert_eq!(McpVaultScope::from(vault_scope), McpVaultScope::External);
-                assert_eq!(instructions, None);
+            Commands::Mcp(args) => {
+                assert_eq!(args.vault_scope, CliMcpVaultScope::External);
+                assert_eq!(McpVaultScope::from(args.vault_scope), McpVaultScope::External);
+                assert_eq!(args.instructions, None);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -5025,16 +5351,17 @@ mod tests {
         ])
         .expect("parse in-repo mcp");
         match in_repo_cli.command {
-            Commands::Mcp {
-                vault_scope,
-                instructions,
-                exclude_glob,
-                ..
-            } => {
-                assert_eq!(vault_scope, CliMcpVaultScope::InRepo);
-                assert_eq!(McpVaultScope::from(vault_scope), McpVaultScope::InRepo);
-                assert_eq!(instructions.as_deref(), Some("Use for mounted docs/ and research/."));
-                assert_eq!(exclude_glob, vec!["_templates/**".to_owned(), "archive/**".to_owned()]);
+            Commands::Mcp(args) => {
+                assert_eq!(args.vault_scope, CliMcpVaultScope::InRepo);
+                assert_eq!(McpVaultScope::from(args.vault_scope), McpVaultScope::InRepo);
+                assert_eq!(
+                    args.instructions.as_deref(),
+                    Some("Use for mounted docs/ and research/.")
+                );
+                assert_eq!(
+                    args.exclude_glob,
+                    vec!["_templates/**".to_owned(), "archive/**".to_owned()]
+                );
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -5054,10 +5381,7 @@ mod tests {
 
         let mcp_default = Cli::try_parse_from(["kb-rag-agent", "mcp"]).expect("parse mcp default");
         let mcp_default_flag = match mcp_default.command {
-            Commands::Mcp {
-                as_of_no_mtime_fallback,
-                ..
-            } => as_of_no_mtime_fallback,
+            Commands::Mcp(args) => args.as_of_no_mtime_fallback,
             other => panic!("expected Mcp, got {other:?}"),
         };
         assert_eq!(mcp_default_flag, None);
@@ -5065,20 +5389,14 @@ mod tests {
         let mcp_strict =
             Cli::try_parse_from(["kb-rag-agent", "mcp", "--as-of-no-mtime-fallback"]).expect("parse mcp strict");
         match mcp_strict.command {
-            Commands::Mcp {
-                as_of_no_mtime_fallback,
-                ..
-            } => assert_eq!(as_of_no_mtime_fallback, Some(true)),
+            Commands::Mcp(args) => assert_eq!(args.as_of_no_mtime_fallback, Some(true)),
             other => panic!("expected Mcp, got {other:?}"),
         }
 
         let mcp_override_false = Cli::try_parse_from(["kb-rag-agent", "mcp", "--as-of-no-mtime-fallback=false"])
             .expect("parse mcp explicit false override");
         let mcp_false_flag = match mcp_override_false.command {
-            Commands::Mcp {
-                as_of_no_mtime_fallback,
-                ..
-            } => as_of_no_mtime_fallback,
+            Commands::Mcp(args) => args.as_of_no_mtime_fallback,
             other => panic!("expected Mcp, got {other:?}"),
         };
         assert_eq!(mcp_false_flag, Some(false));
@@ -5086,20 +5404,14 @@ mod tests {
         let run_strict =
             Cli::try_parse_from(["kb-rag-agent", "run", "--as-of-no-mtime-fallback"]).expect("parse run strict");
         match run_strict.command {
-            Commands::Run {
-                as_of_no_mtime_fallback,
-                ..
-            } => assert_eq!(as_of_no_mtime_fallback, Some(true)),
+            Commands::Run(args) => assert_eq!(args.as_of_no_mtime_fallback, Some(true)),
             other => panic!("expected Run, got {other:?}"),
         }
 
         let serve_once_strict = Cli::try_parse_from(["kb-rag-agent", "serve-once", "--as-of-no-mtime-fallback"])
             .expect("parse serve-once strict");
         match serve_once_strict.command {
-            Commands::ServeOnce {
-                as_of_no_mtime_fallback,
-                ..
-            } => assert_eq!(as_of_no_mtime_fallback, Some(true)),
+            Commands::ServeOnce(args) => assert_eq!(args.as_of_no_mtime_fallback, Some(true)),
             other => panic!("expected ServeOnce, got {other:?}"),
         }
 
@@ -5127,6 +5439,58 @@ mod tests {
         let legacy_json = r#"{"server":"https://kb.example.com","token":"kbr_live_legacy","vault_path":"/tmp"}"#;
         let legacy: AgentConfig = serde_json::from_str(legacy_json).expect("decode legacy config");
         assert!(!legacy.as_of_no_mtime_fallback_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_async_command_future_fits_safely_within_windows_1mib_stack() {
+        use clap::Parser;
+
+        use super::{Cli, run_async_command};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kb_rag_stack_budget_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp vault dir");
+        let cfg_path = dir.join("config.json");
+
+        // Parse, construct, and execute the CLI on a constrained 512 KiB stack (half of Windows's 1 MiB default main stack).
+        let dir_str = dir.to_str().unwrap().to_owned();
+        let cfg_for_thread = cfg_path.clone();
+        let handle = std::thread::Builder::new()
+            .name("stack-budget-check".to_owned())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let cli = Cli::try_parse_from([
+                    "kb-rag-agent",
+                    "link",
+                    "--token",
+                    "kbr_live_test_stack_budget",
+                    "--vault",
+                    dir_str.as_str(),
+                ])
+                .expect("parse link command");
+                let fut = run_async_command(cli.command, cfg_for_thread);
+                let fut_bytes = std::mem::size_of_val(&fut);
+                assert!(
+                    fut_bytes < 64 * 1024,
+                    "run_async_command future ({fut_bytes} bytes) must stay well under Windows 1 MiB main-thread stack"
+                );
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build runtime")
+                    .block_on(fut)
+            })
+            .expect("spawn constrained-stack thread");
+        handle
+            .join()
+            .expect("constrained-stack thread must not overflow stack")
+            .expect("link command must succeed");
+        assert!(cfg_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

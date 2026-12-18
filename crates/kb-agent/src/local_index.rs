@@ -2896,9 +2896,17 @@ impl LocalVaultIndex {
 
     /// Return a lightweight, zero-content metadata snapshot for local MCP `vault_status`.
     pub fn mcp_status(&self) -> VaultStatusSnapshot {
-        let vault_root = clean_canonical_vault_path(self.mounts[0].canonical_root.clone())
-            .display()
-            .to_string();
+        let vault_roots: Vec<String> = self
+            .mounts
+            .iter()
+            .map(|m| {
+                clean_canonical_vault_path(m.canonical_root.clone())
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        let vault_root = vault_roots.first().cloned().unwrap_or_default();
+        let mount_count = self.mounts.len();
         let include_mounts = self.mounts.len() > 1 || !self.mounts[0].name.is_empty();
         match self.check_mount_live() {
             Ok(()) => {
@@ -2920,9 +2928,7 @@ impl LocalVaultIndex {
                         .enumerate()
                         .map(|(idx, m)| VaultMountStatus {
                             name: m.name.clone(),
-                            root: clean_canonical_vault_path(m.canonical_root.clone())
-                                .display()
-                                .to_string(),
+                            root: vault_roots[idx].clone(),
                             indexed_note_count: note_counts[idx],
                             indexed_attachment_count: att_counts[idx],
                         })
@@ -2935,6 +2941,8 @@ impl LocalVaultIndex {
                     status: "online".to_owned(),
                     status_message: None,
                     vault_root,
+                    vault_roots,
+                    mount_count,
                     mounts,
                     vault_revision: self.vault_revision,
                     indexed_note_count: self.indexed_note_count(),
@@ -2951,11 +2959,10 @@ impl LocalVaultIndex {
                 let mounts = if include_mounts {
                     self.mounts
                         .iter()
-                        .map(|m| VaultMountStatus {
+                        .enumerate()
+                        .map(|(idx, m)| VaultMountStatus {
                             name: m.name.clone(),
-                            root: clean_canonical_vault_path(m.canonical_root.clone())
-                                .display()
-                                .to_string(),
+                            root: vault_roots[idx].clone(),
                             indexed_note_count: 0,
                             indexed_attachment_count: 0,
                         })
@@ -2967,6 +2974,8 @@ impl LocalVaultIndex {
                     status: "mount_unavailable".to_owned(),
                     status_message: Some(reason),
                     vault_root,
+                    vault_roots,
+                    mount_count,
                     mounts,
                     vault_revision: self.vault_revision,
                     indexed_note_count: 0,
@@ -2980,6 +2989,30 @@ impl LocalVaultIndex {
                 }
             }
         }
+    }
+
+    /// Count live indexed notes matching optional structured frontmatter and point-in-time `as_of` filters.
+    ///
+    /// Fails closed if any mount is unavailable or if any filter is invalid.
+    pub fn count_matching_notes(&self, filters: SearchFilters<'_>) -> Result<u64, TunnelErrorPayload> {
+        if let Err(reason) = self.check_mount_live() {
+            return Err(TunnelErrorPayload::new("mount_unavailable", reason));
+        }
+        let strict_as_of = filters.strict_as_of || (filters.as_of.is_some() && self.as_of_no_mtime_fallback);
+        let as_of_cutoff = validate_search_filters(&filters, self.as_of_no_mtime_fallback)?;
+        let count = self
+            .live_notes_in_order()
+            .filter(|(_, note)| {
+                matches_metadata_and_as_of(
+                    note,
+                    filters.frontmatter,
+                    as_of_cutoff,
+                    filters.as_of_field,
+                    strict_as_of,
+                )
+            })
+            .count() as u64;
+        Ok(count)
     }
 
     fn verify_note_source_freshness(&self, note: &IndexedNote) -> Result<(), String> {
@@ -6006,7 +6039,12 @@ pub struct VaultMountStatus {
 pub struct VaultStatusSnapshot {
     pub status: String,
     pub status_message: Option<String>,
+    /// Primary (first) canonical vault root path, preserved for backwards compatibility.
     pub vault_root: String,
+    /// Ordered list of all active canonical vault root paths (1 entry in single-root mode, N in multi-mount mode).
+    pub vault_roots: Vec<String>,
+    /// Number of active vault mounts (`vault_roots.len()`).
+    pub mount_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<VaultMountStatus>,
     pub vault_revision: i64,
@@ -6632,6 +6670,11 @@ impl SharedVaultIndex {
     pub fn mcp_status(&self) -> VaultStatusSnapshot {
         let guard = self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.mcp_status()
+    }
+
+    pub fn count_matching_notes(&self, filters: SearchFilters<'_>) -> Result<u64, TunnelErrorPayload> {
+        let guard = self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.count_matching_notes(filters)
     }
 
     pub fn mcp_search(

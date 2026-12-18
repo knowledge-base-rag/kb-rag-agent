@@ -1,3 +1,4 @@
+pub mod cli_query;
 pub mod client;
 pub mod codex_oauth;
 pub mod config;

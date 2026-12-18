@@ -24,7 +24,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWrite
 use tracing::{debug, warn};
 
 use crate::client::AGENT_VERSION;
-use crate::local_index::{OwnedSearchFilters, SearchFilters, SharedVaultIndex, VaultSearchOutput};
+use crate::local_index::{OwnedSearchFilters, SearchFilters, SharedVaultIndex, VaultSearchOutput, VaultStatusSnapshot};
 use crate::query::{
     matches_as_of_filter_with_strict, matches_frontmatter_filter, parse_as_of_cutoff_with_strict,
     validate_frontmatter_filter,
@@ -997,32 +997,7 @@ impl McpServer {
 
         let snap = self.index.mcp_status();
         let watcher_active = self.watcher_active.load(Ordering::Relaxed);
-        let mut payload = json!({
-            "status": snap.status,
-            "status_message": snap.status_message,
-            "vault_root": snap.vault_root,
-            "vault_revision": snap.vault_revision,
-            "indexed_note_count": snap.indexed_note_count,
-            "indexed_attachment_count": snap.indexed_attachment_count,
-            "total_indexed_file_count": snap.total_indexed_file_count,
-            "excluded_secret_file_count": snap.excluded_secret_file_count,
-            "staging_file_count": snap.staging_file_count,
-            "tag_count": snap.tag_count,
-            "link_count": snap.link_count,
-            "watcher_active": watcher_active,
-            "agent_version": AGENT_VERSION,
-            "zero_retention": true
-        });
-        if !snap.mounts.is_empty()
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert("mounts".to_owned(), json!(snap.mounts));
-        }
-        if !snap.extraction_warnings.is_empty()
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert("extraction_warnings".to_owned(), json!(snap.extraction_warnings));
-        }
+        let payload = vault_status_json_payload(&snap, watcher_active);
         tool_json_result(&payload)
     }
 }
@@ -1528,11 +1503,52 @@ fn parse_optional_tag_arg(args: &Map<String, Value>) -> Result<Option<&str>, Str
     Ok(Some(cleaned))
 }
 
-fn vault_search_json_result(result: &VaultSearchOutput, filters_active: bool) -> Value {
+/// Build the canonical JSON payload for both MCP `vault_status` and CLI `kb-rag-agent status --json`.
+#[must_use]
+pub fn vault_status_json_payload(snap: &VaultStatusSnapshot, watcher_active: bool) -> Value {
+    let mut payload = json!({
+        "status": snap.status,
+        "status_message": snap.status_message,
+        "vault_root": snap.vault_root,
+        "vault_roots": snap.vault_roots,
+        "mount_count": snap.mount_count,
+        "vault_revision": snap.vault_revision,
+        "indexed_note_count": snap.indexed_note_count,
+        "indexed_attachment_count": snap.indexed_attachment_count,
+        "total_indexed_file_count": snap.total_indexed_file_count,
+        "excluded_secret_file_count": snap.excluded_secret_file_count,
+        "staging_file_count": snap.staging_file_count,
+        "tag_count": snap.tag_count,
+        "link_count": snap.link_count,
+        "watcher_active": watcher_active,
+        "agent_version": AGENT_VERSION,
+        "zero_retention": true
+    });
+    if !snap.mounts.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("mounts".to_owned(), json!(snap.mounts));
+    }
+    if !snap.extraction_warnings.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("extraction_warnings".to_owned(), json!(snap.extraction_warnings));
+    }
+    payload
+}
+
+/// Build the canonical JSON payload for both MCP `vault_search` and CLI `kb-rag-agent search --json`.
+#[must_use]
+pub fn vault_search_json_payload(result: &VaultSearchOutput, filters_active: bool) -> Value {
     let mut value = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
     if filters_active && let Some(obj) = value.as_object_mut() {
         obj.insert(SEARCH_FILTERS_APPLIED_METADATA_KEY.to_owned(), json!(true));
     }
+    value
+}
+
+fn vault_search_json_result(result: &VaultSearchOutput, filters_active: bool) -> Value {
+    let value = vault_search_json_payload(result, filters_active);
     tool_json_result(&value)
 }
 
