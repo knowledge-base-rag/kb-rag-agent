@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use unicode_normalization::UnicodeNormalization;
 
+use crate::parser::{ExtractedLink, LinkKind};
+
 /// Resolve an Obsidian wikilink target against active vault paths using
 /// shortest-path-first resolution (matching exact relative path, with `.md`,
 /// path suffix, or basename case-insensitively).
@@ -39,7 +41,9 @@ impl LinkResolver {
             let base = lower.rsplit('/').next().unwrap_or(&lower).to_owned();
             basename_lower.entry(base.clone()).or_default().push(path.clone());
 
-            if let Some(stem) = base.strip_suffix(".md") {
+            if let Some(stem) = strip_md_extension(&base)
+                && !stem.is_empty()
+            {
                 stem_lower.entry(stem.to_owned()).or_default().push(path.clone());
             }
 
@@ -138,6 +142,89 @@ impl LinkResolver {
 
         None
     }
+
+    /// Resolve an already-normalized relative Markdown path by exact vault path only
+    /// (exact case first, then case-insensitive), without basename or suffix fallbacks.
+    pub fn resolve_exact(&self, raw_target: &str) -> Option<&str> {
+        let cleaned = normalize_target(raw_target);
+        if cleaned.is_empty() {
+            return None;
+        }
+        if let Some(found) = self.exact_case.get(&cleaned) {
+            return Some(found.as_str());
+        }
+        let lower = cleaned.to_lowercase();
+        self.exact_lower
+            .get(&lower)
+            .and_then(|candidates| candidates.first())
+            .map(String::as_str)
+    }
+
+    /// Resolve a Pandoc citation key (e.g. `smith2024` or `sources/smith2024`) to a matching
+    /// Markdown note (`.md` / `.markdown`) stem when present in the vault.
+    pub fn resolve_note_stem(&self, key: &str) -> Option<&str> {
+        let cleaned = normalize_target(key);
+        if cleaned.is_empty() {
+            return None;
+        }
+
+        if cleaned.contains('/') {
+            let candidates_exact = if strip_md_extension(&cleaned).is_some() {
+                vec![cleaned.clone()]
+            } else {
+                vec![format!("{cleaned}.md"), format!("{cleaned}.markdown")]
+            };
+            for candidate in &candidates_exact {
+                if let Some(found) = self.exact_case.get(candidate)
+                    && strip_md_extension(found).is_some()
+                {
+                    return Some(found.as_str());
+                }
+            }
+            let lower_variants: Vec<String> = candidates_exact.iter().map(|s| s.to_lowercase()).collect();
+            for lv in &lower_variants {
+                if let Some(candidates) = self.exact_lower.get(lv)
+                    && let Some(best) = candidates.iter().find(|p| strip_md_extension(p).is_some())
+                {
+                    return Some(best.as_str());
+                }
+            }
+            let suffixes: Vec<String> = lower_variants.iter().map(|s| format!("/{s}")).collect();
+            let mut matches: Vec<&str> = self
+                .all_paths
+                .iter()
+                .filter_map(|(path_lower, orig)| {
+                    if strip_md_extension(orig).is_some()
+                        && suffixes.iter().any(|suf| path_lower.ends_with(suf.as_str()))
+                    {
+                        Some(orig.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !matches.is_empty() {
+                matches.sort_by(|a, b| shortest_path_cmp(a, b));
+                return matches.first().copied();
+            }
+            return None;
+        }
+
+        let lower = cleaned.to_lowercase();
+        if let Some(candidates) = self.stem_lower.get(&lower) {
+            return pick_best_candidate(candidates, &cleaned, true);
+        }
+        None
+    }
+
+    /// Resolve an [`ExtractedLink`] according to its [`LinkKind`].
+    pub fn resolve_link(&self, link: &ExtractedLink) -> Option<&str> {
+        match link.kind {
+            LinkKind::Wikilink | LinkKind::Embed => self.resolve(&link.raw_target),
+            LinkKind::Markdown => self.resolve_exact(&link.raw_target),
+            LinkKind::PandocCitation => self.resolve_note_stem(&link.raw_target),
+        }
+    }
 }
 
 fn normalize_path(path: &str) -> String {
@@ -164,6 +251,17 @@ fn has_md_extension(s: &str) -> bool {
     bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md")
 }
 
+fn strip_md_extension(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".md") {
+        return Some(&s[..s.len() - 3]);
+    }
+    if bytes.len() >= 9 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b".markdown") {
+        return Some(&s[..s.len() - 9]);
+    }
+    None
+}
+
 fn sort_shortest_first(paths: &mut [String]) {
     paths.sort_by(|a, b| shortest_path_cmp(a, b));
 }
@@ -185,9 +283,7 @@ fn pick_best_candidate<'a>(candidates: &'a [String], target: &str, strip_md: boo
     if let Some(exact) = candidates.iter().find(|path| {
         let base = path.rsplit('/').next().unwrap_or(path.as_str());
         let cmp = if strip_md {
-            base.strip_suffix(".md")
-                .or_else(|| base.strip_suffix(".MD"))
-                .unwrap_or(base)
+            strip_md_extension(base).unwrap_or(base)
         } else {
             base
         };

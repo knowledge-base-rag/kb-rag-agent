@@ -471,4 +471,202 @@ Body text with [[RealTarget]].
         assert_eq!(parsed.links.len(), 1);
         assert_eq!(parsed.links[0].raw_target, "RealTarget");
     }
+
+    #[test]
+    fn extracts_standard_markdown_relative_links_anchors_percent_encoding_and_skips_external_urls() {
+        let raw = "\
+# Research Overview
+
+See [Sibling](sibling.md), [Dot Relative](./local_guide.md#setup),
+[Parent](../architecture.md#Core%20Design),
+[Cross Folder](../../research/thesis.md?raw=1#valuation),
+[Root Relative](/README.md),
+[Encoded CJK](./%E6%9E%B6%E6%9E%84%20%E8%AE%BE%E8%AE%A1.md#%E6%A6%82%E8%BF%B0),
+[With `code` text](./config.markdown),
+[Ref Style][ref-guide],
+and Obsidian [[WikiTarget#Sec|Wiki Alias]].
+
+Skip external and non-markdown links:
+- [HTTPS](https://example.com/guide.md#top)
+- [HTTP](http://example.com/page.md)
+- [Mail](mailto:alice@example.com)
+- [Obsidian URI](obsidian://open?vault=kb&file=note.md)
+- [Protocol Relative](//cdn.example.com/doc.md)
+- [Same File Anchor](#research-overview)
+- [PDF Attachment](./report.pdf)
+- [Image](![alt](./diagram.png))
+- [Path Traversal Escape](../../../outside.md)
+- [Encoded Escape](%2e%2e/%2e%2e/%2e%2e/outside.md)
+- [Empty Stem](./.md)
+- [Collapse Escape](./foo.md/..)
+
+```markdown
+[Fenced Link](./fenced.md)
+```
+Inline `[Inline Code](./inline.md)` and <code>[Html Code](./html_code.md)</code> and <!-- [Comment](./comment.md) -->.
+
+[ref-guide]: ../guides/onboarding.md#day-1
+";
+
+        let parsed = parse_markdown("docs/sub/overview.md", raw);
+        let actual: Vec<(&str, Option<&str>, Option<&str>, LinkKind)> = parsed
+            .links
+            .iter()
+            .map(|l| (l.raw_target.as_str(), l.anchor.as_deref(), l.alias.as_deref(), l.kind))
+            .collect();
+
+        assert_eq!(
+            actual,
+            vec![
+                ("docs/sub/sibling.md", None, Some("Sibling"), LinkKind::Markdown),
+                (
+                    "docs/sub/local_guide.md",
+                    Some("setup"),
+                    Some("Dot Relative"),
+                    LinkKind::Markdown
+                ),
+                (
+                    "docs/architecture.md",
+                    Some("Core Design"),
+                    Some("Parent"),
+                    LinkKind::Markdown
+                ),
+                (
+                    "research/thesis.md",
+                    Some("valuation"),
+                    Some("Cross Folder"),
+                    LinkKind::Markdown
+                ),
+                ("README.md", None, Some("Root Relative"), LinkKind::Markdown),
+                (
+                    "docs/sub/架构 设计.md",
+                    Some("概述"),
+                    Some("Encoded CJK"),
+                    LinkKind::Markdown
+                ),
+                (
+                    "docs/sub/config.markdown",
+                    None,
+                    Some("With code text"),
+                    LinkKind::Markdown
+                ),
+                (
+                    "docs/guides/onboarding.md",
+                    Some("day-1"),
+                    Some("Ref Style"),
+                    LinkKind::Markdown
+                ),
+                ("WikiTarget", Some("Sec"), Some("Wiki Alias"), LinkKind::Wikilink),
+            ]
+        );
+        // Line numbers reflect exact 1-indexed positions.
+        assert_eq!(parsed.links[0].line_no, 3);
+        assert_eq!(parsed.links[2].line_no, 4);
+        assert_eq!(parsed.links[8].line_no, 10);
+        // Anchors in Markdown links must never leak into inline tags.
+        assert!(parsed.tags.is_empty(), "unexpected tags: {:?}", parsed.tags);
+    }
+
+    #[test]
+    fn extracts_pandoc_citations_and_excludes_code_html_emails_and_markdown_links() {
+        let raw = "\
+---
+title: Citation Note
+notes: \"[@frontmatter_fake]\"
+---
+# Thesis
+
+Single [@smith2024] and suppress-author [-@jones2023].
+With prefix and locator [see @buffett_2023_letter, pp. 12-14].
+Multi-cite [@alpha; -@beta, ch. 2; cf. @gamma.2025: sec. 3].
+Curly brace [@{sources/yt-abc123}] and CJK [@论文2024].
+Mixed line: [@first_cite] then [[WikiMiddle]] then [Rel](./rel.md) then [@last_cite].
+
+Must ignore:
+- Bare email alice@example.com and bracketed [contact alice.bob@company.org]
+- Hyphenated email [first-last@example.com] and [foo-@example.com] and [@user@example.com]
+- Markdown link with @ label [@smith2024](./smith2024.md) and image ![@img](./pic.png)
+- Reference link [@ref_cite][r] and ref def below
+- Wikilink with @ [[@wiki_at]] and [[Target|[@alias_fake]]]
+- Escaped \\[@escaped_bracket] and [\\@escaped_at]
+- Inline code `[@inline_code]` and <code>[@html_code]</code> and <!-- [@comment_code] -->
+
+```markdown
+[@fenced_code; @another_fenced]
+```
+
+<div>
+[@html_block_fake]
+</div>
+
+[r]: https://example.com/ref
+[@ref_def_key]: https://example.com/def
+";
+
+        let parsed = parse_markdown("research/thesis.md", raw);
+        let actual: Vec<(&str, LinkKind)> = parsed.links.iter().map(|l| (l.raw_target.as_str(), l.kind)).collect();
+
+        assert_eq!(
+            actual,
+            vec![
+                ("smith2024", LinkKind::PandocCitation),
+                ("jones2023", LinkKind::PandocCitation),
+                ("buffett_2023_letter", LinkKind::PandocCitation),
+                ("alpha", LinkKind::PandocCitation),
+                ("beta", LinkKind::PandocCitation),
+                ("gamma.2025", LinkKind::PandocCitation),
+                ("sources/yt-abc123", LinkKind::PandocCitation),
+                ("论文2024", LinkKind::PandocCitation),
+                ("first_cite", LinkKind::PandocCitation),
+                ("WikiMiddle", LinkKind::Wikilink),
+                ("research/rel.md", LinkKind::Markdown),
+                ("last_cite", LinkKind::PandocCitation),
+                ("research/smith2024.md", LinkKind::Markdown),
+                ("@wiki_at", LinkKind::Wikilink),
+                ("Target", LinkKind::Wikilink),
+            ]
+        );
+        // Exact 1-indexed lines after 4-line frontmatter.
+        assert_eq!(parsed.links[0].line_no, 7);
+        assert_eq!(parsed.links[1].line_no, 7);
+        assert_eq!(parsed.links[3].line_no, 9);
+        assert_eq!(parsed.links[5].line_no, 9);
+    }
+
+    #[test]
+    fn resolves_markdown_exact_paths_and_pandoc_note_stems_across_named_mounts() {
+        let paths = vec![
+            "docs/index.md".to_owned(),
+            "docs/deep/secret.md".to_owned(),
+            "research/thesis.md".to_owned(),
+            "research/sources/smith2024.md".to_owned(),
+            "research/sources/smith2024.pdf".to_owned(),
+            "research/sources/essay.markdown".to_owned(),
+        ];
+        let resolver = LinkResolver::new(&paths);
+
+        // Multi-mount relative Markdown link from `docs/index.md` to `../research/thesis.md`
+        let parsed = parse_markdown(
+            "docs/index.md",
+            "See [Thesis](../research/thesis.md#dcf), [Escape](../secret.md), and [@smith2024; @essay; @missing_bib].",
+        );
+        assert_eq!(parsed.links.len(), 5);
+        assert_eq!(parsed.links[0].raw_target, "research/thesis.md");
+        assert_eq!(resolver.resolve_link(&parsed.links[0]), Some("research/thesis.md"));
+
+        // Escaped `../secret.md` lands at virtual root `"secret.md"` and must NOT match `docs/deep/secret.md` via basename.
+        assert_eq!(parsed.links[1].raw_target, "secret.md");
+        assert_eq!(resolver.resolve_link(&parsed.links[1]), None);
+
+        // Pandoc citations match `.md` and `.markdown` note stems (never `.pdf`), and missing keys return None.
+        assert_eq!(
+            resolver.resolve_link(&parsed.links[2]),
+            Some("research/sources/smith2024.md")
+        );
+        assert_eq!(
+            resolver.resolve_link(&parsed.links[3]),
+            Some("research/sources/essay.markdown")
+        );
+        assert_eq!(resolver.resolve_link(&parsed.links[4]), None);
+    }
 }

@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
 use kb_vault::{
-    LinkResolver, frontmatter_end_line, normalize_line_endings, normalize_t2s, parse_markdown, resolve_wikilink,
-    strip_cjk_question_boilerplate, token_matches_line, tokenize_bilingual, tokenize_bilingual_with_dups,
-    tokenize_line_set,
+    LinkKind, LinkResolver, frontmatter_end_line, normalize_line_endings, normalize_t2s, parse_markdown,
+    resolve_wikilink, strip_cjk_question_boilerplate, token_matches_line, tokenize_bilingual,
+    tokenize_bilingual_with_dups, tokenize_line_set,
 };
 use proptest::prelude::*;
 
@@ -25,6 +25,7 @@ fn markdown_line_strategy() -> impl Strategy<Value = String> {
             txt
         )),
         "[a-zA-Z0-9_\\u{4e00}-\\u{4e30}]{1,12}".prop_map(|t| format!("See [[{t}]] and ![[{t}.png]] #{t}/sub")),
+        "[a-zA-Z0-9_\\-]{1,12}".prop_map(|t| format!("See [{t}](./{t}.md#sec) and [@{t}; -@other_{t}]")),
     ]
 }
 
@@ -170,7 +171,7 @@ proptest! {
             );
         }
 
-        // Every extracted wikilink/embed stays strictly within 1..=line_count and after frontmatter.
+        // Every extracted link stays strictly within 1..=line_count and after frontmatter.
         for link in &parsed.links {
             prop_assert!(link.line_no >= 1);
             prop_assert!(link.line_no <= parsed.line_count);
@@ -180,6 +181,18 @@ proptest! {
                 link,
                 parsed.frontmatter_end_line
             );
+            if link.kind == LinkKind::Markdown {
+                prop_assert!(
+                    !link.raw_target.starts_with('/'),
+                    "markdown link target must be normalized without leading slash: {:?}",
+                    link
+                );
+                prop_assert!(
+                    !link.raw_target.split('/').any(|seg| seg == ".." || seg == "."),
+                    "markdown link target must not retain relative segments: {:?}",
+                    link
+                );
+            }
         }
     }
 
@@ -387,6 +400,12 @@ proptest! {
             }
             let resolved_one_shot = resolve_wikilink(target, &paths);
             prop_assert_eq!(resolved_one_shot.as_deref(), resolved);
+            if let Some(exact) = resolver.resolve_exact(target) {
+                prop_assert!(paths.iter().any(|p| p == exact));
+            }
+            if let Some(stem_hit) = resolver.resolve_note_stem(target) {
+                prop_assert!(paths.iter().any(|p| p == stem_hit));
+            }
         }
     }
 }

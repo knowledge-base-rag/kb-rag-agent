@@ -19,9 +19,9 @@ use kb_sync::tunnel::{
     TunnelToolResult, VaultTreeResult, stable_file_id,
 };
 use kb_vault::{
-    ExtractedLink, GrepFileRef, GrepOptions, HeadingSpan, LinkResolver, ParsedNote, VaultMapEntry, build_vault_map,
-    grep_text_refs, parse_markdown, strip_cjk_question_boilerplate, token_matches_line, tokenize_bilingual_with_dups,
-    tokenize_line_set,
+    ExtractedLink, GrepFileRef, GrepOptions, HeadingSpan, LinkKind, LinkResolver, ParsedNote, VaultMapEntry,
+    build_vault_map, grep_text_refs, parse_markdown, strip_cjk_question_boilerplate, token_matches_line,
+    tokenize_bilingual_with_dups, tokenize_line_set,
 };
 pub use kb_vault::{normalize_t2s, tokenize_bilingual};
 use serde::Serialize;
@@ -1815,37 +1815,68 @@ impl LocalVaultIndex {
         src: &IndexedNote,
         link: &ExtractedLink,
         link_id: i64,
-    ) -> Arc<ResolvedLink> {
-        let resolved_target = if mounts.len() > 1 {
-            let cleaned = link
-                .raw_target
+    ) -> Option<Arc<ResolvedLink>> {
+        let targets_other_mount = |raw_target: &str| {
+            let cleaned = raw_target
                 .split('#')
                 .next()
-                .unwrap_or(&link.raw_target)
+                .unwrap_or(raw_target)
                 .trim()
                 .replace('\\', "/");
             let trimmed = cleaned.trim_start_matches("./").trim_start_matches('/');
-            let targets_other_mount = trimmed.split_once('/').is_some_and(|(first, _)| {
+            trimmed.split_once('/').is_some_and(|(first, _)| {
                 mounts
                     .iter()
                     .enumerate()
                     .any(|(idx, m)| idx != src.mount_idx && m.name.eq_ignore_ascii_case(first))
-            });
+            })
+        };
 
-            if targets_other_mount {
-                global_resolver.resolve(&link.raw_target).or_else(|| {
-                    mount_resolvers
-                        .get(src.mount_idx)
-                        .and_then(|r| r.resolve(&link.raw_target))
-                })
-            } else {
-                mount_resolvers
-                    .get(src.mount_idx)
-                    .and_then(|r| r.resolve(&link.raw_target))
-                    .or_else(|| global_resolver.resolve(&link.raw_target))
+        let resolved_target = match link.kind {
+            LinkKind::Markdown => {
+                // Relative Markdown links are already resolved against the source note's
+                // virtual path (including any named mount prefix), so require an exact path
+                // match to prevent escaped or missing links from falsely resolving via basename.
+                global_resolver.resolve_exact(&link.raw_target)
             }
-        } else {
-            global_resolver.resolve(&link.raw_target)
+            LinkKind::PandocCitation => {
+                let candidate = if mounts.len() > 1 {
+                    if targets_other_mount(&link.raw_target) {
+                        global_resolver.resolve_note_stem(&link.raw_target).or_else(|| {
+                            mount_resolvers
+                                .get(src.mount_idx)
+                                .and_then(|r| r.resolve_note_stem(&link.raw_target))
+                        })
+                    } else {
+                        mount_resolvers
+                            .get(src.mount_idx)
+                            .and_then(|r| r.resolve_note_stem(&link.raw_target))
+                            .or_else(|| global_resolver.resolve_note_stem(&link.raw_target))
+                    }
+                } else {
+                    global_resolver.resolve_note_stem(&link.raw_target)
+                };
+                // Citations resolve only to Markdown notes, never attachments.
+                candidate.filter(|dst| matches!(path_to_ref.get(*dst), Some(FileRef::Note(_))))
+            }
+            LinkKind::Wikilink | LinkKind::Embed => {
+                if mounts.len() > 1 {
+                    if targets_other_mount(&link.raw_target) {
+                        global_resolver.resolve(&link.raw_target).or_else(|| {
+                            mount_resolvers
+                                .get(src.mount_idx)
+                                .and_then(|r| r.resolve(&link.raw_target))
+                        })
+                    } else {
+                        mount_resolvers
+                            .get(src.mount_idx)
+                            .and_then(|r| r.resolve(&link.raw_target))
+                            .or_else(|| global_resolver.resolve(&link.raw_target))
+                    }
+                } else {
+                    global_resolver.resolve(&link.raw_target)
+                }
+            }
         };
         let (dst_path, dst_file_id, dst_title) = match resolved_target {
             Some(dst) => match path_to_ref.get(dst) {
@@ -1862,7 +1893,13 @@ impl LocalVaultIndex {
             None => (None, None, None),
         };
 
-        Arc::new(ResolvedLink {
+        // Optional Pandoc citations that do not match any note in the vault are external
+        // bibliography references, not dangling vault links.
+        if link.kind == LinkKind::PandocCitation && dst_path.is_none() {
+            return None;
+        }
+
+        Some(Arc::new(ResolvedLink {
             id: link_id,
             src_path: src.rel_path.clone(),
             src_file_id: src.file_id,
@@ -1874,7 +1911,7 @@ impl LocalVaultIndex {
             anchor: link.anchor.clone(),
             alias: link.alias.clone(),
             line_no: link.line_no as u32,
-        })
+        }))
     }
 
     fn rebuild_all_links(&mut self) {
@@ -1927,7 +1964,7 @@ impl LocalVaultIndex {
             let mut note_outlinks = Vec::with_capacity(src.extracted_links.len());
 
             for link in &src.extracted_links {
-                let resolved = Self::resolve_single_link(
+                let Some(resolved) = Self::resolve_single_link(
                     &self.mounts,
                     &self.link_resolver,
                     &self.mount_link_resolvers,
@@ -1937,7 +1974,9 @@ impl LocalVaultIndex {
                     src,
                     link,
                     self.next_link_seq,
-                );
+                ) else {
+                    continue;
+                };
                 self.next_link_seq += 1;
                 self.total_links += 1;
 
@@ -1954,7 +1993,9 @@ impl LocalVaultIndex {
                 note_outlinks.push(resolved);
             }
 
-            self.outlinks_by_path.insert(src_path, note_outlinks);
+            if !note_outlinks.is_empty() {
+                self.outlinks_by_path.insert(src_path, note_outlinks);
+            }
         }
     }
 
@@ -2016,12 +2057,12 @@ impl LocalVaultIndex {
         }
 
         let src = self.notes[note_slot].as_ref().expect("occupied note slot");
-        let new_out_deg = src.extracted_links.len();
+        let mut new_out_deg = 0usize;
         let mut targets_to_sort: HashSet<String> = HashSet::new();
-        if new_out_deg > 0 {
-            let mut new_outlinks = Vec::with_capacity(new_out_deg);
+        if !src.extracted_links.is_empty() {
+            let mut new_outlinks = Vec::with_capacity(src.extracted_links.len());
             for link in &src.extracted_links {
-                let resolved = Self::resolve_single_link(
+                let Some(resolved) = Self::resolve_single_link(
                     &self.mounts,
                     &self.link_resolver,
                     &self.mount_link_resolvers,
@@ -2031,7 +2072,9 @@ impl LocalVaultIndex {
                     src,
                     link,
                     self.next_link_seq,
-                );
+                ) else {
+                    continue;
+                };
                 self.next_link_seq += 1;
                 self.total_links += 1;
 
@@ -2050,8 +2093,11 @@ impl LocalVaultIndex {
                 }
                 new_outlinks.push(resolved);
             }
-            self.outgoing_counts.insert(src_path.clone(), new_out_deg);
-            self.outlinks_by_path.insert(src_path, new_outlinks);
+            new_out_deg = new_outlinks.len();
+            if new_out_deg > 0 {
+                self.outgoing_counts.insert(src_path.clone(), new_out_deg);
+                self.outlinks_by_path.insert(src_path, new_outlinks);
+            }
         }
 
         // Preserve deterministic `(src_path ASC, line_no ASC, id ASC)` backlink order matching cold load.
@@ -10452,6 +10498,280 @@ Actual visible finding on line 5.
             }
             other => panic!("expected ToolResult, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_obsidian_standard_markdown_and_pandoc_citations_activate_hipporag_ppr_and_outlinks() {
+        let base = std::env::temp_dir().join(format!("kb-rag-std-md-ppr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("docs")).unwrap();
+        std::fs::create_dir_all(base.join("research")).unwrap();
+        std::fs::create_dir_all(base.join("sources/youtube")).unwrap();
+
+        // Zero Obsidian `[[wikilinks]]` anywhere in this repo — purely standard Markdown links + Pandoc citations.
+        std::fs::write(
+            base.join("docs/overview.md"),
+            "# Semiconductor Thesis\n\
+             Unique anchor query token: WAFER_SYNTHESIS_901.\n\
+             See [Valuation Model](../research/valuation.md#dcf-assumptions) and primary sources [@smith2024; @unmatched_bib_key].\n\
+             External ref [SEC](https://www.sec.gov/edgar.md) and email [contact analyst@firm.com].\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("research/valuation.md"),
+            "# Valuation Analysis\n\
+             Discounted cash flow bridge linking to [Capex Schedule](./capex_schedule.md) and [Overview](../docs/overview.md).\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("research/capex_schedule.md"),
+            "# Capex Schedule\n\
+             2-hop downstream fab spending breakdown.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("sources/youtube/smith2024.md"),
+            "# Smith 2024 Keynote\n\
+             Transcript summary referencing [Key Takeaways](../../research/key_takeaways.md#summary).\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("research/key_takeaways.md"),
+            "# Key Takeaways\n\
+             2-hop insights reachable via Pandoc citation -> relative Markdown link.\n",
+        )
+        .unwrap();
+        // Backlink-connected Markdown bridge (not shown in forward `outlinks:`, so surfaced via `SearchNotes` PPR).
+        std::fs::write(
+            base.join("research/peer_review.md"),
+            "# Peer Review\n\
+             Critiques [Thesis Overview](../docs/overview.md) and cites [Appendix](./peer_appendix.md).\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("research/peer_appendix.md"),
+            "# Peer Appendix\n\
+             2-hop note behind backlink bridge.\n",
+        )
+        .unwrap();
+
+        let mut index = LocalVaultIndex::load(&base, false).expect("load standard markdown repo");
+
+        // 1. vault_status counts resolved Markdown + Pandoc links without flagging external BibTeX keys as dangling.
+        let status = index.mcp_status();
+        assert_eq!(status.link_count, 7, "expected 7 resolved non-wikilink edges");
+        assert_eq!(
+            index.dangling_links, 0,
+            "unmatched Pandoc citation keys must not be counted as dangling links"
+        );
+
+        // 2. MCP search activates HippoRAG PPR (`related_via_wikilinks`) across both 1-hop and 2-hop notes.
+        let mcp_res = index
+            .mcp_search("WAFER_SYNTHESIS_901", None, None, Some(5))
+            .expect("mcp_search on standard markdown repo");
+        assert_eq!(mcp_res.hits.len(), 1);
+        assert_eq!(mcp_res.hits[0].file_path, "docs/overview.md");
+        assert_eq!(
+            mcp_res.hits[0].outlinks,
+            vec![
+                "research/valuation.md -> research/capex_schedule.md".to_owned(),
+                "sources/youtube/smith2024.md -> research/key_takeaways.md".to_owned(),
+            ],
+            "expected expanded Markdown + Pandoc outlink chains: {:?}",
+            mcp_res.hits[0].outlinks
+        );
+        let related_paths: Vec<&str> = mcp_res
+            .related_via_wikilinks
+            .iter()
+            .map(|r| r.file_path.as_str())
+            .collect();
+        for expected in [
+            "research/valuation.md",
+            "sources/youtube/smith2024.md",
+            "research/peer_review.md",
+            "research/capex_schedule.md",
+            "research/key_takeaways.md",
+        ] {
+            assert!(
+                related_paths.contains(&expected),
+                "expected HippoRAG PPR hit `{expected}`, got: {related_paths:?}"
+            );
+        }
+
+        // 3. Tunnel SearchNotes surfaces forward chains in `outlinks:` and backlink-bridge notes in `ppr_related`.
+        match index.execute(&TunnelRequest::SearchNotes {
+            query: "WAFER_SYNTHESIS_901".to_owned(),
+            prefix: None,
+            tag: None,
+            frontmatter: Vec::new(),
+            as_of: None,
+            as_of_field: None,
+            limit: Some(5),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                assert!(
+                    res.text_for_llm
+                        .contains("outlinks: [research/valuation.md -> research/capex_schedule.md, sources/youtube/smith2024.md -> research/key_takeaways.md]"),
+                    "expected expanded Markdown + Pandoc outlinks hint in SearchNotes:\n{}",
+                    res.text_for_llm
+                );
+                let ppr = res.metadata["ppr_related"].as_array().expect("ppr_related array");
+                let ppr_paths: Vec<&str> = ppr.iter().filter_map(|v| v["rel_path"].as_str()).collect();
+                assert!(
+                    ppr_paths.contains(&"research/peer_review.md"),
+                    "expected backlink-bridge Markdown PPR hit: {ppr_paths:?}"
+                );
+                assert!(
+                    ppr_paths.contains(&"research/peer_appendix.md"),
+                    "expected 2-hop backlink-bridge Markdown PPR hit: {ppr_paths:?}"
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        match index.execute(&TunnelRequest::ReadNote {
+            rel_path: "docs/overview.md".to_owned(),
+            heading: None,
+            start_line: Some(1),
+            end_line: Some(20),
+            max_lines: 100,
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ReadNote(note) => {
+                assert!(note.outlinks.iter().any(|o| {
+                    o.resolved_path.as_deref() == Some("research/valuation.md")
+                        && o.anchor.as_deref() == Some("dcf-assumptions")
+                }));
+                assert!(note.outlinks.iter().any(|o| {
+                    o.resolved_path.as_deref() == Some("sources/youtube/smith2024.md") && o.anchor.is_none()
+                }));
+            }
+            other => panic!("expected ReadNote, got {other:?}"),
+        }
+
+        // 4. In-place edit removing Pandoc citation and Markdown link cleanly updates counts & backlinks.
+        std::fs::write(
+            base.join("docs/overview.md"),
+            "# Semiconductor Thesis\nWAFER_SYNTHESIS_901.\nOnly external [@unmatched_bib_key].\n",
+        )
+        .unwrap();
+        assert!(index.reload().expect("reload after edit"));
+        assert_eq!(index.mcp_status().link_count, 5);
+        assert_eq!(index.dangling_links, 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_mount_resolves_relative_markdown_cross_links_and_pandoc_citations_safely() {
+        let base = std::env::temp_dir().join(format!("kb-rag-multimount-md-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let docs_dir = base.join("docs_repo");
+        let research_dir = base.join("research_repo");
+        std::fs::create_dir_all(docs_dir.join("deep")).unwrap();
+        std::fs::create_dir_all(research_dir.join("sources")).unwrap();
+
+        std::fs::write(
+            docs_dir.join("index.md"),
+            "# Docs Index\n\
+             QUANTUMFOOBAR777.\n\
+             Same mount [Guide](./guide.md#intro).\n\
+             Cross mount [Thesis](../research/thesis.md#model).\n\
+             Escaped mount [Orphan](../secret.md) and [TooFar](../../outside.md).\n\
+             Citations: [@shared_stem; @unique_source; @external_only].\n",
+        )
+        .unwrap();
+        std::fs::write(docs_dir.join("guide.md"), "# Guide\nSame-mount guide.\n").unwrap();
+        std::fs::write(
+            docs_dir.join("shared_stem.md"),
+            "# Docs Shared Stem\nPrefer same-mount stem.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            docs_dir.join("deep/secret.md"),
+            "# Nested Secret\nMust NOT be matched by escaped `../secret.md`.\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            research_dir.join("thesis.md"),
+            "# Research Thesis\nBack to [Docs](../docs/guide.md) and source [Video](./sources/unique_source.md).\n",
+        )
+        .unwrap();
+        std::fs::write(
+            research_dir.join("shared_stem.md"),
+            "# Research Shared Stem\nOther mount stem.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            research_dir.join("sources/unique_source.md"),
+            "# Unique Source\nCross-mount Pandoc citation target.\n",
+        )
+        .unwrap();
+
+        let mounts = vec![
+            VaultMount {
+                name: "docs".to_owned(),
+                path: docs_dir.clone(),
+            },
+            VaultMount {
+                name: "research".to_owned(),
+                path: research_dir.clone(),
+            },
+        ];
+
+        let index = LocalVaultIndex::load_mounts(&mounts, false).expect("load multi-mount standard markdown vaults");
+
+        match index.execute(&TunnelRequest::GetLinks {
+            rel_path: "docs/index.md".to_owned(),
+            direction: "outlinks".to_owned(),
+            scope: TunnelScope::default(),
+        }) {
+            TunnelPayload::ToolResult(res) => {
+                let out: Vec<&str> = res.metadata["outlinks"]
+                    .as_array()
+                    .expect("outlinks array")
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    out,
+                    vec![
+                        "docs/guide.md",
+                        "research/thesis.md",
+                        "docs/shared_stem.md",
+                        "research/sources/unique_source.md",
+                    ],
+                    "expected same-mount relative, cross-mount ../, same-mount citation preference, and cross-mount citation fallback; got {out:?}"
+                );
+                assert!(
+                    !out.contains(&"docs/deep/secret.md"),
+                    "escaped `../secret.md` must never resolve to nested `docs/deep/secret.md`"
+                );
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        // Cross-mount HippoRAG PPR activates from `docs/index.md` into `research/` notes.
+        let mcp_res = index
+            .mcp_search("QUANTUMFOOBAR777", None, None, Some(5))
+            .expect("multi-mount mcp_search");
+        let related_paths: Vec<&str> = mcp_res
+            .related_via_wikilinks
+            .iter()
+            .map(|r| r.file_path.as_str())
+            .collect();
+        assert!(
+            related_paths.contains(&"research/thesis.md"),
+            "expected cross-mount PPR hit research/thesis.md, got: {related_paths:?}"
+        );
+        assert!(
+            related_paths.contains(&"research/sources/unique_source.md"),
+            "expected cross-mount citation PPR hit research/sources/unique_source.md, got: {related_paths:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
