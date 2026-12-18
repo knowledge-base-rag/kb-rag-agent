@@ -17,13 +17,13 @@ See [THREAT_MODEL.md](THREAT_MODEL.md) for an honest breakdown of what stays on 
 
 ### Verifiable Benchmark Proof ([`kb-eval-bench`](https://github.com/knowledge-base-rag/kb-eval-bench))
 
-Evaluated end-to-end as a black box on the open-source, deterministic-first [`knowledge-base-rag/kb-eval-bench`](https://github.com/knowledge-base-rag/kb-eval-bench) suite (`personal_kb_v1`, `deepseek-chat`, `temp = 0.0`; full live reproduction `~$0.86` across 536 queries, or `$0` via `cargo run -p kb-eval-bench -- --offline-demo`):
+Evaluated end-to-end as a black box on the open-source, deterministic-first [`knowledge-base-rag/kb-eval-bench`](https://github.com/knowledge-base-rag/kb-eval-bench) suite (`personal_kb_v1`, `deepseek-chat`, `temp = 0.0`; full live reproduction `~$0.83` across 536 queries, or `$0` via `cargo run -p kb-eval-bench -- --offline-demo`):
 
 | Metric | KB-RAG (`kb-rag-agent`) | Static Chunking Baselines (`bm25-fixed` / `hybrid-open`) |
 | --- | --- | --- |
-| **Verified Answer Rate** | **95.7%** (95% CI `[90.0, 100.0]`) | `85.7%` / `88.6%` |
-| **Retrieval Recall** | **100%** (`99.0%` on-disk quote align) | `84.6%` / `94.2%` |
-| **Live Vault Mutation (200–400 ms post-edit)** | **8/8 fresh answers (`0` stale leaks)** *(7/8 strict pass incl. fail-closed corrupted PDF abstention)* | `0/8` (`7` stale-fact leaks each) |
+| **Verified Answer Rate** | **97.1%** (95% CI `[92.9, 100.0]`) | `85.7%` / `88.6%` |
+| **Retrieval Recall** | **100%** (`100.0%` on-disk quote align) | `84.6%` / `94.2%` |
+| **Live Vault Mutation (200–400 ms post-edit)** | **8/8 fresh answers (`0` stale index reads)** *(7/8 strict pass incl. DOCX table & fail-closed corrupted PDF; `mut-03` verifier substring FP)* | `0/8` (`7` stale-fact leaks each) |
 | **Persisted Server Customer Bytes** | **0 B** *(zero-retention live tunnel)* | `137.3 KiB` / `552.8 KiB` (`215.4 MiB` at 6.5k notes) |
 
 See [`kb-eval-bench/RESULTS.md`](https://github.com/knowledge-base-rag/kb-eval-bench/blob/main/RESULTS.md) for full tables, `pass^3` reliability, the 6,557-note scale test, raw traces, and known failure modes.
