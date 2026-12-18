@@ -15,18 +15,18 @@ Zero-retention local Markdown, Obsidian, and PDF/DOCX tunnel agent and **standal
 
 See [THREAT_MODEL.md](THREAT_MODEL.md) for an honest breakdown of what stays on your machine vs. what traverses TLS when connected to a control plane, [SECURITY.md](SECURITY.md) for vulnerability reporting, and [CHANGELOG.md](CHANGELOG.md) for full `v0.11.0` release notes.
 
-### Verifiable Benchmark Proof ([`kb-eval-bench`](https://github.com/knowledge-base-rag/kb-eval-bench))
+### Verifiable Benchmark Proof ([`kb-eval-bench v0.2.0`](https://github.com/knowledge-base-rag/kb-eval-bench))
 
-Evaluated end-to-end as a black box on the open-source, deterministic-first [`knowledge-base-rag/kb-eval-bench`](https://github.com/knowledge-base-rag/kb-eval-bench) suite (`personal_kb_v1`, `deepseek-chat`, `temp = 0.0`; full live reproduction `~$0.83` across 536 queries, or `$0` via `cargo run -p kb-eval-bench -- --offline-demo`):
+Evaluated end-to-end as a black box on the open-source, deterministic-first [`knowledge-base-rag/kb-eval-bench`](https://github.com/knowledge-base-rag/kb-eval-bench) suite (`deepseek-chat`, `temp = 0.0`, `$0` on-disk quote/mutation verifiers, `$0` local `intfloat/multilingual-e5-small` embeddings; reproduce `scale_kb_v2` for `~$0.98`, `personal_kb_v1` for `~$0.83`, or verify locally for `$0` via `cargo run -p kb-eval-bench -- --offline-demo`):
 
-| Metric | KB-RAG (`kb-rag-agent`) | Static Chunking Baselines (`bm25-fixed` / `hybrid-open`) |
-| --- | --- | --- |
-| **Verified Answer Rate** | **97.1%** (95% CI `[92.9, 100.0]`) | `85.7%` / `88.6%` |
-| **Retrieval Recall** | **100%** (`100.0%` on-disk quote align) | `84.6%` / `94.2%` |
-| **Live Vault Mutation (200–400 ms post-edit)** | **8/8 fresh answers (`0` stale index reads)** *(7/8 strict pass incl. DOCX table & fail-closed corrupted PDF; `mut-03` verifier substring FP)* | `0/8` (`7` stale-fact leaks each) |
-| **Persisted Server Customer Bytes** | **0 B** *(zero-retention live tunnel)* | `137.3 KiB` / `552.8 KiB` (`215.4 MiB` at 6.5k notes) |
+| System | Small Vault (`83` notes, `~16K` tok) Verified | Large Vault (`1,240` notes, `585K` tok) Verified (95% CI) | Large Quote Align / `pass^3` | Cost / Verified (Small → Large) | Live Mutation (Large, 6 cases) | Persisted Server Bytes (Large) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `long-context` *(full vault)* | **97.1%** | **0% on 128K** *(`4.46×` 128K overflow)* | N/A | `$0.00154` → `$0.0412` cached / `$0.1581` uncached *(1M probe)* | Cache busted on edit | **0 B** *(ships `1.91 MiB` / call)* |
+| `long-context-128k` *(recency-capped `94.5K` tok)* | N/A *(fits full)* | **41.7%** `[27.1, 56.2]` | 86.1% / 25.0% | N/A → `$0.01651` | Truncated to newest 16.3% | **0 B** *(ships `344 KiB` / call)* |
+| `bm25-fixed` / `hybrid-open` *(static chunks)* | `85.7%` / `88.6%` | `89.6%` / `85.4%` | `97.2%` / `94.4%` (`91.7%` `pass^3`) | `$0.00076` / `$0.00069` → `$0.00066` / `$0.00078` | `0/6` (`5` stale leaks each) | `6.63 MiB` / `14.85 MiB` *(`215.4 MiB` at 6.5k notes)* |
+| **KB-RAG (`kb-rag-agent`)** | **97.1%** `[92.9, 100.0]` | **97.9%** `[93.8, 100.0]` *(`p = 0.0005` vs `128k`, `p = 0.0185` vs `hybrid`, `p = 0.0615` vs `bm25`)* | **100.0%** / **100.0%** | `$0.00373` → `$0.00517` *(`3.2×` cheaper than `128k`)* | **6/6 strict** *(0 stale leaks)* | **0 B** *(zero-retention live tunnel)* |
 
-See [`kb-eval-bench/RESULTS.md`](https://github.com/knowledge-base-rag/kb-eval-bench/blob/main/RESULTS.md) for full tables, `pass^3` reliability, the 6,557-note scale test, raw traces, and known failure modes.
+See [`kb-eval-bench/RESULTS.md`](https://github.com/knowledge-base-rag/kb-eval-bench/blob/main/RESULTS.md) for full Small-vs-Large crossover tables, per-axis breakdowns (`+50.0 pp` on indirect/cross-lingual `nolima_indirect`, `100.0%` on 2023–2026 superseded policy chains), the `6,557`-note scale test, secondary cross-family Rubric #3 claim entailment, raw traces, and known failure modes.
 
 ---
 
