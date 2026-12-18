@@ -82,7 +82,7 @@ The local stdio server exposes five verified read-only MCP tools and writes all 
 | `vault_list` | List indexed notes and folders with optional `path_prefix` (or `prefix`), `tag`, `frontmatter`, `as_of`, `as_of_field`, and `strict_as_of` filtering. |
 | `vault_grep` | Run exact literal or bounded Rust regex grep across indexed notes with optional `path_prefix`, `tag`, `frontmatter`, `as_of`, `as_of_field`, and `strict_as_of` filtering. |
 | `vault_read_verified` | Read a bounded line range from an allowed note and return verbatim numbered lines, a deterministic `[E#]` locator (`path:start-end`), and SHA-256 + BLAKE3 snippet hashes. Enforces secret-file exclusion, `_staging/` exclusion, `--exclude-glob`, and symlink containment. |
-| `vault_status` | Return lightweight zero-content metadata (roots/mounts, per-mount and aggregate note counts, attachment count, revision, excluded secret-file count, staging-file count, and watcher state), with optional `frontmatter`/`as_of` filtered note count. |
+| `vault_status` | Return lightweight zero-content metadata (roots/mounts, per-mount and aggregate note counts, attachment count, revision, excluded secret-file count, staging-file count, and watcher state), with optional `refresh: true` to rescan mounts on demand. |
 
 #### Repository-Mounted Knowledge Bases & Runtime Exclusions
 

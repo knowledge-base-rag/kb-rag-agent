@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Preserved atomic identifiers (e.g., error codes, tickers, SKUs, dotted/hyphenated IDs) during tokenization, boosted exact literal matches (with comment-safe scanning), and calibrated BM25 length normalization for mixed-length note corpora.
   - Added repeatable `--exclude-glob <GLOB>` on `kb-rag-agent mcp` to exclude vault-relative paths across indexing, reloads, `vault_search`, `vault_list`, `vault_grep`, and `vault_read_verified` without writing `.kb-rag-ignore` inside the vault.
 - **One-shot `search` & `status` CLI subcommands and multi-mount `vault_status` clarity (`#26`):**
-  - Added `kb-rag-agent search` and `kb-rag-agent status` (with `--json`, `--frontmatter`, `--as-of`, `--as-of-field`, `--as-of-no-mtime-fallback`, `--path-prefix`, `--tag`, and `--limit`) for scriptable local vault inspection without running an MCP server or tunnel.
+  - Added `kb-rag-agent search` (with `--path-prefix`, `--tag`, `--limit`, `--frontmatter`, `--as-of`, `--as-of-field`, `--as-of-no-mtime-fallback`, and `--json`) and `kb-rag-agent status` (with `--frontmatter`, `--as-of`, `--as-of-field`, `--as-of-no-mtime-fallback`, and `--json`) for scriptable local vault inspection without running an MCP server or tunnel.
   - Clarified multi-mount reporting in `vault_status` and added release-tag vs. `Cargo.toml`/`Cargo.lock` version verification in `.github/workflows/release.yml`.
 
 ### Changed
