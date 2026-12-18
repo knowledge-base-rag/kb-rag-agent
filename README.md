@@ -195,11 +195,11 @@ E5-family models (such as `intfloat/multilingual-e5-small`) automatically receiv
 
 #### Zero-Ollama Built-In On-Device Embeddings (Opt-In `--features local-embed`)
 
-To run dense multilingual semantic search completely in-process with **pure Rust (`candle`) and zero Ollama / zero C++ or ONNX DLLs**, build with the opt-in `local-embed` Cargo feature (kept OFF by default so release binaries stay lean):
+To run dense multilingual semantic search completely in-process with **pure Rust (`candle`) and zero Ollama / zero C++ or ONNX DLLs**, build or install with the opt-in `local-embed` Cargo feature (kept OFF by default in prebuilt GitHub Release archives so default binaries stay lean):
 
 ```bash
-# Build or install with the opt-in pure-Rust candle backend
-cargo build --release -p kb-agent --features local-embed
+# Build from source (or install with `cargo install kb-agent --features local-embed`)
+cargo build --release --locked -p kb-agent --bin kb-rag-agent --features local-embed
 
 # Download & SHA-256-verify intfloat/multilingual-e5-small into ~/.cache/kb-rag-agent/models/
 # and enable it in config.json (or pass --download-only for standalone MCP mode)
@@ -209,9 +209,10 @@ kb-rag-agent enable-semantic
 kb-rag-agent mcp --local-embed --vault /Users/you/Documents/ObsidianVault
 ```
 
-- **100% offline reuse after initial download:** Model weights (`config.json`, `tokenizer.json`, `model.safetensors`) are SHA-256-verified, written atomically to `~/.cache/kb-rag-agent/models/<org>/<repo>/` (overrideable via `KB_RAG_AGENT_MODELS_CACHE_DIR` / `KB_RAG_AGENT_HF_ENDPOINT`), and reused offline with zero network calls.
-- **Automatic idle RAM unloading:** Loaded model weights are dropped from RAM after `300s` of inactivity by default (`--idle-unload-secs` / `KB_RAG_AGENT_EMBEDDINGS_IDLE_UNLOAD_SECS`, set `0` to keep resident) and reloaded transparently on the next query.
+- **100% offline reuse after initial download:** Model weights (`config.json`, `tokenizer.json`, `model.safetensors`, `465.1 MiB` total for `intfloat/multilingual-e5-small`) are SHA-256-verified, written atomically to `~/.cache/kb-rag-agent/models/<org>/<repo>/` (overrideable via `KB_RAG_AGENT_MODELS_CACHE_DIR` / `KB_RAG_AGENT_HF_ENDPOINT`), and reused offline with zero network calls.
+- **Bounded RAM & automatic idle unloading:** Safe-Rust streaming safetensors loading (zero `unsafe` mmap, zero duplicate full-file buffer) plus length-bucketed micro-batching keeps real-weights `intfloat/multilingual-e5-small` indexing under `~884 MiB` peak RSS (`~637 MiB` steady-state physical footprint while loaded) and drops loaded weights automatically after `300s` of inactivity (`--idle-unload-secs` / `KB_RAG_AGENT_EMBEDDINGS_IDLE_UNLOAD_SECS`, set `0` to keep resident), reclaiming physical footprint back to `~38 MiB` while keeping the quantized `i8` vector index live and transparently reloading offline on the next query.
 - **Same privacy guarantees:** Vectors are quantized to scalar `i8` and cached strictly on your machine (`0600` file permissions) with **zero note text persisted** and **0 bytes of vault text or embeddings ever leaving your device**.
+- **Release packaging decision (`v0.12.0`):** Prebuilt GitHub Releases and GHCR Docker images continue shipping the lean default binary (`20.09 MiB` stripped / `8.40 MiB` `.gz`, vs. `23.40 MiB` / `9.51 MiB` `.gz` and ~2.4× longer clean release compile time with `--features local-embed`), while CI enforces `cargo clippy` + `cargo test` with `--features local-embed` on every commit. Users who want zero-Ollama in-process embeddings opt in via `cargo install kb-agent --features local-embed` (or `cargo build --release --locked -p kb-agent --bin kb-rag-agent --features local-embed`), while users running Ollama/LM Studio/vLLM can enable hybrid semantic search directly with the default prebuilt binary.
 
 ### Opt-In Local Vault Adaptation (`kb-rag-agent adaptation`)
 
