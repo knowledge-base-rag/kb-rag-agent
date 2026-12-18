@@ -445,8 +445,7 @@ enum ServiceCommands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -465,7 +464,30 @@ async fn main() -> Result<()> {
         None => default_config_path()?,
     };
 
-    match cli.command {
+    // Windows defaults to a 1 MiB main-thread stack, which unoptimized debug builds of the
+    // multi-subcommand async dispatch future can overflow before polling even simple subcommands.
+    // Run the Tokio runtime on an 8 MiB stack thread (matching Unix defaults) so debug and release
+    // binaries behave consistently across Windows, macOS, and Linux.
+    match std::thread::Builder::new()
+        .name("kb-rag-agent-main".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("failed to initialize Tokio runtime")?;
+            rt.block_on(run_command(cli.command, config_path))
+        })
+        .context("failed to spawn main agent thread")?
+        .join()
+    {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn run_command(command: Commands, config_path: PathBuf) -> Result<()> {
+    match command {
         Commands::Setup {
             server,
             ask_server,
