@@ -1837,7 +1837,20 @@ impl LocalVaultIndex {
                 // Relative Markdown links are already resolved against the source note's
                 // virtual path (including any named mount prefix), so require an exact path
                 // match to prevent escaped or missing links from falsely resolving via basename.
-                global_resolver.resolve_exact(&link.raw_target)
+                // Root-relative links preserve a leading `/` so named-mount vaults can resolve
+                // both virtual-root paths (`/other_mount/doc.md`) and mount-root paths (`/README.md`).
+                if let Some(root_rel) = link.raw_target.strip_prefix('/') {
+                    global_resolver.resolve_exact(root_rel).or_else(|| {
+                        let mount_name = mounts.get(src.mount_idx).map(|m| m.name.as_str()).unwrap_or("");
+                        if mount_name.is_empty() {
+                            None
+                        } else {
+                            global_resolver.resolve_exact(&format!("{mount_name}/{root_rel}"))
+                        }
+                    })
+                } else {
+                    global_resolver.resolve_exact(&link.raw_target)
+                }
             }
             LinkKind::PandocCitation => {
                 let candidate = if mounts.len() > 1 {
@@ -10678,12 +10691,13 @@ Actual visible finding on line 5.
             docs_dir.join("index.md"),
             "# Docs Index\n\
              QUANTUMFOOBAR777.\n\
-             Same mount [Guide](./guide.md#intro).\n\
+             Same mount [Guide](./guide.md#intro) and mount-root [MountRoot](/README.md).\n\
              Cross mount [Thesis](../research/thesis.md#model).\n\
              Escaped mount [Orphan](../secret.md) and [TooFar](../../outside.md).\n\
              Citations: [@shared_stem; @unique_source; @external_only].\n",
         )
         .unwrap();
+        std::fs::write(docs_dir.join("README.md"), "# Docs README\nMount root file.\n").unwrap();
         std::fs::write(docs_dir.join("guide.md"), "# Guide\nSame-mount guide.\n").unwrap();
         std::fs::write(
             docs_dir.join("shared_stem.md"),
@@ -10741,11 +10755,12 @@ Actual visible finding on line 5.
                     out,
                     vec![
                         "docs/guide.md",
+                        "docs/README.md",
                         "research/thesis.md",
                         "docs/shared_stem.md",
                         "research/sources/unique_source.md",
                     ],
-                    "expected same-mount relative, cross-mount ../, same-mount citation preference, and cross-mount citation fallback; got {out:?}"
+                    "expected same-mount relative, mount-root `/README.md`, cross-mount ../, same-mount citation preference, and cross-mount citation fallback; got {out:?}"
                 );
                 assert!(
                     !out.contains(&"docs/deep/secret.md"),

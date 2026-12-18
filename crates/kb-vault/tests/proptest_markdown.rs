@@ -182,14 +182,17 @@ proptest! {
                 parsed.frontmatter_end_line
             );
             if link.kind == LinkKind::Markdown {
+                let normalized_body = link.raw_target.strip_prefix('/').unwrap_or(&link.raw_target);
                 prop_assert!(
-                    !link.raw_target.starts_with('/'),
-                    "markdown link target must be normalized without leading slash: {:?}",
+                    !normalized_body.is_empty(),
+                    "markdown link target must not be empty: {:?}",
                     link
                 );
                 prop_assert!(
-                    !link.raw_target.split('/').any(|seg| seg == ".." || seg == "."),
-                    "markdown link target must not retain relative segments: {:?}",
+                    !normalized_body
+                        .split('/')
+                        .any(|seg| seg.is_empty() || seg == ".." || seg == "."),
+                    "markdown link target must not retain empty or relative segments: {:?}",
                     link
                 );
             }

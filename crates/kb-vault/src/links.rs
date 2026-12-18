@@ -145,8 +145,9 @@ impl LinkResolver {
 
     /// Resolve an already-normalized relative Markdown path by exact vault path only
     /// (exact case first, then case-insensitive), without basename or suffix fallbacks.
+    /// Preserves literal `#` characters in decoded filenames (anchors are stripped during parsing).
     pub fn resolve_exact(&self, raw_target: &str) -> Option<&str> {
-        let cleaned = normalize_target(raw_target);
+        let cleaned = normalize_path(raw_target);
         if cleaned.is_empty() {
             return None;
         }
@@ -210,9 +211,13 @@ impl LinkResolver {
             return None;
         }
 
-        let lower = cleaned.to_lowercase();
+        let stem = strip_md_extension(&cleaned).unwrap_or(&cleaned);
+        if stem.is_empty() {
+            return None;
+        }
+        let lower = stem.to_lowercase();
         if let Some(candidates) = self.stem_lower.get(&lower) {
-            return pick_best_candidate(candidates, &cleaned, true);
+            return pick_best_candidate(candidates, stem, true);
         }
         None
     }
@@ -228,12 +233,12 @@ impl LinkResolver {
 }
 
 fn normalize_path(path: &str) -> String {
-    path.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .nfc()
-        .collect()
+    let mut s = path.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_owned();
+    }
+    let s = s.trim_start_matches('/');
+    s.nfc().collect()
 }
 
 fn normalize_target(raw_target: &str) -> String {

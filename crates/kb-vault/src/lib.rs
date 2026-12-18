@@ -537,7 +537,7 @@ Inline `[Inline Code](./inline.md)` and <code>[Html Code](./html_code.md)</code>
                     Some("Cross Folder"),
                     LinkKind::Markdown
                 ),
-                ("README.md", None, Some("Root Relative"), LinkKind::Markdown),
+                ("/README.md", None, Some("Root Relative"), LinkKind::Markdown),
                 (
                     "docs/sub/架构 设计.md",
                     Some("概述"),
@@ -580,6 +580,8 @@ Single [@smith2024] and suppress-author [-@jones2023].
 With prefix and locator [see @buffett_2023_letter, pp. 12-14].
 Multi-cite [@alpha; -@beta, ch. 2; cf. @gamma.2025: sec. 3].
 Curly brace [@{sources/yt-abc123}] and CJK [@论文2024].
+Prose punctuation: Per [@colon_cite]: revenue doubled![@bang_cite]
+- [@list_colon_cite]: list item citation followed by colon.
 Mixed line: [@first_cite] then [[WikiMiddle]] then [Rel](./rel.md) then [@last_cite].
 
 Must ignore:
@@ -617,6 +619,9 @@ Must ignore:
                 ("gamma.2025", LinkKind::PandocCitation),
                 ("sources/yt-abc123", LinkKind::PandocCitation),
                 ("论文2024", LinkKind::PandocCitation),
+                ("colon_cite", LinkKind::PandocCitation),
+                ("bang_cite", LinkKind::PandocCitation),
+                ("list_colon_cite", LinkKind::PandocCitation),
                 ("first_cite", LinkKind::PandocCitation),
                 ("WikiMiddle", LinkKind::Wikilink),
                 ("research/rel.md", LinkKind::Markdown),
@@ -637,6 +642,7 @@ Must ignore:
     fn resolves_markdown_exact_paths_and_pandoc_note_stems_across_named_mounts() {
         let paths = vec![
             "docs/index.md".to_owned(),
+            "docs/issue#42.md".to_owned(),
             "docs/deep/secret.md".to_owned(),
             "research/thesis.md".to_owned(),
             "research/sources/smith2024.md".to_owned(),
@@ -645,28 +651,42 @@ Must ignore:
         ];
         let resolver = LinkResolver::new(&paths);
 
-        // Multi-mount relative Markdown link from `docs/index.md` to `../research/thesis.md`
+        // Multi-mount relative Markdown link from `docs/index.md` to `../research/thesis.md`,
+        // percent-encoded `#` filename (`%23`), and bare Pandoc citations with `.md`/`.markdown` extensions.
         let parsed = parse_markdown(
             "docs/index.md",
-            "See [Thesis](../research/thesis.md#dcf), [Escape](../secret.md), and [@smith2024; @essay; @missing_bib].",
+            "See [Thesis](../research/thesis.md#dcf), [Issue](./issue%2342.md#summary), [Escape](../secret.md), and [@smith2024; @smith2024.md; @essay; @{essay.markdown}; @missing_bib].",
         );
-        assert_eq!(parsed.links.len(), 5);
+        assert_eq!(parsed.links.len(), 8);
         assert_eq!(parsed.links[0].raw_target, "research/thesis.md");
         assert_eq!(resolver.resolve_link(&parsed.links[0]), Some("research/thesis.md"));
 
-        // Escaped `../secret.md` lands at virtual root `"secret.md"` and must NOT match `docs/deep/secret.md` via basename.
-        assert_eq!(parsed.links[1].raw_target, "secret.md");
-        assert_eq!(resolver.resolve_link(&parsed.links[1]), None);
+        // Filename with literal `#` (encoded as `%23`) must resolve intact with `#summary` stripped as anchor.
+        assert_eq!(parsed.links[1].raw_target, "docs/issue#42.md");
+        assert_eq!(parsed.links[1].anchor.as_deref(), Some("summary"));
+        assert_eq!(resolver.resolve_link(&parsed.links[1]), Some("docs/issue#42.md"));
 
-        // Pandoc citations match `.md` and `.markdown` note stems (never `.pdf`), and missing keys return None.
+        // Escaped `../secret.md` lands at virtual root `"secret.md"` and must NOT match `docs/deep/secret.md` via basename.
+        assert_eq!(parsed.links[2].raw_target, "secret.md");
+        assert_eq!(resolver.resolve_link(&parsed.links[2]), None);
+
+        // Pandoc citations match `.md` and `.markdown` note stems (with or without explicit extension, never `.pdf`).
         assert_eq!(
-            resolver.resolve_link(&parsed.links[2]),
+            resolver.resolve_link(&parsed.links[3]),
             Some("research/sources/smith2024.md")
         );
         assert_eq!(
-            resolver.resolve_link(&parsed.links[3]),
+            resolver.resolve_link(&parsed.links[4]),
+            Some("research/sources/smith2024.md")
+        );
+        assert_eq!(
+            resolver.resolve_link(&parsed.links[5]),
             Some("research/sources/essay.markdown")
         );
-        assert_eq!(resolver.resolve_link(&parsed.links[4]), None);
+        assert_eq!(
+            resolver.resolve_link(&parsed.links[6]),
+            Some("research/sources/essay.markdown")
+        );
+        assert_eq!(resolver.resolve_link(&parsed.links[7]), None);
     }
 }

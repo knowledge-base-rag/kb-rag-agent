@@ -871,6 +871,8 @@ fn has_markdown_file_extension(filename: &str) -> bool {
 
 /// Safely resolves a relative or root-relative Markdown `.md`/`.markdown` path against
 /// `source_rel_path` (which carries any named mount prefix in multi-mount vaults).
+/// Preserves a leading `/` for root-relative links (`[text](/README.md)`) so named-mount
+/// resolvers can distinguish mount-root links from `../` paths that climb above a mount.
 /// Returns `None` if the target is not a Markdown file or escapes above the vault root.
 fn resolve_relative_markdown_path(source_rel_path: &str, href_path: &str) -> Option<String> {
     let href_norm = href_path.trim().replace('\\', "/");
@@ -878,8 +880,9 @@ fn resolve_relative_markdown_path(source_rel_path: &str, href_path: &str) -> Opt
         return None;
     }
 
+    let is_root_relative = href_norm.starts_with('/');
     let mut stack: Vec<String> = Vec::new();
-    if !href_norm.starts_with('/') {
+    if !is_root_relative {
         let src_norm = source_rel_path.trim().replace('\\', "/");
         let src_trimmed = src_norm.trim_start_matches("./").trim_start_matches('/');
         if let Some((parent, _)) = src_trimmed.rsplit_once('/') {
@@ -913,7 +916,11 @@ fn resolve_relative_markdown_path(source_rel_path: &str, href_path: &str) -> Opt
     }
 
     let joined: String = stack.join("/").nfc().collect();
-    Some(joined)
+    if is_root_relative {
+        Some(format!("/{joined}"))
+    } else {
+        Some(joined)
+    }
 }
 
 const MAX_PANDOC_BRACKET_BYTES: usize = 512;
@@ -939,11 +946,10 @@ fn extract_pandoc_citations(
             continue;
         }
 
-        // Skip escaped `\[`, wikilink/double `[[`, and image `![` prefixes.
-        if is_escaped(bytes, i)
-            || (i > 0 && matches!(bytes[i - 1], b'[' | b'!'))
-            || (i + 1 < len && bytes[i + 1] == b'[')
-        {
+        // Skip escaped `\[` and wikilink/double `[[` prefixes.
+        // Actual Markdown images `![alt](url)` / `![alt][ref]` are already covered by
+        // `non_citation_ranges` and the `(`/`[` lookahead below, so prose like `doubled![@key]` works.
+        if is_escaped(bytes, i) || (i > 0 && bytes[i - 1] == b'[') || (i + 1 < len && bytes[i + 1] == b'[') {
             i += 1;
             continue;
         }
@@ -991,11 +997,13 @@ fn extract_pandoc_citations(
         };
 
         // Exclude Markdown inline links `[...](url)`, reference links `[...][ref]`,
-        // and reference definitions `[...]: url`.
-        if bytes
-            .get(end_bracket + 1)
-            .is_some_and(|&b| matches!(b, b'(' | b'[' | b':'))
-        {
+        // and CommonMark reference definitions (`[label]: url` starting at line start with 0-3 spaces).
+        let is_md_link_or_ref_def = match bytes.get(end_bracket + 1) {
+            Some(b'(' | b'[') => true,
+            Some(b':') => is_commonmark_ref_def_start(bytes, i),
+            _ => false,
+        };
+        if is_md_link_or_ref_def {
             i = end_bracket + 1;
             continue;
         }
@@ -1103,6 +1111,25 @@ fn parse_pandoc_bracket(
 
         k = key_end;
     }
+}
+
+fn is_commonmark_ref_def_start(bytes: &[u8], open_bracket_pos: usize) -> bool {
+    let mut p = open_bracket_pos;
+    let mut leading_spaces = 0usize;
+    while p > 0 {
+        match bytes[p - 1] {
+            b'\n' => return true,
+            b' ' => {
+                leading_spaces += 1;
+                if leading_spaces > 3 {
+                    return false;
+                }
+                p -= 1;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn is_valid_citation_at_boundary(text: &str, inner_start: usize, at_pos: usize) -> bool {
