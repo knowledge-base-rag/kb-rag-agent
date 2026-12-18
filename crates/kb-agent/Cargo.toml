@@ -15,10 +15,21 @@ description = "Zero-retention local Markdown/Obsidian tunnel agent and standalon
 name = "kb-rag-agent"
 path = "src/main.rs"
 
+[features]
+default = []
+local-embed = [
+    "dep:candle-core",
+    "dep:candle-nn",
+    "dep:safetensors",
+    "dep:tokenizers",
+]
+
 [dependencies]
 anyhow = "1"
 base64 = "0.23"
 blake3 = "1"
+candle-core = { version = "0.11", optional = true }
+candle-nn = { version = "0.11", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
@@ -32,10 +43,12 @@ pdf_oxide = { version = "0.3.78", default-features = false }
 quick-xml = "0.42"
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "stream"] }
+safetensors = { version = "0.8", optional = true }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"], optional = true }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

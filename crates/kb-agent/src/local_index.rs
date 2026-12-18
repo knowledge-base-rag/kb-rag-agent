@@ -11148,6 +11148,7 @@ Actual visible finding on line 5.
                 api_key: String::new(),
                 min_cosine: None,
                 prefix_mode: None,
+                idle_unload_secs: None,
             })
             .expect("build e5 http provider"),
         );
@@ -11197,6 +11198,7 @@ Actual visible finding on line 5.
                 api_key: String::new(),
                 min_cosine: None,
                 prefix_mode: Some(EmbeddingPrefixMode::None),
+                idle_unload_secs: None,
             })
             .expect("build unprefixed same-model provider"),
         );

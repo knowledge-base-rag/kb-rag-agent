@@ -5,6 +5,7 @@ pub mod config;
 pub mod embeddings;
 pub mod ingest;
 pub mod llm_relay;
+pub mod local_embed;
 pub mod local_index;
 pub mod mcp;
 pub mod query;

@@ -17,6 +17,7 @@ targets = [
 yanked = "deny"
 unmaintained = "all"
 ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is a compile-time proc-macro crate pulled in transitively by gemm/pulp (candle-core) and tokenizers under optional --features local-embed; archived/unmaintained notice (no vulnerability, zero runtime code)" },
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is pulled in transitively by serde_yaml in kb-vault; unmaintained notice (no vulnerability), tracked for future serde-saphyr migration" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser is pulled in transitively by pdf_oxide; unmaintained notice (no vulnerability), awaiting upstream pdf_oxide migration to skrifa" },
     { id = "RUSTSEC-2026-0543", reason = "chrono is used in kb-agent/kb-sync and transitively by pdf_oxide; unmaintained notice (no vulnerability), tracked for future jiff/time migration" },

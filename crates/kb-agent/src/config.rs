@@ -496,6 +496,15 @@ pub fn validate_agent_llm_api_key(raw: &str, provider: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
+/// Canonical provider ID for the built-in pure-Rust `candle` on-device embedding provider.
+pub const LOCAL_EMBED_PROVIDER_ID: &str = "local";
+/// Default multilingual model ID for the built-in pure-Rust `candle` on-device embedding provider.
+pub const DEFAULT_LOCAL_EMBED_MODEL: &str = "intfloat/multilingual-e5-small";
+/// Default inactivity timeout (seconds) before unloading built-in on-device embedding weights from RAM.
+pub const DEFAULT_LOCAL_EMBED_IDLE_UNLOAD_SECS: u64 = 300;
+/// Upper bound on configurable idle unload timeout (24 hours).
+pub const MAX_LOCAL_EMBED_IDLE_UNLOAD_SECS: u64 = 86_400;
+
 /// Built-in embedding provider preset metadata for `kb-rag-agent configure-embeddings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmbeddingProviderPreset {
@@ -507,6 +516,13 @@ pub struct EmbeddingProviderPreset {
 }
 
 pub const EMBEDDING_PROVIDER_PRESETS: &[EmbeddingProviderPreset] = &[
+    EmbeddingProviderPreset {
+        id: LOCAL_EMBED_PROVIDER_ID,
+        label: "Built-in On-Device (Candle, zero Ollama)",
+        default_base_url: "",
+        default_model: DEFAULT_LOCAL_EMBED_MODEL,
+        requires_api_key: false,
+    },
     EmbeddingProviderPreset {
         id: "ollama",
         label: "Ollama (Local)",
@@ -571,10 +587,111 @@ pub fn canonical_embedding_provider_id(provider: &str) -> String {
     let normalized = provider.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "" => "custom".to_owned(),
+        "local" | "local-embed" | "local_embed" | "candle" | "builtin" | "on-device" => {
+            LOCAL_EMBED_PROVIDER_ID.to_owned()
+        }
         "dashscope" | "dashscope-qwen" => "qwen".to_owned(),
         "lm-studio" => "lmstudio".to_owned(),
         other => other.to_owned(),
     }
+}
+
+/// Returns `true` when `provider` resolves to the built-in pure-Rust on-device (`candle`) provider.
+#[must_use]
+pub fn is_local_embed_provider(provider: &str) -> bool {
+    canonical_embedding_provider_id(provider) == LOCAL_EMBED_PROVIDER_ID
+}
+
+/// Expand short curated aliases for built-in on-device embedding models into canonical `org/repo` IDs.
+#[must_use]
+pub fn canonical_local_embed_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("multilingual-e5-small")
+        || trimmed.eq_ignore_ascii_case("e5-small")
+    {
+        return DEFAULT_LOCAL_EMBED_MODEL.to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case("multilingual-e5-base") || trimmed.eq_ignore_ascii_case("e5-base") {
+        return "intfloat/multilingual-e5-base".to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case("bge-small-en-v1.5") || trimmed.eq_ignore_ascii_case("bge-small-en") {
+        return "BAAI/bge-small-en-v1.5".to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case("bge-small-zh-v1.5") || trimmed.eq_ignore_ascii_case("bge-small-zh") {
+        return "BAAI/bge-small-zh-v1.5".to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn is_windows_reserved_segment(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validate a built-in on-device embedding model identifier (`org/repo`, e.g. `intfloat/multilingual-e5-small`).
+///
+/// Rejects path traversal (`..`), leading/trailing dots, control characters, URLs, and Windows
+/// reserved device names so the ID can safely map to `~/.cache/kb-rag-agent/models/<org>/<repo>/`.
+pub fn validate_local_embed_model_id(raw: &str) -> Result<String> {
+    let canonical = canonical_local_embed_model_id(raw);
+    if canonical.len() > 160 {
+        bail!("local embedding model ID exceeds 160 characters");
+    }
+    let Some((org, repo)) = canonical.split_once('/') else {
+        bail!(
+            "invalid local embedding model ID '{raw}': expected HuggingFace 'org/repo' format (e.g. '{DEFAULT_LOCAL_EMBED_MODEL}')"
+        );
+    };
+    if repo.contains('/') {
+        bail!(
+            "invalid local embedding model ID '{raw}': expected exactly one '/' separating org and repo (e.g. '{DEFAULT_LOCAL_EMBED_MODEL}')"
+        );
+    }
+    for (label, seg) in [("organization", org), ("repository", repo)] {
+        if seg.is_empty() || seg.len() > 96 {
+            bail!("invalid local embedding model {label} segment in '{raw}'");
+        }
+        if seg.starts_with('.') || seg.ends_with('.') || seg.contains("..") {
+            bail!("local embedding model {label} segment '{seg}' must not start/end with '.' or contain '..'");
+        }
+        if !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            bail!(
+                "local embedding model {label} segment '{seg}' contains unsupported characters (allowed: ASCII letters, digits, '-', '_', '.')"
+            );
+        }
+        if is_windows_reserved_segment(seg) {
+            bail!("local embedding model {label} segment '{seg}' uses a reserved filesystem device name");
+        }
+    }
+    Ok(canonical)
 }
 
 /// Look up a built-in embedding provider preset by case-insensitive ID or alias.
@@ -688,6 +805,7 @@ impl std::str::FromStr for EmbeddingPrefixMode {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentEmbeddingsConfig {
     pub provider: String,
+    #[serde(default)]
     pub base_url: String,
     pub model: String,
     #[serde(default)]
@@ -696,6 +814,10 @@ pub struct AgentEmbeddingsConfig {
     pub min_cosine: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_mode: Option<EmbeddingPrefixMode>,
+    /// Optional idle unload timeout in seconds for the built-in `local` (`candle`) provider.
+    /// Defaults to [`DEFAULT_LOCAL_EMBED_IDLE_UNLOAD_SECS`] (300s); `0` keeps weights loaded until exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_unload_secs: Option<u64>,
 }
 
 impl fmt::Debug for AgentEmbeddingsConfig {
@@ -707,6 +829,7 @@ impl fmt::Debug for AgentEmbeddingsConfig {
             .field("api_key", if self.api_key.is_empty() { &"" } else { &"[REDACTED]" })
             .field("min_cosine", &self.min_cosine)
             .field("prefix_mode", &self.prefix_mode)
+            .field("idle_unload_secs", &self.idle_unload_secs)
             .finish()
     }
 }
@@ -715,9 +838,6 @@ impl AgentEmbeddingsConfig {
     /// Normalize and validate this local embeddings configuration using the agent SSRF policy.
     pub fn normalized_and_validated(&self) -> Result<Self> {
         let provider = canonical_embedding_provider_id(&self.provider);
-        let base_url = validate_agent_llm_base_url(&self.base_url).context("invalid embeddings base URL")?;
-        let model = validate_agent_llm_model(&self.model).context("invalid embeddings model ID")?;
-        let api_key = validate_agent_embeddings_api_key(&self.api_key, &provider)?;
         let min_cosine = match self.min_cosine {
             Some(v) => {
                 if !v.is_finite() || !(0.0..=1.0).contains(&v) {
@@ -727,6 +847,39 @@ impl AgentEmbeddingsConfig {
             }
             None => None,
         };
+        if let Some(secs) = self.idle_unload_secs
+            && secs > MAX_LOCAL_EMBED_IDLE_UNLOAD_SECS
+        {
+            bail!(
+                "embeddings idle_unload_secs ({secs}) exceeds maximum allowed ({MAX_LOCAL_EMBED_IDLE_UNLOAD_SECS} seconds)"
+            );
+        }
+
+        if is_local_embed_provider(&provider) {
+            let trimmed_url = self.base_url.trim();
+            if !trimmed_url.is_empty() {
+                bail!(
+                    "embeddings base_url must be empty for built-in on-device provider '{LOCAL_EMBED_PROVIDER_ID}' (got '{trimmed_url}')"
+                );
+            }
+            if !self.api_key.trim().is_empty() {
+                bail!("embeddings api_key must be empty for built-in on-device provider '{LOCAL_EMBED_PROVIDER_ID}'");
+            }
+            let model = validate_local_embed_model_id(&self.model).context("invalid local embeddings model ID")?;
+            return Ok(Self {
+                provider,
+                base_url: String::new(),
+                model,
+                api_key: String::new(),
+                min_cosine,
+                prefix_mode: self.prefix_mode,
+                idle_unload_secs: self.idle_unload_secs,
+            });
+        }
+
+        let base_url = validate_agent_llm_base_url(&self.base_url).context("invalid embeddings base URL")?;
+        let model = validate_agent_llm_model(&self.model).context("invalid embeddings model ID")?;
+        let api_key = validate_agent_embeddings_api_key(&self.api_key, &provider)?;
         Ok(Self {
             provider,
             base_url,
@@ -734,6 +887,7 @@ impl AgentEmbeddingsConfig {
             api_key,
             min_cosine,
             prefix_mode: self.prefix_mode,
+            idle_unload_secs: self.idle_unload_secs,
         })
     }
 }
@@ -1224,6 +1378,41 @@ pub fn default_config_path_from_env(
         .join("config.json"))
 }
 
+fn default_named_cache_dir_from_env(
+    subdir: &str,
+    is_windows: bool,
+    xdg_cache_home: Option<OsString>,
+    local_app_data: Option<OsString>,
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+) -> Result<PathBuf> {
+    if let Some(xdg) = xdg_cache_home
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("kb-rag-agent").join(subdir));
+    }
+
+    if is_windows
+        && let Some(local_data) = local_app_data
+        && !local_data.is_empty()
+    {
+        return Ok(PathBuf::from(local_data)
+            .join("kb-rag-agent")
+            .join("cache")
+            .join(subdir));
+    }
+
+    let base_home = home
+        .filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
+        .context("could not determine cache home directory (XDG_CACHE_HOME/LOCALAPPDATA/HOME/USERPROFILE unset)")?;
+
+    Ok(PathBuf::from(base_home)
+        .join(".cache")
+        .join("kb-rag-agent")
+        .join(subdir))
+}
+
 /// Resolve the default local vector-only cache directory:
 /// - `$XDG_CACHE_HOME/kb-rag-agent/vectors` when `XDG_CACHE_HOME` is set and non-empty
 /// - `%LOCALAPPDATA%\kb-rag-agent\cache\vectors` on Windows when `LOCALAPPDATA` is set and non-empty
@@ -1246,31 +1435,32 @@ pub fn default_vector_cache_dir_from_env(
     home: Option<OsString>,
     userprofile: Option<OsString>,
 ) -> Result<PathBuf> {
-    if let Some(xdg) = xdg_cache_home
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("kb-rag-agent").join("vectors"));
-    }
+    default_named_cache_dir_from_env("vectors", is_windows, xdg_cache_home, local_app_data, home, userprofile)
+}
 
-    if is_windows
-        && let Some(local_data) = local_app_data
-        && !local_data.is_empty()
-    {
-        return Ok(PathBuf::from(local_data)
-            .join("kb-rag-agent")
-            .join("cache")
-            .join("vectors"));
-    }
+/// Resolve the default local on-device embedding model cache directory:
+/// - `$XDG_CACHE_HOME/kb-rag-agent/models` when `XDG_CACHE_HOME` is set and non-empty
+/// - `%LOCALAPPDATA%\kb-rag-agent\cache\models` on Windows when `LOCALAPPDATA` is set and non-empty
+/// - `$HOME/.cache/kb-rag-agent/models` (or `%USERPROFILE%\.cache\kb-rag-agent\models`)
+pub fn default_models_cache_dir() -> Result<PathBuf> {
+    default_models_cache_dir_from_env(
+        cfg!(windows),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
 
-    let base_home = home
-        .filter(|v| !v.is_empty())
-        .or_else(|| userprofile.filter(|v| !v.is_empty()))
-        .context("could not determine cache home directory (XDG_CACHE_HOME/LOCALAPPDATA/HOME/USERPROFILE unset)")?;
-
-    Ok(PathBuf::from(base_home)
-        .join(".cache")
-        .join("kb-rag-agent")
-        .join("vectors"))
+/// Pure helper backing [`default_models_cache_dir`] for deterministic cross-platform testing.
+pub fn default_models_cache_dir_from_env(
+    is_windows: bool,
+    xdg_cache_home: Option<OsString>,
+    local_app_data: Option<OsString>,
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+) -> Result<PathBuf> {
+    default_named_cache_dir_from_env("models", is_windows, xdg_cache_home, local_app_data, home, userprofile)
 }
 
 /// Resolve the default local BLAKE3-keyed document ingest cache directory:
@@ -1295,31 +1485,7 @@ pub fn default_ingest_cache_dir_from_env(
     home: Option<OsString>,
     userprofile: Option<OsString>,
 ) -> Result<PathBuf> {
-    if let Some(xdg) = xdg_cache_home
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("kb-rag-agent").join("ingest"));
-    }
-
-    if is_windows
-        && let Some(local_data) = local_app_data
-        && !local_data.is_empty()
-    {
-        return Ok(PathBuf::from(local_data)
-            .join("kb-rag-agent")
-            .join("cache")
-            .join("ingest"));
-    }
-
-    let base_home = home
-        .filter(|v| !v.is_empty())
-        .or_else(|| userprofile.filter(|v| !v.is_empty()))
-        .context("could not determine cache home directory (XDG_CACHE_HOME/LOCALAPPDATA/HOME/USERPROFILE unset)")?;
-
-    Ok(PathBuf::from(base_home)
-        .join(".cache")
-        .join("kb-rag-agent")
-        .join("ingest"))
+    default_named_cache_dir_from_env("ingest", is_windows, xdg_cache_home, local_app_data, home, userprofile)
 }
 
 /// Strip Windows extended-length verbatim path prefixes (`\\?\` and `\\?\UNC\`) for clean config
@@ -1730,6 +1896,7 @@ mod tests {
             api_key: String::new(),
             min_cosine: Some(0.42),
             prefix_mode: None,
+            idle_unload_secs: None,
         }
         .normalized_and_validated()
         .expect("valid local ollama config");
@@ -1747,6 +1914,7 @@ mod tests {
             api_key: "sk-super-secret-embedding-key-999".to_owned(),
             min_cosine: None,
             prefix_mode: None,
+            idle_unload_secs: None,
         }
         .normalized_and_validated()
         .expect("valid openai embeddings config");
@@ -1766,6 +1934,7 @@ mod tests {
                 api_key: String::new(),
                 min_cosine: None,
                 prefix_mode: None,
+                idle_unload_secs: None,
             }
             .normalized_and_validated()
             .is_err()
@@ -1787,6 +1956,7 @@ mod tests {
                     api_key: String::new(),
                     min_cosine: None,
                     prefix_mode: None,
+                    idle_unload_secs: None,
                 }
                 .normalized_and_validated()
                 .is_err(),
@@ -1804,6 +1974,7 @@ mod tests {
                     api_key: String::new(),
                     min_cosine: Some(bad_cos),
                     prefix_mode: None,
+                    idle_unload_secs: None,
                 }
                 .normalized_and_validated()
                 .is_err()
@@ -1868,6 +2039,7 @@ mod tests {
                 api_key: String::new(),
                 min_cosine: None,
                 prefix_mode: Some(mode),
+                idle_unload_secs: None,
             }
             .normalized_and_validated()
             .expect("validate config with prefix_mode");
@@ -1889,6 +2061,122 @@ mod tests {
         );
         assert_eq!("off".parse::<EmbeddingPrefixMode>().unwrap(), EmbeddingPrefixMode::None);
         assert!("bogus".parse::<EmbeddingPrefixMode>().is_err());
+    }
+
+    #[test]
+    fn local_embed_config_validates_aliases_rejects_traversal_and_resolves_models_cache_dir() {
+        for alias in ["local", "local-embed", "local_embed", "candle", "builtin", "on-device"] {
+            assert!(is_local_embed_provider(alias), "expected '{alias}' to be local");
+        }
+        assert!(!is_local_embed_provider("ollama"));
+
+        // Curated alias expansion and default empty base_url/api_key.
+        let cfg = AgentEmbeddingsConfig {
+            provider: "candle".to_owned(),
+            base_url: String::new(),
+            model: "multilingual-e5-small".to_owned(),
+            api_key: String::new(),
+            min_cosine: None,
+            prefix_mode: None,
+            idle_unload_secs: Some(300),
+        }
+        .normalized_and_validated()
+        .expect("valid local candle config");
+        assert_eq!(cfg.provider, LOCAL_EMBED_PROVIDER_ID);
+        assert_eq!(cfg.model, DEFAULT_LOCAL_EMBED_MODEL);
+        assert!(cfg.base_url.is_empty());
+        assert_eq!(cfg.idle_unload_secs, Some(300));
+
+        // JSON without base_url or idle_unload_secs deserializes cleanly for provider=local.
+        let minimal_json = r#"{"provider":"local","model":"intfloat/multilingual-e5-small"}"#;
+        let decoded: AgentEmbeddingsConfig = serde_json::from_str(minimal_json).expect("deserialize minimal local");
+        let valid = decoded.normalized_and_validated().expect("validate minimal local");
+        assert_eq!(valid.model, DEFAULT_LOCAL_EMBED_MODEL);
+        assert_eq!(valid.idle_unload_secs, None);
+
+        // Rejects non-empty base_url, non-empty api_key, excessive idle_unload_secs, and unsafe model IDs.
+        assert!(
+            AgentEmbeddingsConfig {
+                provider: "local".to_owned(),
+                base_url: "http://127.0.0.1:11434/v1".to_owned(),
+                model: DEFAULT_LOCAL_EMBED_MODEL.to_owned(),
+                api_key: String::new(),
+                min_cosine: None,
+                prefix_mode: None,
+                idle_unload_secs: None,
+            }
+            .normalized_and_validated()
+            .is_err()
+        );
+        assert!(
+            AgentEmbeddingsConfig {
+                provider: "local".to_owned(),
+                base_url: String::new(),
+                model: DEFAULT_LOCAL_EMBED_MODEL.to_owned(),
+                api_key: "sk-nope".to_owned(),
+                min_cosine: None,
+                prefix_mode: None,
+                idle_unload_secs: None,
+            }
+            .normalized_and_validated()
+            .is_err()
+        );
+        assert!(
+            AgentEmbeddingsConfig {
+                provider: "local".to_owned(),
+                base_url: String::new(),
+                model: DEFAULT_LOCAL_EMBED_MODEL.to_owned(),
+                api_key: String::new(),
+                min_cosine: None,
+                prefix_mode: None,
+                idle_unload_secs: Some(MAX_LOCAL_EMBED_IDLE_UNLOAD_SECS + 1),
+            }
+            .normalized_and_validated()
+            .is_err()
+        );
+        for bad_model in [
+            "../etc/passwd",
+            "org/../repo",
+            ".hidden/repo",
+            "org/repo/extra",
+            "no-slash-unknown-model",
+            "CON/model",
+            "org/NUL.txt",
+        ] {
+            assert!(
+                validate_local_embed_model_id(bad_model).is_err(),
+                "expected bad local model ID '{bad_model}' to be rejected"
+            );
+        }
+
+        // Models cache dir resolution on Unix & Windows.
+        let unix_xdg = default_models_cache_dir_from_env(
+            false,
+            Some(OsString::from("/tmp/xdg")),
+            None,
+            Some(OsString::from("/home/u")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(unix_xdg, PathBuf::from("/tmp/xdg/kb-rag-agent/models"));
+        let unix_home =
+            default_models_cache_dir_from_env(false, None, None, Some(OsString::from("/home/u")), None).unwrap();
+        assert_eq!(unix_home, PathBuf::from("/home/u/.cache/kb-rag-agent/models"));
+        let win_local = default_models_cache_dir_from_env(
+            true,
+            None,
+            Some(OsString::from(r"C:\Users\Alice\AppData\Local")),
+            None,
+            Some(OsString::from(r"C:\Users\Alice")),
+        )
+        .unwrap();
+        assert_eq!(
+            win_local,
+            PathBuf::from(r"C:\Users\Alice\AppData\Local")
+                .join("kb-rag-agent")
+                .join("cache")
+                .join("models")
+        );
     }
 
     #[test]
