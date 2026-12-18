@@ -4,9 +4,9 @@ on:
     workflow_dispatch:
         inputs:
             version:
-                description: 'Release tag (e.g. v0.9.0, v0.9.0-rc.1, or agent-v0.9.0)'
+                description: 'Release tag (e.g. v0.10.0, v0.10.0-rc.1, or agent-v0.10.0)'
                 required: true
-                default: 'v0.9.0'
+                default: 'v0.10.0'
                 type: string
             prerelease:
                 description: 'Mark GitHub Release as prerelease'
@@ -44,6 +44,8 @@ jobs:
             is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
             publish_docker: ${{ steps.meta.outputs.publish_docker }}
         steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
             - id: meta
               name: Resolve version, prerelease, and Docker flags
               env:
@@ -88,6 +90,72 @@ jobs:
                   } >> "$GITHUB_OUTPUT"
 
                   echo "Resolved release: tag=${TAG}, docker_version=${DOCKER_VERSION}, prerelease=${IS_PRERELEASE}, publish_docker=${PUBLISH_DOCKER}"
+
+            - name: Verify Cargo.toml version matches release tag
+              env:
+                  RELEASE_VERSION: ${{ steps.meta.outputs.docker_version }}
+              run: |
+                  python3 - "$RELEASE_VERSION" <<'PY'
+                  import pathlib
+                  import sys
+                  import tomllib
+
+                  tag_ver = sys.argv[1]
+                  base_ver = tag_ver.split("-", 1)[0]
+                  is_prerelease = "-" in tag_ver
+
+                  root = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+                  ws_ver = root.get("workspace", {}).get("package", {}).get("version")
+
+                  crate_versions = {}
+                  for crate in ("kb-sync", "kb-vault", "kb-agent"):
+                      manifest = tomllib.loads(pathlib.Path(f"crates/{crate}/Cargo.toml").read_text(encoding="utf-8"))
+                      pkg_ver = manifest.get("package", {}).get("version")
+                      if isinstance(pkg_ver, dict) and pkg_ver.get("workspace") is True:
+                          resolved = ws_ver
+                      else:
+                          resolved = pkg_ver
+                      if not isinstance(resolved, str) or not resolved:
+                          sys.exit(f"::error::Could not resolve version for crates/{crate}/Cargo.toml")
+                      crate_versions[crate] = resolved
+
+                  if len(set(crate_versions.values())) != 1:
+                      sys.exit(f"::error::Workspace crate versions disagree: {crate_versions}")
+
+                  agent_ver = crate_versions["kb-agent"]
+                  allowed = {tag_ver, base_ver} if is_prerelease else {tag_ver}
+                  if agent_ver not in allowed:
+                      sys.exit(
+                          f"::error::Release tag version '{tag_ver}' does not match Cargo.toml version '{agent_ver}'. "
+                          "Bump [workspace.package].version in Cargo.toml (and crates/kb-agent/Cargo.toml path dep versions + Cargo.lock) before tagging."
+                      )
+
+                  agent_manifest = tomllib.loads(pathlib.Path("crates/kb-agent/Cargo.toml").read_text(encoding="utf-8"))
+                  agent_deps = agent_manifest.get("dependencies", {})
+                  for dep_name in ("kb-sync", "kb-vault"):
+                      dep = agent_deps.get(dep_name)
+                      dep_ver = dep.get("version") if isinstance(dep, dict) else dep
+                      if dep_ver != agent_ver:
+                          sys.exit(
+                              f"::error::crates/kb-agent/Cargo.toml dependency '{dep_name}' version '{dep_ver}' "
+                              f"does not match workspace version '{agent_ver}'."
+                          )
+
+                  lockfile = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+                  lock_versions = {
+                      pkg.get("name"): pkg.get("version")
+                      for pkg in lockfile.get("package", [])
+                      if pkg.get("name") in ("kb-sync", "kb-vault", "kb-agent")
+                  }
+                  for crate in ("kb-sync", "kb-vault", "kb-agent"):
+                      if lock_versions.get(crate) != agent_ver:
+                          sys.exit(
+                              f"::error::Cargo.lock version for '{crate}' is '{lock_versions.get(crate)}', expected '{agent_ver}'. "
+                              "Run `cargo check --workspace` to update Cargo.lock before tagging."
+                          )
+
+                  print(f"Verified Cargo.toml + Cargo.lock version parity: tag={tag_ver}, crates={crate_versions}")
+                  PY
 
     build-binaries:
         name: Build ${{ matrix.label }}

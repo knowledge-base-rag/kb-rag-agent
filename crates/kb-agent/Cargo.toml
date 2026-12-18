@@ -1,6 +1,6 @@
 [package]
 name = "kb-agent"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -24,8 +24,8 @@ clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
-kb-sync = { version = "0.1.0", path = "../kb-sync" }
-kb-vault = { version = "0.1.0", path = "../kb-vault" }
+kb-sync = { version = "0.10.0", path = "../kb-sync" }
+kb-vault = { version = "0.10.0", path = "../kb-vault" }
 notify = "9"
 notify-debouncer-full = "0.8"
 pdf_oxide = { version = "0.3.78", default-features = false }
