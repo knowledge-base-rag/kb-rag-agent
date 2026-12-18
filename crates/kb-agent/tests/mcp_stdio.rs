@@ -176,16 +176,25 @@ fn compiled_binary_mcp_stdio_full_lifecycle_security_and_live_refresh() {
     assert_eq!(ping_resp["id"], 2);
     assert_eq!(ping_resp["result"], json!({}));
 
-    // 3. tools/list exposes strictly 3 non-interfering tools
+    // 3. tools/list exposes 5 non-interfering tools in default external scope
     send_json(
         &mut stdin,
         &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     );
     let tools_resp = read_json_line(&mut stdout_reader, &mut raw_stdout_lines);
     let tools = tools_resp["result"]["tools"].as_array().expect("tools list");
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 5);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(tool_names, vec!["vault_search", "vault_read_verified", "vault_status"]);
+    assert_eq!(
+        tool_names,
+        vec![
+            "vault_search",
+            "vault_list",
+            "vault_grep",
+            "vault_read_verified",
+            "vault_status",
+        ]
+    );
 
     // 4. vault_status reports accurate metadata and zero note content
     send_json(
@@ -746,4 +755,243 @@ fn compiled_binary_mcp_multi_root_isolation_prefix_scoping_and_live_watcher_refr
     drop(stdin);
     let exit_status = child.into_inner().wait().expect("wait exit");
     assert!(exit_status.success());
+}
+
+#[test]
+fn compiled_binary_mcp_supports_in_repo_scope_custom_instructions_list_grep_and_filters_applied() {
+    let temp = TempDirGuard::new("parity_in_repo");
+    let vault_dir = temp.path().join("repo_kb");
+    std::fs::create_dir_all(vault_dir.join("docs")).expect("create docs");
+    std::fs::create_dir_all(vault_dir.join("research")).expect("create research");
+    std::fs::write(
+        vault_dir.join("docs/alpha_2024.md"),
+        "---\ncompany: ACME\nknown_at_ts: \"2024-03-01T00:00:00Z\"\nsuperseded_at: \"2025-01-15T00:00:00Z\"\ntags:\n  - filing\n---\n# ACME 2024\nCapital expenditure guidance is $120M.\n",
+    )
+    .expect("write alpha_2024");
+    std::fs::write(
+        vault_dir.join("docs/alpha_2025.md"),
+        "---\ncompany: ACME\nknown_at_ts: \"2025-01-15T00:00:00Z\"\ntags:\n  - filing\n---\n# ACME 2025\nCapital expenditure guidance is $150M.\n",
+    )
+    .expect("write alpha_2025");
+    std::fs::write(
+        vault_dir.join("research/beta.md"),
+        "---\ncompany: BETA\nknown_at_ts: \"2024-04-01T00:00:00Z\"\n---\n# BETA\nCapital expenditure guidance is $80M.\n",
+    )
+    .expect("write beta");
+
+    let bin = env!("CARGO_BIN_EXE_kb-rag-agent");
+    let custom_instructions = "Use this repo-mounted KB server for docs/ and research/ notes.";
+    let mut child = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "mcp",
+                "--vault",
+                vault_dir.to_str().expect("utf8 path"),
+                "--vault-scope",
+                "in-repo",
+                "--instructions",
+                custom_instructions,
+            ])
+            .env_remove("KB_RAG_VAULT_PATH")
+            .env_remove("KB_RAG_AGENT_CONFIG")
+            .env_remove("KB_RAG_MCP_VAULT_SCOPE")
+            .env_remove("KB_RAG_MCP_INSTRUCTIONS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kb-rag-agent mcp in-repo"),
+    );
+
+    let mut stdin = child.as_mut().stdin.take().expect("take stdin");
+    let stdout = child.as_mut().stdout.take().expect("take stdout");
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut raw_lines = Vec::new();
+
+    // 1. initialize returns custom --instructions; tools/list uses in-repo descriptions (no external avoidance).
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+    );
+    let init_resp = read_json_line(&mut stdout_reader, &mut raw_lines);
+    assert_eq!(init_resp["result"]["instructions"], custom_instructions);
+
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    );
+    let tools_resp = read_json_line(&mut stdout_reader, &mut raw_lines);
+    let tools = tools_resp["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 5);
+    for tool in tools {
+        let desc = tool["description"].as_str().unwrap();
+        assert!(
+            !desc.contains("NEVER as a replacement") && !desc.contains("EXTERNAL"),
+            "in-repo tool {} must not tell agents to avoid calling MCP: {desc}",
+            tool["name"]
+        );
+    }
+
+    // 2. vault_search echoes filters_applied: true when filtered, omits when unfiltered
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "vault_search",
+                "arguments": {
+                    "query": "Capital expenditure guidance",
+                    "frontmatter": [{"key": "company", "op": "eq", "value": "ACME"}],
+                    "as_of": "2024-06-30",
+                    "as_of_field": "known_at_ts"
+                }
+            }
+        }),
+    );
+    let search_resp = read_json_line(&mut stdout_reader, &mut raw_lines);
+    let (is_err, search_body) = parse_tool_payload(&search_resp);
+    assert!(!is_err, "filtered search failed: {search_body}");
+    assert_eq!(search_body.get("filters_applied"), Some(&json!(true)));
+    assert_eq!(search_body["returned"], 1);
+    assert_eq!(search_body["hits"][0]["file_path"], "docs/alpha_2024.md");
+
+    // 3. vault_list with frontmatter + as_of
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "vault_list",
+                "arguments": {
+                    "path_prefix": "docs/",
+                    "frontmatter": [{"key": "company", "op": "eq", "value": "ACME"}],
+                    "as_of": "2025-02-01",
+                    "as_of_field": "known_at_ts"
+                }
+            }
+        }),
+    );
+    let list_resp = read_json_line(&mut stdout_reader, &mut raw_lines);
+    let (is_err, list_body) = parse_tool_payload(&list_resp);
+    assert!(!is_err, "vault_list failed: {list_body}");
+    assert_eq!(list_body.get("filters_applied"), Some(&json!(true)));
+    assert_eq!(list_body["total"], 1);
+    assert_eq!(list_body["notes"][0]["file_path"], "docs/alpha_2025.md");
+
+    // 4. vault_grep with regex + frontmatter + as_of
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "vault_grep",
+                "arguments": {
+                    "pattern": r"\$\d+M",
+                    "frontmatter": [{"key": "company", "op": "eq", "value": "ACME"}],
+                    "as_of": "2024-06-30",
+                    "as_of_field": "known_at_ts"
+                }
+            }
+        }),
+    );
+    let grep_resp = read_json_line(&mut stdout_reader, &mut raw_lines);
+    let (is_err, grep_body) = parse_tool_payload(&grep_resp);
+    assert!(!is_err, "vault_grep failed: {grep_body}");
+    assert_eq!(grep_body.get("filters_applied"), Some(&json!(true)));
+    assert_eq!(grep_body["returned"], 1);
+    assert_eq!(grep_body["hits"][0]["file_path"], "docs/alpha_2024.md");
+    assert!(grep_body["hits"][0]["line_text"].as_str().unwrap().contains("$120M"));
+
+    drop(stdin);
+    let exit_status = child.into_inner().wait().expect("wait exit");
+    assert!(exit_status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn compiled_binary_mcp_exits_cleanly_within_1s_on_sigterm_and_sigint_while_stdin_stays_open() {
+    let temp = TempDirGuard::new("sigterm_stdin_open");
+    let vault_dir = temp.path().join("vault");
+    std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+    std::fs::write(vault_dir.join("note.md"), "# Signal Test\nHello world.\n").expect("write note");
+
+    let bin = env!("CARGO_BIN_EXE_kb-rag-agent");
+    for signal_flag in ["-TERM", "-INT"] {
+        let mut child = ChildGuard::new(
+            Command::new(bin)
+                .args(["mcp", "--vault"])
+                .arg(&vault_dir)
+                .env("RUST_LOG", "info")
+                .env_remove("KB_RAG_VAULT_PATH")
+                .env_remove("KB_RAG_AGENT_CONFIG")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn kb-rag-agent mcp"),
+        );
+
+        // Keep stdin and stdout_reader OPEN across the signal!
+        let mut stdin = child.as_mut().stdin.take().expect("take stdin");
+        let stdout = child.as_mut().stdout.take().expect("take stdout");
+        let mut stdout_reader = BufReader::new(stdout);
+        let mut raw_lines = Vec::new();
+
+        // Handshake confirms the MCP stdio loop and signal handlers are active and blocked on stdin.
+        send_json(&mut stdin, &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }));
+        let ping_resp = read_json_line(&mut stdout_reader, &mut raw_lines);
+        assert_eq!(ping_resp["id"], 1);
+
+        let pid = child.as_mut().id();
+        let started = Instant::now();
+        let kill_status = Command::new("kill")
+            .args([signal_flag, &pid.to_string()])
+            .status()
+            .expect("send signal via kill");
+        assert!(kill_status.success(), "kill {signal_flag} failed");
+
+        let deadline = started + Duration::from_secs(1);
+        let mut exited = None;
+        while Instant::now() < deadline {
+            if let Some(status) = child.as_mut().try_wait().expect("try_wait child") {
+                exited = Some(status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Explicitly keep stdin alive until AFTER verifying exit!
+        let elapsed = started.elapsed();
+        drop(stdin);
+
+        let status = exited.unwrap_or_else(|| {
+            panic!("kb-rag-agent mcp hung for >1s ({elapsed:?}) on {signal_flag} while stdin remained open");
+        });
+        assert!(
+            status.success(),
+            "kb-rag-agent mcp must exit cleanly with rc=0 on {signal_flag}, got {status}"
+        );
+
+        let mut running = child.into_inner();
+        let _ = running.wait();
+        let mut stderr_output = String::new();
+        if let Some(mut stderr) = running.stderr.take() {
+            use std::io::Read as _;
+            let _ = stderr.read_to_string(&mut stderr_output);
+        }
+        assert!(
+            stderr_output.contains("received shutdown signal; stopping MCP stdio server"),
+            "expected graceful shutdown log on stderr for {signal_flag}, got: {stderr_output:?}"
+        );
+        assert!(
+            stderr_output.contains("MCP watcher and embedding tasks stopped cleanly"),
+            "expected watcher/embedding shutdown confirmation on stderr for {signal_flag}, got: {stderr_output:?}"
+        );
+    }
 }

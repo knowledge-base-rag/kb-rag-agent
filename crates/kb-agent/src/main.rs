@@ -27,7 +27,7 @@ use kb_agent::embeddings::{
 use kb_agent::ingest::{approve_staging_draft, ingest_status, ingest_vault_documents};
 use kb_agent::llm_relay::AgentLlmRelay;
 use kb_agent::local_index::{EmbeddingRuntime, SharedVaultIndex};
-use kb_agent::mcp::run_stdio_server;
+use kb_agent::mcp::{McpServerConfig, run_stdio_server_with_config, spawn_detached_stdin};
 use kb_agent::scanner::ScanError;
 use kb_agent::service::{
     ServiceLayout, SystemCommandRunner, install_service, service_status, stream_service_logs, uninstall_service,
@@ -40,6 +40,7 @@ use kb_agent::updater::{
     atomic_swap_binary, check_and_stage_update, cleanup_old_binary, is_running_in_docker, load_failed_versions,
     prepare_staged_update, record_pending_update_target, restart_after_update,
 };
+use kb_sync::mcp_contract::McpVaultScope;
 use kb_sync::protocol::{AgentPlatform, AgentUpdateCheckResponse, HeartbeatRequest, HeartbeatResponse};
 use kb_sync::semver::is_newer_version;
 use kb_sync::tunnel::{AgentLlmRelayMetadata, TunnelUpdateStatusResult};
@@ -314,7 +315,31 @@ enum Commands {
         /// Local PDF/DOCX ingestion mode (`quarantine` [default] or `auto-verified-only`).
         #[arg(long, env = "KB_RAG_INGEST_MODE")]
         ingest_mode: Option<IngestMode>,
+        /// Vault scope for MCP server instructions and tool descriptions (`external` [default] or `in-repo` for repo-mounted knowledge bases).
+        #[arg(long, env = "KB_RAG_MCP_VAULT_SCOPE", value_enum, default_value_t = CliMcpVaultScope::External)]
+        vault_scope: CliMcpVaultScope,
+        /// Optional custom MCP server `instructions` string returned during `initialize` (overrides default scope instructions).
+        #[arg(long, env = "KB_RAG_MCP_INSTRUCTIONS")]
+        instructions: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CliMcpVaultScope {
+    /// External personal/cross-project knowledge vault (instructs coding agents not to replace native repo tools).
+    External,
+    /// Repository-mounted knowledge base (e.g. docs/, research/, sources/) inside the active workspace.
+    #[value(name = "in-repo", alias = "in_repo")]
+    InRepo,
+}
+
+impl From<CliMcpVaultScope> for McpVaultScope {
+    fn from(value: CliMcpVaultScope) -> Self {
+        match value {
+            CliMcpVaultScope::External => Self::External,
+            CliMcpVaultScope::InRepo => Self::InRepo,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1564,7 +1589,23 @@ async fn main() -> Result<()> {
             vault,
             path,
             ingest_mode,
+            vault_scope,
+            instructions,
         } => {
+            let instructions = match instructions {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        bail!("--instructions must not be empty");
+                    }
+                    Some(trimmed.to_owned())
+                }
+                None => None,
+            };
+            let mcp_config = McpServerConfig {
+                vault_scope: vault_scope.into(),
+                instructions,
+            };
             let mounts = resolve_mcp_mounts(&config_path, path, vault)?;
             let mounts_summary = format_mounts_summary(&mounts);
             let persisted_cfg = if config_path.exists() {
@@ -1709,10 +1750,11 @@ async fn main() -> Result<()> {
                 watch_active_flag.store(false, Ordering::Relaxed);
             });
 
-            let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+            let stdin =
+                tokio::io::BufReader::new(spawn_detached_stdin().context("failed to spawn detached MCP stdin reader")?);
             let stdout = tokio::io::stdout();
             let result = tokio::select! {
-                res = run_stdio_server(index, watcher_active, stdin, stdout) => res,
+                res = run_stdio_server_with_config(index, watcher_active, mcp_config, stdin, stdout) => res,
                 _ = shutdown_signal() => {
                     info!("received shutdown signal; stopping MCP stdio server");
                     Ok(())
@@ -1727,6 +1769,7 @@ async fn main() -> Result<()> {
             {
                 embed_handle.abort();
             }
+            info!("MCP watcher and embedding tasks stopped cleanly");
             result
         }
     }
@@ -4840,5 +4883,57 @@ mod tests {
         assert_eq!(env_same_family.model, "intfloat/multilingual-e5-base");
         assert_eq!(env_same_family.min_cosine, Some(0.81));
         assert_eq!(env_same_family.prefix_mode, Some(EmbeddingPrefixMode::E5));
+    }
+
+    #[test]
+    fn mcp_cli_parses_vault_scope_and_instructions_with_safe_external_default() {
+        use clap::Parser as _;
+        use kb_sync::mcp_contract::McpVaultScope;
+
+        use crate::{Cli, CliMcpVaultScope, Commands};
+
+        let default_cli =
+            Cli::try_parse_from(["kb-rag-agent", "mcp", "--vault", "/tmp/kb"]).expect("parse default mcp");
+        match default_cli.command {
+            Commands::Mcp {
+                vault_scope,
+                instructions,
+                ..
+            } => {
+                assert_eq!(vault_scope, CliMcpVaultScope::External);
+                assert_eq!(McpVaultScope::from(vault_scope), McpVaultScope::External);
+                assert_eq!(instructions, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let in_repo_cli = Cli::try_parse_from([
+            "kb-rag-agent",
+            "mcp",
+            "--vault",
+            "/tmp/kb",
+            "--vault-scope",
+            "in-repo",
+            "--instructions",
+            "Use for mounted docs/ and research/.",
+        ])
+        .expect("parse in-repo mcp");
+        match in_repo_cli.command {
+            Commands::Mcp {
+                vault_scope,
+                instructions,
+                ..
+            } => {
+                assert_eq!(vault_scope, CliMcpVaultScope::InRepo);
+                assert_eq!(McpVaultScope::from(vault_scope), McpVaultScope::InRepo);
+                assert_eq!(instructions.as_deref(), Some("Use for mounted docs/ and research/."));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["kb-rag-agent", "mcp", "--vault-scope", "bogus"]).is_err(),
+            "unknown --vault-scope must fail clap validation"
+        );
     }
 }
