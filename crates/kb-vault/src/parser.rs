@@ -1,8 +1,10 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::ops::Range;
 
 use pulldown_cmark::{Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,7 +518,28 @@ fn extract_frontmatter(
         return (serde_json::json!({}), body_start, closing_line_no);
     }
 
-    let parsed: serde_yaml::Value = match serde_yaml::from_str(yaml_slice) {
+    let yaml_options = serde_saphyr::options! {
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::LastWins,
+        strict_booleans: true,
+        leading_zero_numbers_as_strings: true,
+        allow_numeric_underscores: false,
+        ignore_binary_tag_for_string: true,
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::PassThrough,
+        with_snippet: false,
+    };
+    let parsed_json = match serde_saphyr::from_str_with_options::<FrontmatterJson>(yaml_slice, yaml_options.clone()) {
+        Ok(FrontmatterJson(val)) => Ok(val),
+        Err(first_err) => {
+            if let Some(stripped) = strip_yaml_timestamp_tags(yaml_slice) {
+                serde_saphyr::from_str_with_options::<FrontmatterJson>(&stripped, yaml_options)
+                    .map(|FrontmatterJson(val)| val)
+                    .map_err(|_| first_err)
+            } else {
+                Err(first_err)
+            }
+        }
+    };
+    let json_val = match parsed_json {
         Ok(val) => val,
         Err(err) => {
             warnings.push(ParseWarning {
@@ -528,7 +551,6 @@ fn extract_frontmatter(
         }
     };
 
-    let json_val = yaml_to_json(&parsed);
     let Some(obj) = json_val.as_object() else {
         warnings.push(ParseWarning {
             code: "non_mapping_frontmatter".to_owned(),
@@ -561,39 +583,155 @@ fn extract_frontmatter(
     (json_val, body_start, closing_line_no)
 }
 
-fn yaml_to_json(val: &serde_yaml::Value) -> serde_json::Value {
+/// Wrapper that deserializes arbitrary YAML values into [`serde_json::Value`],
+/// tolerating non-string mapping keys, 128-bit integers, and non-finite floats.
+struct FrontmatterJson(serde_json::Value);
+
+impl<'de> Deserialize<'de> for FrontmatterJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FrontmatterJsonVisitor;
+
+        impl<'de> Visitor<'de> for FrontmatterJsonVisitor {
+            type Value = FrontmatterJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any valid YAML value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(FrontmatterJson(serde_json::Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FrontmatterJson(serde_json::Value::from(v)))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FrontmatterJson(serde_json::Value::from(v)))
+            }
+
+            fn visit_i128<E>(self, v: i128) -> Result<Self::Value, E> {
+                if let Ok(i) = i64::try_from(v) {
+                    Ok(FrontmatterJson(serde_json::Value::from(i)))
+                } else if let Ok(u) = u64::try_from(v) {
+                    Ok(FrontmatterJson(serde_json::Value::from(u)))
+                } else {
+                    Ok(FrontmatterJson(
+                        serde_json::Number::from_f64(v as f64)
+                            .map(serde_json::Value::Number)
+                            .unwrap_or(serde_json::Value::Null),
+                    ))
+                }
+            }
+
+            fn visit_u128<E>(self, v: u128) -> Result<Self::Value, E> {
+                if let Ok(u) = u64::try_from(v) {
+                    Ok(FrontmatterJson(serde_json::Value::from(u)))
+                } else {
+                    Ok(FrontmatterJson(
+                        serde_json::Number::from_f64(v as f64)
+                            .map(serde_json::Value::Number)
+                            .unwrap_or(serde_json::Value::Null),
+                    ))
+                }
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(FrontmatterJson(
+                    serde_json::Number::from_f64(v)
+                        .map(serde_json::Value::Number)
+                        .unwrap_or(serde_json::Value::Null),
+                ))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FrontmatterJson(serde_json::Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(FrontmatterJson(serde_json::Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(FrontmatterJson(serde_json::Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FrontmatterJson(serde_json::Value::Null))
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(self, deserializer: D2) -> Result<Self::Value, D2::Error> {
+                FrontmatterJson::deserialize(deserializer)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(FrontmatterJson(elem)) = seq.next_element()? {
+                    items.push(elem);
+                }
+                Ok(FrontmatterJson(serde_json::Value::Array(items)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut obj = serde_json::Map::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some(FrontmatterJson(k)) = map.next_key()? {
+                    let FrontmatterJson(v) = map.next_value()?;
+                    obj.insert(frontmatter_key_to_string(k), v);
+                }
+                Ok(FrontmatterJson(serde_json::Value::Object(obj)))
+            }
+        }
+
+        deserializer.deserialize_any(FrontmatterJsonVisitor)
+    }
+}
+
+fn strip_yaml_timestamp_tags(yaml: &str) -> Option<String> {
+    use serde_saphyr::granit_parser::{Event, Parser as YamlParser};
+
+    let mut ranges = Vec::new();
+    for item in YamlParser::new_from_str(yaml) {
+        let (event, span) = item.ok()?;
+        if let Event::Scalar { tag: Some(tag), .. } = event
+            && tag.suffix_in_namespace("tag:yaml.org,2002:").as_deref() == Some("timestamp")
+            && let Some(range) = span.tag_span().and_then(|ts| ts.byte_range())
+        {
+            ranges.push(range);
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+
+    let bytes = yaml.as_bytes();
+    let mut out = String::with_capacity(yaml.len());
+    let mut cursor = 0usize;
+    for range in ranges {
+        if range.start < cursor || range.end > yaml.len() {
+            continue;
+        }
+        out.push_str(&yaml[cursor..range.start]);
+        let mut skip_end = range.end;
+        // Preserve block indentation when a timestamp tag leads a line (e.g. `  !!timestamp 2025-03-15: val`).
+        let line_start = yaml[..range.start].rfind('\n').map_or(0, |pos| pos + 1);
+        if yaml[line_start..range.start].bytes().all(|b| matches!(b, b' ' | b'\t'))
+            && bytes.get(skip_end) == Some(&b' ')
+        {
+            skip_end += 1;
+        }
+        cursor = skip_end;
+    }
+    out.push_str(&yaml[cursor..]);
+    Some(out)
+}
+
+fn frontmatter_key_to_string(val: serde_json::Value) -> String {
     match val {
-        serde_yaml::Value::Null => serde_json::Value::Null,
-        serde_yaml::Value::Bool(b) => serde_json::Value::Bool(*b),
-        serde_yaml::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                serde_json::Value::from(i)
-            } else if let Some(u) = n.as_u64() {
-                serde_json::Value::from(u)
-            } else if let Some(f) = n.as_f64() {
-                serde_json::Number::from_f64(f)
-                    .map(serde_json::Value::Number)
-                    .unwrap_or(serde_json::Value::Null)
-            } else {
-                serde_json::Value::Null
-            }
-        }
-        serde_yaml::Value::String(s) => serde_json::Value::String(s.clone()),
-        serde_yaml::Value::Sequence(seq) => serde_json::Value::Array(seq.iter().map(yaml_to_json).collect()),
-        serde_yaml::Value::Mapping(map) => {
-            let mut obj = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                let key_str = match k {
-                    serde_yaml::Value::String(s) => s.clone(),
-                    serde_yaml::Value::Number(n) => n.to_string(),
-                    serde_yaml::Value::Bool(b) => b.to_string(),
-                    other => serde_yaml::to_string(other).unwrap_or_default().trim().to_owned(),
-                };
-                obj.insert(key_str, yaml_to_json(v));
-            }
-            serde_json::Value::Object(obj)
-        }
-        serde_yaml::Value::Tagged(tagged) => yaml_to_json(&tagged.value),
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Null => "null".to_owned(),
+        other => serde_json::to_string(&other).unwrap_or_default(),
     }
 }
 

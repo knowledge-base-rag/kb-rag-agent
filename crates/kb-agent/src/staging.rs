@@ -717,7 +717,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "kb_agent_staging_{name}_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

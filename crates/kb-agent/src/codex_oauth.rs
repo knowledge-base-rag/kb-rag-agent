@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
+use jiff::Timestamp;
 use rand::Rng;
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -616,7 +616,7 @@ async fn read_bounded_oauth_body(mut resp: reqwest::Response) -> Result<String> 
 }
 
 fn parse_expires_at_unix(expires_in: Option<i64>, access_token: &str) -> i64 {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     if let Some(secs) = expires_in
         && secs > 0
     {
@@ -2038,7 +2038,7 @@ mod tests {
 
         assert_eq!(exchanged.account_id, "acct_codex_001");
         assert_eq!(exchanged.refresh_token, "rt_initial_secret_111");
-        assert!(exchanged.expires_at_unix > Utc::now().timestamp() + 3000);
+        assert!(exchanged.expires_at_unix > Timestamp::now().as_second() + 3000);
 
         let form = captured_form.lock().await.clone().expect("captured form");
         assert!(form.contains("grant_type=authorization_code"));

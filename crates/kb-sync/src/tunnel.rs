@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -386,7 +386,7 @@ pub struct TunnelFileSummary {
     pub aliases: Vec<String>,
     pub line_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -459,7 +459,7 @@ pub struct ReadFileResult {
     pub aliases: Vec<String>,
     pub line_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
     pub content: String,
     pub frontmatter: Value,
     pub headings: Vec<TunnelHeading>,
@@ -1001,5 +1001,47 @@ mod tests {
             metadata: json!({ "filters_applied": false }),
         };
         assert!(!false_flag.has_search_filters_applied());
+    }
+
+    #[test]
+    fn tunnel_timestamps_roundtrip_rfc3339_wire_formats() {
+        for (raw_ts, expected_wire) in [
+            ("2025-03-14T10:30:00Z", "2025-03-14T10:30:00Z"),
+            ("2025-03-14T10:30:00+00:00", "2025-03-14T10:30:00Z"),
+            ("2025-03-14T19:30:00+09:00", "2025-03-14T10:30:00Z"),
+            ("2025-03-14T10:30:00.123456Z", "2025-03-14T10:30:00.123456Z"),
+            ("2025-03-14T10:30:00.123456789+00:00", "2025-03-14T10:30:00.123456789Z"),
+        ] {
+            let summary_json = json!({
+                "id": 1,
+                "rel_path": "notes/a.md",
+                "title": "A",
+                "kind": "markdown",
+                "size_bytes": 10,
+                "line_count": 2,
+                "updated_at": raw_ts
+            });
+            let summary: TunnelFileSummary =
+                serde_json::from_value(summary_json).expect("deserialize TunnelFileSummary timestamp");
+            let reencoded = serde_json::to_value(&summary).expect("serialize TunnelFileSummary");
+            assert_eq!(reencoded["updated_at"], expected_wire);
+
+            let read_json = json!({
+                "id": 1,
+                "rel_path": "notes/a.md",
+                "title": "A",
+                "kind": "markdown",
+                "size_bytes": 10,
+                "line_count": 2,
+                "updated_at": raw_ts,
+                "content": "# A",
+                "frontmatter": {},
+                "headings": [],
+                "content_hash": "deadbeef"
+            });
+            let read: ReadFileResult = serde_json::from_value(read_json).expect("deserialize ReadFileResult timestamp");
+            let read_reencoded = serde_json::to_value(&read).expect("serialize ReadFileResult");
+            assert_eq!(read_reencoded["updated_at"], expected_wire);
+        }
     }
 }

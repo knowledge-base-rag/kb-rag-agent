@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use jiff::tz::Offset;
+use jiff::{Timestamp, civil};
 use kb_sync::tunnel::TunnelFrontmatterFilter;
 use kb_vault::normalize_t2s;
 use serde_json::Value;
@@ -30,6 +31,61 @@ pub enum DateBoundKind {
     End,
 }
 
+fn parse_rfc3339_timestamp(s: &str) -> Option<Timestamp> {
+    // Require strict RFC 3339 syntax (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`)
+    // so ISO 8601 coarse timestamps (`2024-06-30T09Z`, `2024-06-30T09:30Z`), basic
+    // offsets (`+0000`), and RFC 9557 `[Zone]` annotations continue to fail closed.
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    let is_digits = |slice: &[u8]| slice.iter().all(u8::is_ascii_digit);
+    if !is_digits(&b[0..4])
+        || b[4] != b'-'
+        || !is_digits(&b[5..7])
+        || b[7] != b'-'
+        || !is_digits(&b[8..10])
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || !is_digits(&b[11..13])
+        || b[13] != b':'
+        || !is_digits(&b[14..16])
+        || b[16] != b':'
+        || !is_digits(&b[17..19])
+    {
+        return None;
+    }
+    let mut tz_start = 19;
+    if b.get(tz_start) == Some(&b'.') {
+        tz_start += 1;
+        let frac_start = tz_start;
+        while tz_start < b.len() && b[tz_start].is_ascii_digit() {
+            tz_start += 1;
+        }
+        if tz_start == frac_start {
+            return None;
+        }
+    }
+    let tz = &b[tz_start..];
+    let valid_tz = matches!(tz, [b'Z' | b'z'])
+        || (tz.len() == 6
+            && matches!(tz[0], b'+' | b'-')
+            && is_digits(&tz[1..3])
+            && tz[3] == b':'
+            && is_digits(&tz[4..6]));
+    if !valid_tz {
+        return None;
+    }
+    s.parse::<Timestamp>().ok()
+}
+
+fn utc_date_bound_ts(d: civil::Date, bound: DateBoundKind) -> Option<i64> {
+    let dt = match bound {
+        DateBoundKind::Start => d.at(0, 0, 0, 0),
+        DateBoundKind::End => d.at(23, 59, 59, 0),
+    };
+    Offset::UTC.to_timestamp(dt).ok().map(Timestamp::as_second)
+}
+
 /// Parses an ISO/Obsidian date or timestamp string into UTC epoch seconds.
 ///
 /// Accepts RFC3339 (`2025-03-14T10:30:00Z`), `YYYY-MM-DD`, `YYYY/MM/DD`, `YYYY-MM`, and `YYYY`.
@@ -41,23 +97,19 @@ pub fn parse_flexible_timestamp(raw: &str, bound: DateBoundKind) -> Option<i64> 
         return None;
     }
 
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&Utc).timestamp());
+    if let Some(ts) = parse_rfc3339_timestamp(trimmed) {
+        return Some(ts.as_second());
     }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
-        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S"))
-        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M"))
+    if let Ok(ndt) = civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", trimmed)
+        .or_else(|_| civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", trimmed))
+        .or_else(|_| civil::DateTime::strptime("%Y-%m-%d %H:%M", trimmed))
     {
-        return Some(Utc.from_utc_datetime(&ndt).timestamp());
+        return Offset::UTC.to_timestamp(ndt).ok().map(Timestamp::as_second);
     }
 
     let normalized = trimmed.replace('/', "-");
-    if let Ok(d) = NaiveDate::parse_from_str(&normalized, "%Y-%m-%d") {
-        let dt = match bound {
-            DateBoundKind::Start => d.and_hms_opt(0, 0, 0)?,
-            DateBoundKind::End => d.and_hms_opt(23, 59, 59)?,
-        };
-        return Some(Utc.from_utc_datetime(&dt).timestamp());
+    if let Ok(d) = civil::Date::strptime("%Y-%m-%d", &normalized) {
+        return utc_date_bound_ts(d, bound);
     }
 
     // YYYY-MM
@@ -65,46 +117,34 @@ pub fn parse_flexible_timestamp(raw: &str, bound: DateBoundKind) -> Option<i64> 
     if parts.len() == 2
         && parts[0].len() == 4
         && parts[1].len() == 2
-        && let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u32>())
+        && let (Ok(y), Ok(m)) = (parts[0].parse::<i16>(), parts[1].parse::<i8>())
     {
-        let start = NaiveDate::from_ymd_opt(y, m, 1)?;
-        let dt = match bound {
-            DateBoundKind::Start => start.and_hms_opt(0, 0, 0)?,
-            DateBoundKind::End => {
-                let next_month = if m == 12 {
-                    NaiveDate::from_ymd_opt(y + 1, 1, 1)?
-                } else {
-                    NaiveDate::from_ymd_opt(y, m + 1, 1)?
-                };
-                let last_day = next_month.pred_opt()?;
-                last_day.and_hms_opt(23, 59, 59)?
-            }
+        let start = civil::Date::new(y, m, 1).ok()?;
+        let target = match bound {
+            DateBoundKind::Start => start,
+            DateBoundKind::End => civil::Date::new(y, m, start.days_in_month()).ok()?,
         };
-        return Some(Utc.from_utc_datetime(&dt).timestamp());
+        return utc_date_bound_ts(target, bound);
     }
 
     // Compact YYYYMMDD (e.g. yt-dlp `upload_date: "20250601"`).
     if normalized.len() == 8
         && normalized.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(d) = NaiveDate::parse_from_str(&normalized, "%Y%m%d")
+        && let Ok(d) = civil::Date::strptime("%Y%m%d", &normalized)
     {
-        let dt = match bound {
-            DateBoundKind::Start => d.and_hms_opt(0, 0, 0)?,
-            DateBoundKind::End => d.and_hms_opt(23, 59, 59)?,
-        };
-        return Some(Utc.from_utc_datetime(&dt).timestamp());
+        return utc_date_bound_ts(d, bound);
     }
 
     // YYYY
     if normalized.len() == 4
         && normalized.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(y) = normalized.parse::<i32>()
+        && let Ok(y) = normalized.parse::<i16>()
     {
-        let dt = match bound {
-            DateBoundKind::Start => NaiveDate::from_ymd_opt(y, 1, 1)?.and_hms_opt(0, 0, 0)?,
-            DateBoundKind::End => NaiveDate::from_ymd_opt(y, 12, 31)?.and_hms_opt(23, 59, 59)?,
+        let target = match bound {
+            DateBoundKind::Start => civil::Date::new(y, 1, 1).ok()?,
+            DateBoundKind::End => civil::Date::new(y, 12, 31).ok()?,
         };
-        return Some(Utc.from_utc_datetime(&dt).timestamp());
+        return utc_date_bound_ts(target, bound);
     }
 
     None
@@ -128,9 +168,9 @@ pub fn lookup_frontmatter_key<'a>(fm: &'a Value, key_path: &str) -> Option<&'a V
 
 /// Extracts a UTC epoch timestamp from either `updated_at` (when `date_field` is `None` or `"updated_at"`)
 /// or a YAML frontmatter key.
-pub fn extract_note_date_ts(fm: &Value, updated_at: Option<DateTime<Utc>>, date_field: Option<&str>) -> Option<i64> {
+pub fn extract_note_date_ts(fm: &Value, updated_at: Option<Timestamp>, date_field: Option<&str>) -> Option<i64> {
     match date_field.map(str::trim).filter(|s| !s.is_empty()) {
-        None | Some("updated_at") | Some("modified") | Some("mtime") => updated_at.map(|dt| dt.timestamp()),
+        None | Some("updated_at") | Some("modified") | Some("mtime") => updated_at.map(Timestamp::as_second),
         Some(field) => {
             let val = lookup_frontmatter_key(fm, field)?;
             parse_fm_timestamp_value(val, DateBoundKind::Start)
@@ -237,7 +277,7 @@ pub fn parse_as_of_cutoff_with_strict(
 /// `modified`/`mtime`). Otherwise checks [`DEFAULT_AS_OF_FM_KEYS`] in priority order, failing
 /// closed (no fallthrough) if a higher-priority key is present and non-empty but unparseable, and
 /// falling back to file `updated_at` only when no priority key is populated.
-pub fn extract_as_of_note_ts(fm: &Value, updated_at: Option<DateTime<Utc>>, as_of_field: Option<&str>) -> Option<i64> {
+pub fn extract_as_of_note_ts(fm: &Value, updated_at: Option<Timestamp>, as_of_field: Option<&str>) -> Option<i64> {
     extract_as_of_note_ts_with_strict(fm, updated_at, as_of_field, false)
 }
 
@@ -251,7 +291,7 @@ pub fn extract_as_of_note_ts(fm: &Value, updated_at: Option<DateTime<Utc>>, as_o
 ///   (defense-in-depth fail-closed).
 pub fn extract_as_of_note_ts_with_strict(
     fm: &Value,
-    updated_at: Option<DateTime<Utc>>,
+    updated_at: Option<Timestamp>,
     as_of_field: Option<&str>,
     strict_as_of: bool,
 ) -> Option<i64> {
@@ -260,7 +300,7 @@ pub fn extract_as_of_note_ts_with_strict(
             if strict_as_of {
                 return None;
             }
-            return updated_at.map(|dt| dt.timestamp());
+            return updated_at.map(Timestamp::as_second);
         }
         let val = lookup_frontmatter_key(fm, field)?;
         if is_empty_fm_value(val) {
@@ -284,7 +324,7 @@ pub fn extract_as_of_note_ts_with_strict(
     if strict_as_of {
         None
     } else {
-        updated_at.map(|dt| dt.timestamp())
+        updated_at.map(Timestamp::as_second)
     }
 }
 
@@ -348,7 +388,7 @@ pub fn is_superseded_only_after_as_of(fm: &Value, cutoff_ts: i64) -> bool {
 ///    `as_of: "2024-06-30"`, excluded on `2024-07-01`).
 pub fn matches_as_of_filter(
     fm: &Value,
-    updated_at: Option<DateTime<Utc>>,
+    updated_at: Option<Timestamp>,
     as_of_field: Option<&str>,
     cutoff_ts: i64,
 ) -> bool {
@@ -359,7 +399,7 @@ pub fn matches_as_of_filter(
 /// `strict_as_of` (no filesystem mtime fallback) control.
 pub fn matches_as_of_filter_with_strict(
     fm: &Value,
-    updated_at: Option<DateTime<Utc>>,
+    updated_at: Option<Timestamp>,
     as_of_field: Option<&str>,
     cutoff_ts: i64,
     strict_as_of: bool,
@@ -809,6 +849,58 @@ mod tests {
         let year_start = parse_flexible_timestamp("2026", DateBoundKind::Start).expect("year start");
         let jan1 = parse_flexible_timestamp("2026-01-01", DateBoundKind::Start).expect("jan1");
         assert_eq!(year_start, jan1);
+
+        // Strict RFC 3339 offsets, fractional seconds, separators, and naive UTC formats.
+        let utc_ts = parse_flexible_timestamp("2025-03-14T10:30:00Z", DateBoundKind::Start).expect("utc Z");
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14T19:30:00+09:00", DateBoundKind::Start),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14t05:30:00.500-05:00", DateBoundKind::End),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14 10:30:00z", DateBoundKind::Start),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14 10:30:00", DateBoundKind::Start),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14T10:30:00", DateBoundKind::Start),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025-03-14 10:30", DateBoundKind::Start),
+            Some(utc_ts)
+        );
+        assert_eq!(
+            parse_flexible_timestamp("2025/03/14", DateBoundKind::Start),
+            Some(start)
+        );
+        assert_eq!(parse_flexible_timestamp("20250314", DateBoundKind::End), Some(end));
+
+        // Non-RFC-3339 forms (coarse hour/minute, basic offsets, RFC 9557 zone annotations,
+        // compact timestamps, trailing dot) must fail closed.
+        for rejected in [
+            "2024-06-30T09Z",
+            "2024-06-30T09:30Z",
+            "2024-06-30T09:30+00:00",
+            "2025-03-01 16:30:00+0000",
+            "2025-03-14T10:30:00Z[UTC]",
+            "2025-03-14T10:30:00+09:00[Asia/Tokyo]",
+            "20250314T103000Z",
+            "2025-03-14T10:30:00.Z",
+            "2025-03-14T10:30:00,5Z",
+        ] {
+            assert_eq!(
+                parse_flexible_timestamp(rejected, DateBoundKind::End),
+                None,
+                "expected {rejected:?} to fail closed"
+            );
+        }
     }
 
     #[test]
@@ -928,9 +1020,7 @@ mod tests {
             "effective_date": "2023-12-31",
             "superseded_at": "2025-03-01T16:30:00Z",
         });
-        let mtime_2026 = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let mtime_2026: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
         // Visible on 2024-06-30 (before the 2025-03-01 amendment), hidden on 2025-03-15 (after amendment).
         assert!(matches_as_of_filter(
             &filing_v1,
@@ -1067,12 +1157,8 @@ mod tests {
         let cutoff_2018_06_30 = parse_as_of_cutoff(Some("2018-06-30"), None).unwrap().unwrap();
         let cutoff_2018_12_31 = parse_as_of_cutoff(Some("2018-12-31"), None).unwrap().unwrap();
         let cutoff_2027_01_01 = parse_as_of_cutoff(Some("2027-01-01"), None).unwrap().unwrap();
-        let mtime_2026 = DateTime::parse_from_rfc3339("2026-12-18T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let mtime_2017 = DateTime::parse_from_rfc3339("2017-06-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let mtime_2026: Timestamp = "2026-12-18T00:00:00Z".parse().unwrap();
+        let mtime_2017: Timestamp = "2017-06-01T00:00:00Z".parse().unwrap();
 
         // 1. Git-cloned academic paper notes with `year: 2017` and a 2026 checkout mtime match
         //    `as_of='2018-12-31'` WITHOUT passing explicit `as_of_field`.

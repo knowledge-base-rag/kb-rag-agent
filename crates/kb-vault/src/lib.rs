@@ -102,6 +102,90 @@ mod tests {
     }
 
     #[test]
+    fn frontmatter_preserves_yaml12_scalars_dates_tags_non_string_keys_and_duplicates() {
+        let raw = "\
+---
+title: Frontmatter Semantics
+count: 42
+negative: -7
+ratio: 3.5
+nan_val: .nan
+inf_val: .inf
+published: true
+draft: false
+yes_word: yes
+no_word: no
+mode: 0755
+underscore_code: 1_000
+date: 2025-03-15
+timestamp: 2025-03-15T10:20:30Z
+empty_null: ~
+tagged_num: !custom 99
+tagged_str: !!str 123
+icon: !!binary R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7
+published_ts: !!timestamp 2025-03-15T10:20:30Z
+literal_ts_note: \"keep !!timestamp intact\"
+nested:
+  items:
+    - alpha
+    - 2
+    - true
+  2025: fiscal
+  true: flag_key
+  null: null_key
+  !!timestamp 2025-03-15: ts_key
+  [1, 2]: seq_key
+dup_key: first
+dup_key: second
+---
+Body text.
+";
+        let parsed = parse_markdown("notes/semantics.md", raw);
+        assert!(parsed.warnings.is_empty(), "warnings: {:?}", parsed.warnings);
+
+        let fm = &parsed.frontmatter_json;
+        assert_eq!(fm["title"], "Frontmatter Semantics");
+        assert_eq!(fm["count"], 42);
+        assert_eq!(fm["negative"], -7);
+        assert_eq!(fm["ratio"], 3.5);
+        assert!(fm["nan_val"].is_null());
+        assert!(fm["inf_val"].is_null());
+        assert_eq!(fm["published"], true);
+        assert_eq!(fm["draft"], false);
+        // YAML 1.2 strict booleans: yes/no remain strings.
+        assert_eq!(fm["yes_word"], "yes");
+        assert_eq!(fm["no_word"], "no");
+        // serde_yaml compatibility: leading-zero ints and underscored literals remain strings.
+        assert_eq!(fm["mode"], "0755");
+        assert_eq!(fm["underscore_code"], "1_000");
+        // Dates and RFC 3339 timestamps remain strings.
+        assert_eq!(fm["date"], "2025-03-15");
+        assert_eq!(fm["timestamp"], "2025-03-15T10:20:30Z");
+        assert!(fm["empty_null"].is_null());
+        // Tagged values (custom, !!str, !!binary with non-UTF-8 bytes, and !!timestamp) unwrap cleanly.
+        assert_eq!(fm["tagged_num"], 99);
+        assert_eq!(fm["tagged_str"], "123");
+        assert_eq!(fm["icon"], "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
+        assert_eq!(fm["published_ts"], "2025-03-15T10:20:30Z");
+        assert_eq!(fm["literal_ts_note"], "keep !!timestamp intact");
+        // Nested sequence & non-string mapping keys.
+        assert_eq!(fm["nested"]["items"], serde_json::json!(["alpha", 2, true]));
+        assert_eq!(fm["nested"]["2025"], "fiscal");
+        assert_eq!(fm["nested"]["true"], "flag_key");
+        assert_eq!(fm["nested"]["null"], "null_key");
+        assert_eq!(fm["nested"]["2025-03-15"], "ts_key");
+        assert_eq!(fm["nested"]["[1,2]"], "seq_key");
+        // Duplicate keys keep last value cleanly.
+        assert_eq!(fm["dup_key"], "second");
+
+        // Non-mapping root emits non_mapping_frontmatter warning.
+        let seq_root = parse_markdown("notes/list.md", "---\n- one\n- two\n---\n# Heading\n");
+        assert_eq!(seq_root.warnings.len(), 1);
+        assert_eq!(seq_root.warnings[0].code, "non_mapping_frontmatter");
+        assert_eq!(seq_root.frontmatter_json, serde_json::json!({}));
+    }
+
+    #[test]
     fn excludes_code_fences_inline_code_and_raw_html_from_links_and_tags() {
         let raw = "\
 # Real Note

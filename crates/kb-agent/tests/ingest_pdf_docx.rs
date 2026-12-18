@@ -24,7 +24,7 @@ impl TempDirGuard {
         let dir = std::env::temp_dir().join(format!(
             "kb_agent_ingest_{label}_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".obsidian")).expect("create .obsidian");

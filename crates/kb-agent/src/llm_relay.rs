@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use kb_sync::llm_cache::{
     DEFAULT_RUNAWAY_MAX_TOKENS, apply_prompt_cache_hints, apply_runaway_max_tokens, parse_openai_usage,
 };
@@ -452,7 +452,7 @@ impl AgentLlmRelay {
         // Fast path: check under lock without spawning when token is comfortably fresh.
         {
             let guard = oauth_mutex.lock().await;
-            let now = Utc::now().timestamp();
+            let now = Timestamp::now().as_second();
             if now.saturating_add(CODEX_OAUTH_REFRESH_LEEWAY_SECS) < guard.expires_at_unix {
                 return Ok(guard.clone());
             }
@@ -469,7 +469,7 @@ impl AgentLlmRelay {
 
         tokio::spawn(async move {
             let mut guard = mutex.lock().await;
-            let now = Utc::now().timestamp();
+            let now = Timestamp::now().as_second();
             if now.saturating_add(CODEX_OAUTH_REFRESH_LEEWAY_SECS) < guard.expires_at_unix {
                 return Ok(guard.clone());
             }
@@ -2207,7 +2207,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "kb_agent_codex_refresh_{}_{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -2219,7 +2219,7 @@ mod tests {
             access_token: initial_jwt.clone(),
             refresh_token: "rt_before_rotation_111".to_owned(),
             // Already expired so all concurrent callers trigger proactive refresh.
-            expires_at_unix: Utc::now().timestamp() - 120,
+            expires_at_unix: Timestamp::now().as_second() - 120,
             account_id: "acct_codex_initial".to_owned(),
         };
 
@@ -2488,7 +2488,7 @@ mod tests {
             oauth: Some(AgentLlmOAuthConfig {
                 access_token: stale_jwt.clone(),
                 refresh_token: "rt_stale_401".to_owned(),
-                expires_at_unix: Utc::now().timestamp() + 3600,
+                expires_at_unix: Timestamp::now().as_second() + 3600,
                 account_id: "acct_401_test".to_owned(),
             }),
         })
@@ -2530,7 +2530,7 @@ mod tests {
             oauth: Some(AgentLlmOAuthConfig {
                 access_token: secret_jwt.clone(),
                 refresh_token: "rt_403_secret".to_owned(),
-                expires_at_unix: Utc::now().timestamp() + 3600,
+                expires_at_unix: Timestamp::now().as_second() + 3600,
                 account_id: "acct_secret_403_xyz".to_owned(),
             }),
         })
@@ -2583,7 +2583,7 @@ mod tests {
             oauth: Some(AgentLlmOAuthConfig {
                 access_token: fresh_jwt,
                 refresh_token: "rt_cap".to_owned(),
-                expires_at_unix: Utc::now().timestamp() + 3600,
+                expires_at_unix: Timestamp::now().as_second() + 3600,
                 account_id: "acct_cap".to_owned(),
             }),
         })
@@ -2637,7 +2637,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "kb_agent_codex_cancel_refresh_{}_{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -2677,7 +2677,7 @@ mod tests {
             oauth: Some(AgentLlmOAuthConfig {
                 access_token: old_jwt,
                 refresh_token: "rt_before_cancel".to_owned(),
-                expires_at_unix: Utc::now().timestamp() - 60,
+                expires_at_unix: Timestamp::now().as_second() - 60,
                 account_id: "acct_cancel_test".to_owned(),
             }),
         };
@@ -2744,7 +2744,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "kb_agent_live_llm_switch_{}_{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -2781,7 +2781,7 @@ mod tests {
             oauth: Some(AgentLlmOAuthConfig {
                 access_token: access_jwt.clone(),
                 refresh_token: "rt_preserved_secret_999".to_owned(),
-                expires_at_unix: Utc::now().timestamp() + 3600,
+                expires_at_unix: Timestamp::now().as_second() + 3600,
                 account_id: "acct_live_switch".to_owned(),
             }),
         };
@@ -3005,7 +3005,7 @@ mod tests {
             oauth: Some(AgentLlmOAuthConfig {
                 access_token: make_jwt_with_residency("acct_hdr_eu", Some("eu")),
                 refresh_token: "rt_hdr_1".to_owned(),
-                expires_at_unix: Utc::now().timestamp() + 3600,
+                expires_at_unix: Timestamp::now().as_second() + 3600,
                 account_id: "acct_hdr_eu".to_owned(),
             }),
         })
@@ -3025,7 +3025,7 @@ mod tests {
             oauth: Some(AgentLlmOAuthConfig {
                 access_token: make_jwt_with_residency("acct_hdr_plain", None),
                 refresh_token: "rt_hdr_2".to_owned(),
-                expires_at_unix: Utc::now().timestamp() + 3600,
+                expires_at_unix: Timestamp::now().as_second() + 3600,
                 account_id: "acct_hdr_plain".to_owned(),
             }),
         })

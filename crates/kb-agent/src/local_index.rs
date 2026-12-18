@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use kb_sync::constants::MAX_ATTACHMENT_BYTES;
 use kb_sync::ignore::IgnoreRules;
 use kb_sync::mcp_contract::SourceLocator;
@@ -202,7 +202,7 @@ struct IndexedNote {
     content_hash: String,
     size_bytes: u64,
     line_count: u32,
-    updated_at: Option<DateTime<Utc>>,
+    updated_at: Option<Timestamp>,
     is_virtual_ingested: bool,
     has_source_provenance: bool,
 }
@@ -217,7 +217,7 @@ impl IndexedNote {
         parsed: ParsedNote,
         content_hash: String,
         size_bytes: u64,
-        updated_at: Option<DateTime<Utc>>,
+        updated_at: Option<Timestamp>,
     ) -> Self {
         Self::from_parsed_with_kind(
             mount_idx,
@@ -241,7 +241,7 @@ impl IndexedNote {
         parsed: ParsedNote,
         content_hash: String,
         size_bytes: u64,
-        updated_at: Option<DateTime<Utc>>,
+        updated_at: Option<Timestamp>,
         is_virtual_ingested: bool,
     ) -> Self {
         let rel_path_norm = normalize_t2s(&rel_path);
@@ -325,7 +325,7 @@ struct IndexedAttachment {
     mime_type: String,
     content_hash: String,
     size_bytes: u64,
-    updated_at: Option<DateTime<Utc>>,
+    updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1534,7 +1534,7 @@ impl LocalVaultIndex {
         &mut self,
         mounts: Vec<ResolvedMount>,
         scan_started_at: SystemTime,
-        refreshed_files: Vec<(String, PathBuf, Option<DateTime<Utc>>, FileStamp)>,
+        refreshed_files: Vec<(String, PathBuf, Option<Timestamp>, FileStamp)>,
         staged_note_count: u64,
         excluded_secret_count: u64,
     ) {
@@ -1889,7 +1889,7 @@ impl LocalVaultIndex {
                 files_renamed: 0,
                 files_deleted,
                 duration_ms,
-                recorded_at: Some(Utc::now()),
+                recorded_at: Some(Timestamp::now()),
             });
         }
     }
@@ -2559,7 +2559,7 @@ impl LocalVaultIndex {
         let mut updated_notes: Vec<(IndexedNote, FileStamp)> = Vec::with_capacity(parsed_notes_by_path.len());
         let mut excluded_notes: Vec<(String, CachedScanMeta)> = Vec::new();
         let mut updated_attachments: Vec<(IndexedAttachment, FileStamp)> = Vec::new();
-        let mut refreshed_files: Vec<(String, PathBuf, Option<DateTime<Utc>>, FileStamp)> = Vec::new();
+        let mut refreshed_files: Vec<(String, PathBuf, Option<Timestamp>, FileStamp)> = Vec::new();
         let mut paths_changed = false;
         let mut pending_frontmatter_count: u64 = 0;
 
@@ -5275,8 +5275,8 @@ impl LocalVaultIndex {
             }
             "updated_at" | "modified" | "mtime" => {
                 matching.sort_by(|a, b| {
-                    let a_ts = a.updated_at.map(|dt| dt.timestamp());
-                    let b_ts = b.updated_at.map(|dt| dt.timestamp());
+                    let a_ts = a.updated_at.map(Timestamp::as_second);
+                    let b_ts = b.updated_at.map(Timestamp::as_second);
                     let ord = match (a_ts, b_ts) {
                         (Some(ta), Some(tb)) => {
                             if sort_desc {
@@ -5360,7 +5360,7 @@ impl LocalVaultIndex {
             for (idx, note) in candidates.iter().enumerate() {
                 let updated = note
                     .updated_at
-                    .map(|dt| format!(" | updated: {}", dt.format("%Y-%m-%d")))
+                    .map(|dt| format!(" | updated: {}", dt.strftime("%Y-%m-%d")))
                     .unwrap_or_default();
                 let tags = if note.tags.is_empty() {
                     String::new()
@@ -5492,7 +5492,7 @@ impl LocalVaultIndex {
             let (block, resolved_path) = if let Some(note) = resolved_note {
                 let updated = note
                     .updated_at
-                    .map(|dt| format!(" | updated: {}", dt.format("%Y-%m-%d")))
+                    .map(|dt| format!(" | updated: {}", dt.strftime("%Y-%m-%d")))
                     .unwrap_or_default();
                 let tags = if note.tags.is_empty() {
                     String::new()
@@ -6416,7 +6416,7 @@ struct ReloadDelta {
     updated_notes: Vec<(IndexedNote, FileStamp)>,
     excluded_notes: Vec<(String, CachedScanMeta)>,
     updated_attachments: Vec<(IndexedAttachment, FileStamp)>,
-    refreshed_files: Vec<(String, PathBuf, Option<DateTime<Utc>>, FileStamp)>,
+    refreshed_files: Vec<(String, PathBuf, Option<Timestamp>, FileStamp)>,
     removed_paths: Vec<String>,
     paths_changed: bool,
     staged_note_count: u64,
@@ -6427,7 +6427,7 @@ enum ReloadDeltaOutcome {
     Unchanged {
         mounts: Vec<ResolvedMount>,
         scan_started_at: SystemTime,
-        refreshed_files: Vec<(String, PathBuf, Option<DateTime<Utc>>, FileStamp)>,
+        refreshed_files: Vec<(String, PathBuf, Option<Timestamp>, FileStamp)>,
         staged_note_count: u64,
         excluded_secret_count: u64,
     },
@@ -9232,7 +9232,7 @@ Safe trailing context line.\n",
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-staging-review-gate-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("notes")).expect("create notes dir");
@@ -9532,7 +9532,7 @@ Safe trailing context line.\n",
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-review-gate-edge-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("notes")).expect("create notes dir");
@@ -9600,7 +9600,7 @@ Safe trailing context line.\n",
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-bm25-compound-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("specs")).expect("create specs dir");
@@ -9673,7 +9673,7 @@ Safe trailing context line.\n",
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-search-disambig-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("specs")).expect("create specs dir");
@@ -9748,7 +9748,7 @@ Safe trailing context line.\n",
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-kv-haystack-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("specs")).expect("create specs dir");
@@ -9820,7 +9820,7 @@ Safe trailing context line.\n",
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-chain-zh-kv-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("chains")).expect("create chains dir");
@@ -9906,7 +9906,7 @@ Safe trailing context line.\n",
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-outlink-edges-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("in_scope")).expect("create in_scope");
@@ -9996,7 +9996,7 @@ Safe trailing context line.\n",
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-weight-budget-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("notes")).expect("create notes");
@@ -10383,7 +10383,7 @@ Safe trailing context line.\n",
         let base = std::env::temp_dir().join(format!(
             "kb_multi_root_unit_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&base);
         let notes_dir = base.join("notes_root");
@@ -10695,7 +10695,7 @@ Safe trailing context line.\n",
         let dir = std::env::temp_dir().join(format!(
             "kb_single_root_legacy_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -10727,7 +10727,7 @@ Safe trailing context line.\n",
         let base = std::env::temp_dir().join(format!(
             "kb_hybrid_semantic_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&base);
         let notes_dir = base.join("notes");
@@ -10911,7 +10911,7 @@ Safe trailing context line.\n",
         let dir = std::env::temp_dir().join(format!(
             "kb_read_note_megaline_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -11022,7 +11022,7 @@ Actual visible finding on line 5.
         let base = std::env::temp_dir().join(format!(
             "kb_hybrid_review_regressions_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&base);
         let vault_dir = base.join("vault");
@@ -11144,7 +11144,7 @@ Actual visible finding on line 5.
         let base = std::env::temp_dir().join(format!(
             "kb_e5_runtime_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&base);
         let vault_dir = base.join("vault");
@@ -11706,7 +11706,7 @@ Actual visible finding on line 5.
         let base = std::env::temp_dir().join(format!(
             "kb_rag_search_filters_ack_test_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join(".obsidian")).unwrap();
@@ -12272,7 +12272,7 @@ Actual visible finding on line 5.
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-atomic-id-precision-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("_templates")).expect("create templates");
@@ -12402,7 +12402,7 @@ Actual visible finding on line 5.
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-exact-literal-boost-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("notes")).expect("create notes");
@@ -12517,7 +12517,7 @@ Actual visible finding on line 5.
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-mixed-length-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("research")).expect("create research");
@@ -12623,7 +12623,7 @@ Actual visible finding on line 5.
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-exclude-glob-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("_templates")).expect("create templates");
@@ -12704,7 +12704,7 @@ Actual visible finding on line 5.
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-ppr-def-boost-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("research/_templates")).expect("create templates");
@@ -12895,7 +12895,7 @@ Actual visible finding on line 5.
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-pit-link-auth-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("research")).expect("create research");
@@ -13084,7 +13084,7 @@ Actual visible finding on line 5.
         let dir = std::env::temp_dir().join(format!(
             "kb-agent-stem-ppr-edges-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("research")).expect("create research");
@@ -13194,7 +13194,7 @@ Actual visible finding on line 5.
         let base = std::env::temp_dir().join(format!(
             "kb_hybrid_rrf_link_def_{}_{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            Timestamp::now().as_nanosecond()
         ));
         let _ = std::fs::remove_dir_all(&base);
         let vault_dir = base.join("vault");
