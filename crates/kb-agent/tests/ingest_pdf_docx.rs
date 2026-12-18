@@ -4,9 +4,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use kb_agent::config::{IngestMode, VaultMount};
-use kb_agent::ingest::audit::{ExtractionRiskFlag, PageTrustStatus, SourceDocType};
-use kb_agent::ingest::cache::IngestDiskCache;
-use kb_agent::ingest::{approve_staging_draft, ingest_file_bytes, ingest_status, ingest_vault_documents};
+use kb_agent::ingest::audit::{ExtractionRiskFlag, INGEST_SCHEMA_VERSION, PageTrustStatus, SourceDocType};
+use kb_agent::ingest::cache::{CachedIngestArtifact, IngestDiskCache};
+use kb_agent::ingest::{
+    approve_staging_draft, extract_or_load_cached_auto_verified, ingest_file_bytes, ingest_status,
+    ingest_vault_documents,
+};
 use kb_agent::local_index::LocalVaultIndex;
 use kb_sync::mcp_contract::SourceLocator;
 use kb_sync::tunnel::{TunnelPayload, TunnelRequest, TunnelScope};
@@ -559,15 +562,24 @@ fn docx_extracts_headings_tables_lists_and_strips_tracked_deletions_and_hidden_t
     assert!(!doc.rendered_markdown.contains("HIDDEN_WEB_INJECTION_CANARY"));
     assert!(doc.document_flags.contains(&ExtractionRiskFlag::HiddenTextStripped));
 
-    // Clean prose, decoded XML entity, list, and GFM table preserved!
+    // Clean prose, decoded XML entity, list, and verbatim pipe-delimited table preserved (no synthetic `| --- |` row)!
     assert!(
         doc.rendered_markdown
             .contains("Active liability cap is $250,000 per incident.")
     );
     assert!(doc.rendered_markdown.contains("Delaware & California"));
     assert!(doc.rendered_markdown.contains("- Monthly settlement within 30 days"));
-    assert!(doc.rendered_markdown.contains("| Tier | Rate |"));
-    assert!(doc.rendered_markdown.contains("| Enterprise | $4,500/mo |"));
+    assert!(
+        doc.rendered_markdown
+            .contains("| Tier | Rate |\n| Enterprise | $4,500/mo |"),
+        "expected contiguous pipe-delimited DOCX table rows without synthetic separator, got:\n{}",
+        doc.rendered_markdown
+    );
+    assert!(
+        !doc.rendered_markdown.contains("| --- |"),
+        "DOCX table output must not insert synthetic Markdown separator rows, got:\n{}",
+        doc.rendered_markdown
+    );
     assert!(
         doc.rendered_markdown
             .contains("<!-- kb-section:1 heading:\"Master Services Agreement\"")
@@ -1298,4 +1310,198 @@ ET";
     );
     assert!(ruled_md.contains("Q1 2026") && ruled_md.contains("$240,000"));
     assert!(ruled_md.contains("Q3 2026") && ruled_md.contains("$320,000"));
+}
+
+#[test]
+fn stale_schema_v1_pdf_cache_entries_are_ignored_and_reextracted_cleanly() {
+    assert_eq!(
+        INGEST_SCHEMA_VERSION, 2,
+        "INGEST_SCHEMA_VERSION must be bumped to 2 to invalidate stale schema_version=1 cache entries (pre-kb-rag-134 / v0.10.0)"
+    );
+
+    let vault = TempDirGuard::new("schema_v1_invalidation");
+    let cache_dir = vault.dir.join(".test_ingest_cache");
+    fs::create_dir_all(vault.dir.join("docs")).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let page1 = "\
+BT
+/F1 11 Tf
+54 740 Td
+15 TL
+(HELIOS LAB SERVER BILL OF MATERIALS \\(FY2026\\)) Tj
+T* (Item 1: Dual-Socket EPYC Chassis \\(Qty 2\\) - Subtotal $14,400) Tj
+T* (Item 2: Enterprise NVMe 7.68TB Drives \\(Qty 8\\) - Subtotal $9,600) Tj
+ET";
+    let pdf_bytes = build_synthetic_pdf(&[page1], None, &[]);
+    let source_rel = "docs/hardware_bom_2026.pdf";
+    fs::write(vault.dir.join(source_rel), &pdf_bytes).unwrap();
+    let source_blake3 = kb_sync::crypto::hash_bytes_blake3(&pdf_bytes);
+
+    // Seed a stale v0.9.x (`schema_version: 1`) disk cache entry containing spurious pipe-table output.
+    let stale_md = format!(
+        "---\ntitle: \"hardware bom 2026\"\nsource_file: \"{source_rel}\"\nsource_type: pdf\nsource_blake3: \"{source_blake3}\"\ningest_schema_version: 1\nreview_status: approved\nverified_pages: [1]\nneeds_review_pages: []\nextraction_risk_flags: []\n---\n\n<!-- kb-page:1 sha256:0000 status:verified -->\n| Item | 1: | Dual-Socket | EPYC | Chassis |\n| --- | --- | --- | --- | --- |\n"
+    );
+    let stale_artifact = CachedIngestArtifact {
+        schema_version: 1,
+        source_blake3: source_blake3.clone(),
+        source_type: SourceDocType::Pdf,
+        overall_status: PageTrustStatus::Verified,
+        document_flags: Vec::new(),
+        verified_units: vec![1],
+        needs_review_units: Vec::new(),
+        rejected_units: Vec::new(),
+        rendered_markdown: stale_md,
+    };
+    let stale_path = cache_dir.join(format!("{source_blake3}.json"));
+    fs::write(&stale_path, serde_json::to_vec(&stale_artifact).unwrap()).unwrap();
+
+    let cache = IngestDiskCache::new(cache_dir.clone());
+    assert!(
+        cache.get(&source_blake3, SourceDocType::Pdf).is_none(),
+        "IngestDiskCache::get must reject stale schema_version=1 entries"
+    );
+
+    // `ingest_status` must also treat the stale v1 cache entry as uncached.
+    let status_before = ingest_status(&vault.dir, Some(&cache_dir)).unwrap();
+    assert_eq!(status_before.documents.len(), 1);
+    assert!(!status_before.documents[0].cached);
+    assert_eq!(status_before.documents[0].state, "uningested");
+
+    // Auto-verified extraction must ignore the stale v1 cache entry, re-extract cleanly, and upgrade cache to v2.
+    let fresh = extract_or_load_cached_auto_verified(source_rel, &pdf_bytes, Some(&cache));
+    assert_eq!(fresh.overall_status, PageTrustStatus::Verified);
+    assert!(
+        fresh.rendered_markdown.contains("ingest_schema_version: 2\n"),
+        "re-extracted markdown must stamp ingest_schema_version: 2, got:\n{}",
+        fresh.rendered_markdown
+    );
+    assert!(
+        !fresh.rendered_markdown.contains("| Item | 1: |"),
+        "stale v1 pipe-table output must never leak through after re-extraction"
+    );
+    assert!(
+        fresh
+            .rendered_markdown
+            .contains("Item 1: Dual-Socket EPYC Chassis (Qty 2) - Subtotal $14,400"),
+        "fresh verbatim PDF line must be extracted, got:\n{}",
+        fresh.rendered_markdown
+    );
+
+    // Cache file on disk is now upgraded to schema_version=2 and returns the clean extraction on cache hit.
+    let upgraded = cache
+        .get(&source_blake3, SourceDocType::Pdf)
+        .expect("upgraded v2 cache entry should now hit");
+    assert_eq!(upgraded.schema_version, 2);
+    assert!(!upgraded.rendered_markdown.contains("| Item | 1: |"));
+    assert!(
+        upgraded
+            .rendered_markdown
+            .contains("Item 1: Dual-Socket EPYC Chassis (Qty 2) - Subtotal $14,400")
+    );
+
+    let status_after = ingest_status(&vault.dir, Some(&cache_dir)).unwrap();
+    assert!(status_after.documents[0].cached);
+    assert_eq!(status_after.documents[0].state, "cached_auto_verified");
+}
+
+#[test]
+fn docx_tables_preserve_contiguous_rows_without_synthetic_separator_for_quote_alignment() {
+    // 1. Mirrors `docs/q4_procurement_schedule.docx` (`wiki-08`)
+    let procurement_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Q4 2026 Hardware &amp; Lab Procurement Schedule</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>PO Number</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Vendor</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Category</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Approved Amount (USD)</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>PO-2026-401</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Nordic Compute AB</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>ARM64 Edge Test Racks</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>18,500</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>PO-2026-402</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Kobe Optical Labs</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>400G Transceivers</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>11,200</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p><w:r><w:t>Total Q4 hardware lab purchase orders are tracked alongside Q4 cloud spend.</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let procurement_docx = build_synthetic_docx(&[
+        ("[Content_Types].xml", MINIMAL_CONTENT_TYPES),
+        ("word/document.xml", procurement_xml),
+    ]);
+    let proc_doc = ingest_file_bytes("docs/q4_procurement_schedule.docx", &procurement_docx, "approved");
+    assert_eq!(proc_doc.overall_status, PageTrustStatus::Verified);
+    assert!(proc_doc.rendered_markdown.contains("ingest_schema_version: 2\n"));
+    assert!(
+        !proc_doc.rendered_markdown.contains("| --- |"),
+        "DOCX table must not emit synthetic separator row, got:\n{}",
+        proc_doc.rendered_markdown
+    );
+    let expected_proc_span = "\
+| PO Number | Vendor | Category | Approved Amount (USD) |
+| PO-2026-401 | Nordic Compute AB | ARM64 Edge Test Racks | 18,500 |
+| PO-2026-402 | Kobe Optical Labs | 400G Transceivers | 11,200 |";
+    assert!(
+        proc_doc.units[0].markdown.contains(expected_proc_span),
+        "expected contiguous verbatim DOCX table rows:\n{expected_proc_span}\ngot:\n{}",
+        proc_doc.units[0].markdown
+    );
+
+    // 2. Mirrors `docs/vendor_sla_appendix.docx` v2 (`mut-07`) plus empty cell, literal pipe, and ragged row
+    let sla_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Meridian Fiber &amp; Colocation — SLA Penalty Appendix (2026 v2 Amended)</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Availability Tier</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Monthly Uptime Band</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Service Credit Cap</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Escalation Contact</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Tier-1</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>99.90% to 99.97%</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>22% of monthly fee</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>noc-tier1@meridian.example</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Tier-2</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p/></w:tc>
+        <w:tc><w:p><w:r><w:t>Mode A | Mode B</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>vp-ops@meridian.example</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Merged Summary Row</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+    let sla_docx = build_synthetic_docx(&[
+        ("[Content_Types].xml", MINIMAL_CONTENT_TYPES),
+        ("word/document.xml", sla_xml),
+    ]);
+    let sla_doc = ingest_file_bytes("docs/vendor_sla_appendix.docx", &sla_docx, "approved");
+    assert_eq!(sla_doc.overall_status, PageTrustStatus::Verified);
+    assert!(!sla_doc.rendered_markdown.contains("| --- |"));
+    let expected_sla_span = "\
+| Availability Tier | Monthly Uptime Band | Service Credit Cap | Escalation Contact |
+| Tier-1 | 99.90% to 99.97% | 22% of monthly fee | noc-tier1@meridian.example |
+| Tier-2 |  | Mode A \\| Mode B | vp-ops@meridian.example |
+| Merged Summary Row |";
+    assert!(
+        sla_doc.units[0].markdown.contains(expected_sla_span),
+        "expected verbatim DOCX table rows (incl. empty cell, literal pipe, and ragged merged row):\n{expected_sla_span}\ngot:\n{}",
+        sla_doc.units[0].markdown
+    );
 }

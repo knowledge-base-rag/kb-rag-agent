@@ -23,7 +23,13 @@ pub const DOCX_ZIP_RATIO_MIN_UNCOMPRESSED_BYTES: u64 = 64 * 1024;
 /// Maximum rendered Markdown output size per ingested document (8 MiB).
 pub const MAX_EXTRACTED_MD_BYTES: usize = 8 * 1024 * 1024;
 /// Current schema version stamped into ingested Markdown frontmatter and BLAKE3 cache entries.
-pub const INGEST_SCHEMA_VERSION: u32 = 1;
+///
+/// Bump whenever PDF or DOCX extraction formatting changes so stale on-disk cache entries
+/// from older `kb-rag-agent` releases are automatically invalidated and re-extracted:
+/// - `1`: initial PDF/DOCX extraction schema (through `v0.10.0`, including pre-`kb-rag-134` builds)
+/// - `2`: post-`kb-rag-134` single-column PDF table sanitization + verbatim pipe-delimited DOCX
+///   table rows without synthetic `| --- |` separator rows (`kb-rag-147`)
+pub const INGEST_SCHEMA_VERSION: u32 = 2;
 /// Prefix used by honest abstention stubs for unverified PDF pages / DOCX sections.
 pub const UNVERIFIED_STUB_PREFIX: &str = "> [Unverified ";
 

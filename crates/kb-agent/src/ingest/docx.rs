@@ -29,7 +29,7 @@ const MAX_HEADINGLESS_BLOCKS_PER_SECTION: usize = 60;
 /// - panic isolation (`std::panic::catch_unwind`)
 /// - tracked deletion stripping (`w:del`, `w:delText`, `w:moveFrom`)
 /// - hidden text stripping (`w:vanish`, `w:webHidden`) + `hidden_text_stripped` risk flag
-/// - clean GFM table (`w:tbl`), heading (`Heading1`..`Heading6`/`Title`), and list extraction
+/// - verbatim pipe-delimited table (`w:tbl`, without synthetic `| --- |` separator rows), heading (`Heading1`..`Heading6`/`Title`), and list extraction
 /// - deterministic `section_index` (`1..=N`) grouping and secret-material quarantine
 #[must_use]
 pub fn extract_docx(source_rel_path: &str, bytes: &[u8], review_status: &str) -> ExtractedDocument {
@@ -1240,7 +1240,7 @@ fn group_blocks_into_sections(blocks: Vec<DocxBlock>) -> Vec<SectionDraft> {
                     flush(&mut sections, &mut cur_heading, &mut cur_parts, &mut cur_hidden);
                 }
                 cur_hidden += hidden_stripped;
-                let table_md = render_gfm_table(&rows);
+                let table_md = render_docx_table(&rows);
                 if !table_md.is_empty() {
                     cur_parts.push(table_md);
                 }
@@ -1252,36 +1252,29 @@ fn group_blocks_into_sections(blocks: Vec<DocxBlock>) -> Vec<SectionDraft> {
     sections
 }
 
-fn render_gfm_table(rows: &[Vec<String>]) -> String {
+/// Render DOCX table rows as verbatim pipe-delimited lines (`| cell 1 | cell 2 |`)
+/// without inserting a synthetic Markdown `| --- |` separator row or padding ragged rows.
+///
+/// Preserves clean tabular structure while keeping multi-row quotes spanning header and body
+/// rows aligned verbatim with on-disk DOCX XML text.
+fn render_docx_table(rows: &[Vec<String>]) -> String {
     if rows.is_empty() {
         return String::new();
     }
-    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
-    if col_count == 0 {
-        return String::new();
-    }
 
-    let format_row = |row: &[String]| -> String {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.is_empty() {
+            continue;
+        }
         let mut line = String::from("|");
-        for col in 0..col_count {
-            let cell = row.get(col).map(String::as_str).unwrap_or("");
+        for cell in row {
             let escaped = cell.trim().replace('|', "\\|");
             line.push(' ');
             line.push_str(&escaped);
             line.push_str(" |");
         }
-        line
-    };
-
-    let mut out = Vec::with_capacity(rows.len() + 1);
-    out.push(format_row(&rows[0]));
-    let mut sep = String::from("|");
-    for _ in 0..col_count {
-        sep.push_str(" --- |");
-    }
-    out.push(sep);
-    for row in &rows[1..] {
-        out.push(format_row(row));
+        out.push(line);
     }
     out.join("\n")
 }
