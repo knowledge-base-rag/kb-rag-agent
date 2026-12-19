@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `LocalCandleEmbeddingProvider` powered by pure-Rust `candle` (`intfloat/multilingual-e5-small`) with automatic idle-unload memory reclamation, streaming `SimpleBackend` safetensors loading (zero `unsafe` mmap, zero duplicate 449 MiB buffer), pre-scaled `Q` attention drops, and length-bucketed micro-batching (`DEFAULT_LOCAL_EMBED_BATCH_SIZE = 4`) — cutting indexing peak RSS by `-70.4%` (`2,990 MiB -> 884 MiB`) and peak physical footprint by `-62.2%` (`3,066 MiB -> 1,159 MiB`) with bit-exact parity (`0.00e0` diff) and idle reclamation down to `38.2 MiB`.
   - Added a dedicated `Check (local-embed)` CI job in `.github/workflows/ci.yml` (`clippy` + `test`) and documented the `v0.12.0` release packaging decision in `README.md`: keep `release.yml` shipping lean default binaries (`20.09 MiB` stripped / `8.40 MiB` `.gz` vs. `23.40 MiB` / `9.51 MiB` `.gz` and ~2.4× compile time), with `cargo install kb-agent --features local-embed` as the supported opt-in path.
 - **Opt-in local-only vault adaptation glossary & citation-hub weights (`#33`):**
-  - Added `kb-rag-agent adapt enable|inspect|disable|reset` to build a strictly local, vault-scoped alias/glossary & citation-hub adaptation cache (`0600` permissions, zero server egress or heartbeat leakage).
+  - Added `kb-rag-agent adaptation enable|inspect|disable|reset` (plus `glossary-add`/`glossary-remove` and `hub-pin`/`hub-unpin`) to manage a strictly local, vault-scoped alias/glossary & citation-hub adaptation cache (`0600` permissions, zero server egress or heartbeat leakage).
 
 ### Changed
 
