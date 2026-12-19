@@ -7,17 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-19
+
 ### Added
 
-- **`--features local-embed` CI guard & release packaging decision:**
-  - Added a dedicated `Check (local-embed)` CI job in `.github/workflows/ci.yml` running `cargo clippy -p kb-agent --all-targets --features local-embed -- -D warnings` and `cargo test -p kb-agent --features local-embed` on `ubuntu-latest` so the opt-in pure-Rust `candle` embedding backend stays continuously verified while keeping default release binaries lean.
-  - Documented the `v0.12.0` release packaging decision in `README.md`: keep `release.yml` shipping lean default binaries (`20.09 MiB` stripped / `8.40 MiB` `.gz` vs. `23.40 MiB` / `9.51 MiB` `.gz` and ~2.4× longer clean release compile time with `--features local-embed`), with `cargo install kb-agent --features local-embed` as the supported opt-in path.
+- **Bounded PPR link-authority & definition-context boost plus CLI `--exclude-glob` parity (`#31`):**
+  - Fused bounded Personalized PageRank (PPR) / link-authority and definition-context boosts into `vault_search` ranking so hub/definition notes rank cleanly without drowning exact-literal matches.
+  - Added repeatable `--exclude-glob <GLOB>` parity to one-shot `kb-rag-agent search` and `kb-rag-agent status` alongside `kb-rag-agent mcp`.
+- **Opt-in pure-Rust on-device embeddings (`--features local-embed`, `#32`, `#37`):**
+  - Added `LocalCandleEmbeddingProvider` powered by pure-Rust `candle` (`intfloat/multilingual-e5-small`) with automatic idle-unload memory reclamation, streaming `SimpleBackend` safetensors loading (zero `unsafe` mmap, zero duplicate 449 MiB buffer), pre-scaled `Q` attention drops, and length-bucketed micro-batching (`DEFAULT_LOCAL_EMBED_BATCH_SIZE = 4`) — cutting indexing peak RSS by `-70.4%` (`2,990 MiB -> 884 MiB`) and peak physical footprint by `-62.2%` (`3,066 MiB -> 1,159 MiB`) with bit-exact parity (`0.00e0` diff) and idle reclamation down to `38.2 MiB`.
+  - Added a dedicated `Check (local-embed)` CI job in `.github/workflows/ci.yml` (`clippy` + `test`) and documented the `v0.12.0` release packaging decision in `README.md`: keep `release.yml` shipping lean default binaries (`20.09 MiB` stripped / `8.40 MiB` `.gz` vs. `23.40 MiB` / `9.51 MiB` `.gz` and ~2.4× compile time), with `cargo install kb-agent --features local-embed` as the supported opt-in path.
+- **Opt-in local-only vault adaptation glossary & citation-hub weights (`#33`):**
+  - Added `kb-rag-agent adapt enable|inspect|disable|reset` to build a strictly local, vault-scoped alias/glossary & citation-hub adaptation cache (`0600` permissions, zero server egress or heartbeat leakage).
 
 ### Changed
 
-- **Lower peak RAM for `--features local-embed` (`LocalCandleEmbeddingProvider`):**
-  - Replaced full-file `std::fs::read` safetensors loading with a safe-Rust streaming `SimpleBackend` (`StreamingSafetensorsBackend`, zero `unsafe` mmap, zero duplicate 449 MiB buffer), pre-scaled `Q` before attention `matmul` with eager intermediate tensor drops, and switched `DEFAULT_LOCAL_EMBED_BATCH_SIZE` from `16` to `4` with order-preserving length-bucketed micro-batching.
-  - Verified on real `intfloat/multilingual-e5-small` weights (100% offline cache reuse): cut indexing peak RSS by `-70.4%` (`2,990 MiB -> 884 MiB`) and peak physical footprint by `-62.2%` (`3,066 MiB -> 1,159 MiB`) with bit-exact embedding parity (`0.00e0` diff) and automatic idle-unload reclamation down to `38.2 MiB` physical footprint.
+- **Supply-chain & dependency modernization (`#34`):**
+  - Migrated `kb-vault` off unmaintained `serde_yaml` to `serde-saphyr` and migrated `kb-sync` / `kb-agent` off `chrono` to `jiff` (`jiff::Timestamp`).
+- **Plain-English README & `kb-eval-bench v0.3.0` sync (`#30`, `#35`, `#36`, `#38`):**
+  - Reworked `README.md` to lead with a plain-English value proposition before technical details, synced the 3-tier `kb-eval-bench v0.3.0` honest benchmark table (`personal_kb_v1`, `scale_kb_v2`, and real-world 6,557-note / 12.0M-token `obsidian_help_v1`), and bumped workspace crates (`kb-agent`, `kb-vault`, `kb-sync`) to `0.12.0`.
 
 ## [0.11.0] - 2026-12-18
 
@@ -90,7 +98,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Defense-in-depth filesystem security:** Non-overridable hardcoded credential file blocking, `.kb-rag-ignore` support, TOCTOU-resistant canonical symlink containment, per-mount isolation, and confined `_staging/` drafts.
 - **Cross-platform packaging & verified updates:** Zero-sudo background services (`launchd`, `systemd --user`, Windows Task Scheduler), Unix/Windows installers, multi-arch Docker image (`linux/amd64`, `linux/arm64`), and SHA-256 verified self-updater with rollback.
 
-[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/knowledge-base-rag/kb-rag-agent/releases/tag/v0.9.0
