@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use jiff::Timestamp;
 use kb_sync::llm_cache::{
-    DEFAULT_RUNAWAY_MAX_TOKENS, apply_prompt_cache_hints, apply_runaway_max_tokens, parse_openai_usage,
+    DEFAULT_RUNAWAY_MAX_TOKENS, REASONING_MODEL_MIN_MAX_TOKENS, apply_prompt_cache_hints, apply_runaway_max_tokens,
+    is_openai_fixed_temperature_model, is_reasoning_model, parse_openai_usage, should_emit_reasoning_content,
 };
 use kb_sync::tunnel::{
     AgentLlmRelayMetadata, TunnelErrorPayload, TunnelLlmCompleteRequest, TunnelLlmCompleteResult, TunnelLlmTiming,
@@ -300,7 +301,8 @@ impl AgentLlmRelay {
     }
 
     /// Builds the outbound `/chat/completions` JSON body with strict host/model-gated prompt-cache
-    /// hints and a generous runaway completion ceiling.
+    /// hints, reasoning-model completion token headroom, OpenAI fixed-temperature gating, and
+    /// outbound `reasoning_content` sanitization.
     #[must_use]
     pub fn build_request_body(&self, request: &TunnelLlmCompleteRequest, model: &str) -> Value {
         if matches!(self.auth, RelayAuth::CodexOAuth(_)) {
@@ -308,11 +310,14 @@ impl AgentLlmRelay {
             return build_codex_responses_body(request, model, effort.as_deref());
         }
 
+        let outbound_messages = sanitize_outbound_messages(&request.messages, &self.base_url, model);
         let mut body = json!({
             "model": model,
-            "messages": request.messages,
+            "messages": outbound_messages,
         });
-        if let Some(temp) = request.temperature {
+        if let Some(temp) = request.temperature
+            && !is_openai_fixed_temperature_model(&self.base_url, model)
+        {
             body["temperature"] = json!(temp);
         }
         if !request.tools.is_empty() {
@@ -322,7 +327,12 @@ impl AgentLlmRelay {
             body["tool_choice"] = tool_choice.clone();
         }
 
-        let effective_max_tokens = request.max_tokens.unwrap_or(DEFAULT_RUNAWAY_MAX_TOKENS);
+        let base_max_tokens = request.max_tokens.unwrap_or(DEFAULT_RUNAWAY_MAX_TOKENS);
+        let effective_max_tokens = if is_reasoning_model(model) {
+            base_max_tokens.max(REASONING_MODEL_MIN_MAX_TOKENS)
+        } else {
+            base_max_tokens
+        };
         apply_runaway_max_tokens(&self.base_url, model, &mut body, effective_max_tokens);
         apply_prompt_cache_hints(&self.base_url, model, &mut body, request.prompt_cache_key.as_deref());
 
@@ -1215,6 +1225,7 @@ pub fn parse_codex_sse_response(raw: &str) -> Result<TunnelLlmCompleteResult, Co
 
     Ok(TunnelLlmCompleteResult {
         content,
+        reasoning_content: None,
         tool_calls,
         usage,
         timing: None,
@@ -1256,6 +1267,7 @@ fn parse_completed_responses_object(obj: &Value) -> Result<TunnelLlmCompleteResu
 
     Ok(TunnelLlmCompleteResult {
         content,
+        reasoning_content: None,
         tool_calls,
         usage,
         timing: None,
@@ -1386,6 +1398,31 @@ async fn read_bounded_response_text(mut resp: reqwest::Response, max_bytes: usiz
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Preserves ephemeral `reasoning_content` on outbound assistant messages when permitted for
+/// `(base_url, model)`, while stripping `null`/empty `reasoning_content` (or non-assistant fields)
+/// so non-thinking endpoints never receive unexpected fields.
+fn sanitize_outbound_messages(messages: &[Value], base_url: &str, model: &str) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|msg| {
+            let Some(obj) = msg.as_object() else {
+                return msg.clone();
+            };
+            if !obj.contains_key("reasoning_content") {
+                return msg.clone();
+            }
+            let is_assistant = obj.get("role").and_then(Value::as_str) == Some("assistant");
+            let rc = obj.get("reasoning_content").and_then(Value::as_str);
+            if is_assistant && should_emit_reasoning_content(base_url, model, rc) {
+                return msg.clone();
+            }
+            let mut cleaned = obj.clone();
+            cleaned.remove("reasoning_content");
+            Value::Object(cleaned)
+        })
+        .collect()
+}
+
 fn parse_openai_response(raw: &str) -> Result<TunnelLlmCompleteResult, String> {
     let parsed: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
 
@@ -1398,6 +1435,11 @@ fn parse_openai_response(raw: &str) -> Result<TunnelLlmCompleteResult, String> {
 
     let content = choice_msg
         .get("content")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    let reasoning_content = choice_msg
+        .get("reasoning_content")
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
@@ -1428,6 +1470,7 @@ fn parse_openai_response(raw: &str) -> Result<TunnelLlmCompleteResult, String> {
 
     Ok(TunnelLlmCompleteResult {
         content,
+        reasoning_content,
         tool_calls,
         usage: TunnelLlmUsage {
             prompt_tokens: parsed_usage.prompt_tokens,
@@ -3056,5 +3099,619 @@ mod tests {
 
         assert_eq!(captured[1].get("originator").map(String::as_str), Some("kb-rag-agent"));
         assert_eq!(captured[1].get("x-openai-internal-codex-residency"), None);
+    }
+
+    #[test]
+    fn build_request_body_gates_reasoning_max_tokens_openai_temperature_and_outbound_reasoning_content() {
+        let make_req = |assistant_msg: Value, max_tokens: Option<u32>| TunnelLlmCompleteRequest {
+            messages: vec![
+                json!({"role": "system", "content": "You are KB-RAG."}),
+                json!({"role": "user", "content": "What was revenue?"}),
+                assistant_msg,
+                json!({
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "name": "search_notes",
+                    "content": "1. finance/fy2024.md"
+                }),
+            ],
+            tools: vec![json!({"type": "function", "function": {"name": "search_notes"}})],
+            tool_choice: None,
+            temperature: Some(0.0),
+            max_tokens,
+            model: None,
+            prompt_cache_key: None,
+        };
+
+        let assistant_with_rc = |rc: Value| {
+            json!({
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": rc,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "search_notes", "arguments": "{\"query\":\"revenue\"}" }
+                }]
+            })
+        };
+        let assistant_without_rc = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "search_notes", "arguments": "{\"query\":\"revenue\"}" }
+            }]
+        });
+
+        // 1. DeepSeek thinking models: max_tokens >= 8192 (even if caller asks for None or 4096),
+        // preserves temperature, preserves non-empty & empty reasoning_content, strips null, never synthesizes absent.
+        let ds_relay = AgentLlmRelay::new(&AgentLlmConfig {
+            provider: "deepseek".to_owned(),
+            base_url: "https://api.deepseek.com/v1".to_owned(),
+            model: "deepseek-reasoner".to_owned(),
+            reasoning_effort: None,
+            api_key: "sk-ds".to_owned(),
+            oauth: None,
+        })
+        .expect("deepseek relay");
+
+        for model in ["deepseek-reasoner", "deepseek-v4-pro"] {
+            for requested_cap in [None, Some(4096)] {
+                let body = ds_relay.build_request_body(
+                    &make_req(assistant_with_rc(json!("step 1 think")), requested_cap),
+                    model,
+                );
+                assert_eq!(body["max_tokens"].as_u64(), Some(8192), "model={model}");
+                assert!(body.get("max_completion_tokens").is_none());
+                assert_eq!(body["temperature"].as_f64(), Some(0.0));
+                assert_eq!(body["messages"][2]["reasoning_content"].as_str(), Some("step 1 think"));
+            }
+
+            // Respects higher caller-requested cap above 8192.
+            let high_cap = ds_relay.build_request_body(&make_req(assistant_without_rc.clone(), Some(16384)), model);
+            assert_eq!(high_cap["max_tokens"].as_u64(), Some(16384));
+
+            // Empty string reasoning_content is preserved for DeepSeek thinking models.
+            let empty_rc = ds_relay.build_request_body(&make_req(assistant_with_rc(json!("")), Some(4096)), model);
+            assert_eq!(empty_rc["messages"][2]["reasoning_content"].as_str(), Some(""));
+
+            // Null reasoning_content is stripped; absent reasoning_content is never synthesized.
+            let null_rc = ds_relay.build_request_body(&make_req(assistant_with_rc(Value::Null), Some(4096)), model);
+            assert!(null_rc["messages"][2].get("reasoning_content").is_none());
+
+            let absent_rc = ds_relay.build_request_body(&make_req(assistant_without_rc.clone(), Some(4096)), model);
+            assert!(absent_rc["messages"][2].get("reasoning_content").is_none());
+        }
+
+        // 2. OpenAI fixed-temperature reasoning models on api.openai.com: omit temperature,
+        // set max_completion_tokens >= 8192, omit max_tokens.
+        let oai_relay = AgentLlmRelay::new(&AgentLlmConfig {
+            provider: "openai".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            model: "o4-mini".to_owned(),
+            reasoning_effort: None,
+            api_key: "sk-oai".to_owned(),
+            oauth: None,
+        })
+        .expect("openai relay");
+
+        for model in ["o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5.4"] {
+            let body = oai_relay.build_request_body(&make_req(assistant_without_rc.clone(), Some(4096)), model);
+            assert!(body.get("temperature").is_none(), "{model} must omit temperature");
+            assert!(body.get("max_tokens").is_none(), "{model} must omit max_tokens");
+            assert_eq!(
+                body["max_completion_tokens"].as_u64(),
+                Some(8192),
+                "{model} must use max_completion_tokens >= 8192"
+            );
+        }
+
+        // OpenRouter openai/o4-mini keeps temperature and uses max_tokens >= 8192.
+        let or_relay = AgentLlmRelay::new(&AgentLlmConfig {
+            provider: "openrouter".to_owned(),
+            base_url: "https://openrouter.ai/api/v1".to_owned(),
+            model: "openai/o4-mini".to_owned(),
+            reasoning_effort: None,
+            api_key: "sk-or".to_owned(),
+            oauth: None,
+        })
+        .expect("openrouter relay");
+        let or_body =
+            or_relay.build_request_body(&make_req(assistant_without_rc.clone(), Some(4096)), "openai/o4-mini");
+        assert_eq!(or_body["temperature"].as_f64(), Some(0.0));
+        assert_eq!(or_body["max_tokens"].as_u64(), Some(8192));
+        assert!(or_body.get("max_completion_tokens").is_none());
+
+        // 3. Non-thinking models keep 4096 ceiling and strip null/empty reasoning_content.
+        for (provider, url, model, api_key) in [
+            ("deepseek", "https://api.deepseek.com/v1", "deepseek-chat", "sk-ds"),
+            ("openai", "https://api.openai.com/v1", "gpt-4o-mini", "sk-oai"),
+            (
+                "qwen",
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "qwen-flash",
+                "sk-qwen",
+            ),
+            ("glm", "https://open.bigmodel.cn/api/paas/v4", "glm-4.7-flash", "sk-glm"),
+            ("ollama", "http://127.0.0.1:11434/v1", "qwen2.5:14b", ""),
+        ] {
+            let relay = AgentLlmRelay::new(&AgentLlmConfig {
+                provider: provider.to_owned(),
+                base_url: url.to_owned(),
+                model: model.to_owned(),
+                reasoning_effort: None,
+                api_key: api_key.to_owned(),
+                oauth: None,
+            })
+            .expect("build non-thinking relay");
+
+            let body_null = relay.build_request_body(&make_req(assistant_with_rc(Value::Null), None), model);
+            assert_eq!(body_null["max_tokens"].as_u64(), Some(4096));
+            assert_eq!(body_null["temperature"].as_f64(), Some(0.0));
+            assert!(
+                body_null["messages"][2].get("reasoning_content").is_none(),
+                "{model} on {url} must strip null reasoning_content"
+            );
+
+            let body_empty = relay.build_request_body(&make_req(assistant_with_rc(json!("")), Some(4096)), model);
+            assert!(
+                body_empty["messages"][2].get("reasoning_content").is_none(),
+                "{model} on {url} must strip empty reasoning_content"
+            );
+
+            let body_absent = relay.build_request_body(&make_req(assistant_without_rc.clone(), Some(4096)), model);
+            assert!(body_absent["messages"][2].get("reasoning_content").is_none());
+        }
+
+        // 4. Codex OAuth Responses API never leaks reasoning_content into input items.
+        let codex_body = build_codex_responses_body(
+            &make_req(assistant_with_rc(json!("CANARY_CODEX_NO_LEAK")), Some(4096)),
+            "gpt-5.3-codex",
+            Some("medium"),
+        );
+        let codex_serialized = serde_json::to_string(&codex_body).expect("serialize codex body");
+        assert!(!codex_serialized.contains("CANARY_CODEX_NO_LEAK"));
+        assert!(!codex_serialized.contains("reasoning_content"));
+    }
+
+    #[test]
+    fn parse_openai_response_extracts_reasoning_content_and_ignores_null_or_missing() {
+        let with_rc = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "Inspect FY2024 note first.",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "search_notes", "arguments": "{\"query\":\"10-K\"}" }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 35 }
+        })
+        .to_string();
+        let parsed = parse_openai_response(&with_rc).expect("parse with reasoning_content");
+        assert_eq!(parsed.content, None);
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("Inspect FY2024 note first."));
+        assert_eq!(parsed.tool_calls.len(), 1);
+
+        let empty_rc = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Done",
+                    "reasoning_content": ""
+                }
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 4 }
+        })
+        .to_string();
+        let parsed_empty = parse_openai_response(&empty_rc).expect("parse empty reasoning_content");
+        assert_eq!(parsed_empty.reasoning_content.as_deref(), Some(""));
+
+        let null_rc = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Done",
+                    "reasoning_content": null
+                }
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 4 }
+        })
+        .to_string();
+        let parsed_null = parse_openai_response(&null_rc).expect("parse null reasoning_content");
+        assert_eq!(parsed_null.reasoning_content, None);
+
+        let missing_rc = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Done"
+                }
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 4 }
+        })
+        .to_string();
+        let parsed_missing = parse_openai_response(&missing_rc).expect("parse missing reasoning_content");
+        assert_eq!(parsed_missing.reasoning_content, None);
+    }
+
+    #[tokio::test]
+    async fn relay_multiturn_mock_http_roundtrips_deepseek_thinking_without_400_or_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb_agent_relay_reasoning_{}_{}",
+            std::process::id(),
+            Timestamp::now().as_nanosecond()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        for model in ["deepseek-reasoner", "deepseek-v4-pro"] {
+            let canary_turn1 = format!("CANARY_RELAY_THINK_T1_{model}");
+            let canary_turn2 = format!("CANARY_RELAY_THINK_T2_{model}");
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+            let addr = listener.local_addr().expect("local_addr");
+            let captured_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let captured_srv = Arc::clone(&captured_bodies);
+            let turn_counter = Arc::new(AtomicUsize::new(0));
+            let turn_srv = Arc::clone(&turn_counter);
+            let c1 = canary_turn1.clone();
+            let c2 = canary_turn2.clone();
+
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let Some((_, _, body_bytes)) = read_http_request(&mut stream).await else {
+                        continue;
+                    };
+                    let req_json: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                    captured_srv.lock().await.push(req_json.clone());
+                    let turn = turn_srv.fetch_add(1, Ordering::SeqCst);
+
+                    // Mimic DeepSeek thinking API strict check: any assistant message with tool_calls
+                    // MUST include string reasoning_content, otherwise return HTTP 400.
+                    let missing_rc = req_json.get("messages").and_then(Value::as_array).is_some_and(|msgs| {
+                        msgs.iter().any(|m| {
+                            m.get("role").and_then(Value::as_str) == Some("assistant")
+                                && m.get("tool_calls")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|t| !t.is_empty())
+                                && m.get("reasoning_content").and_then(Value::as_str).is_none()
+                        })
+                    });
+
+                    let (status, reason, resp_body) = if missing_rc {
+                        (
+                            400,
+                            "Bad Request",
+                            json!({
+                                "error": {
+                                    "message": "Missing reasoning_content field in the assistant message at message index 2"
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if turn == 0 {
+                        (
+                            200,
+                            "OK",
+                            json!({
+                                "choices": [{
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": null,
+                                        "reasoning_content": c1,
+                                        "tool_calls": [{
+                                            "id": "call_ds_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "search_notes",
+                                                "arguments": "{\"query\":\"FY2024 net income\"}"
+                                            }
+                                        }]
+                                    }
+                                }],
+                                "usage": { "prompt_tokens": 150, "prompt_cache_hit_tokens": 0, "completion_tokens": 40 }
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            200,
+                            "OK",
+                            json!({
+                                "choices": [{
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "Net income was $1,250M [E1].",
+                                        "reasoning_content": c2
+                                    }
+                                }],
+                                "usage": { "prompt_tokens": 220, "prompt_cache_hit_tokens": 150, "completion_tokens": 30 }
+                            })
+                            .to_string(),
+                        )
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let llm_cfg = AgentLlmConfig {
+                provider: "deepseek".to_owned(),
+                base_url: format!("http://{addr}/v1"),
+                model: model.to_owned(),
+                reasoning_effort: None,
+                api_key: "sk-ds-relay-test-key".to_owned(),
+                oauth: None,
+            };
+            save_config(
+                &cfg_path,
+                &AgentConfig {
+                    server: "https://kb.example.com".to_owned(),
+                    token: "kbr_live_test_token_1234".to_owned(),
+                    vault_path: dir.clone(),
+                    mounts: Vec::new(),
+                    previously_synced: false,
+                    llm: Some(llm_cfg.clone()),
+                    embeddings: None,
+                    auto_update: Some(true),
+                    ingest_mode: None,
+                    as_of_no_mtime_fallback: None,
+                    adaptation: None,
+                },
+            )
+            .expect("save temp config");
+
+            let relay = AgentLlmRelay::new(&llm_cfg)
+                .expect("build relay")
+                .with_config_path(cfg_path.clone())
+                .with_retry_base_backoff(Duration::ZERO);
+
+            // Turn 1: server sends user question, relay returns tool_call + ephemeral reasoning_content.
+            let turn1_payload = relay
+                .complete(TunnelLlmCompleteRequest {
+                    messages: vec![
+                        json!({"role": "system", "content": "You are KB-RAG."}),
+                        json!({"role": "user", "content": "What was FY2024 net income?"}),
+                    ],
+                    tools: vec![json!({"type": "function", "function": {"name": "search_notes"}})],
+                    tool_choice: None,
+                    temperature: Some(0.0),
+                    max_tokens: Some(4096),
+                    model: None,
+                    prompt_cache_key: None,
+                })
+                .await;
+
+            let turn1_res = match turn1_payload {
+                TunnelPayload::LlmComplete(res) => res,
+                other => panic!("expected Turn 1 LlmComplete for {model}, got {other:?}"),
+            };
+            assert_eq!(turn1_res.reasoning_content.as_deref(), Some(canary_turn1.as_str()));
+            assert_eq!(turn1_res.tool_calls.len(), 1);
+            assert_eq!(turn1_res.tool_calls[0].id, "call_ds_1");
+
+            // Turn 2: server replays assistant tool_call with reasoning_content + tool result.
+            let turn2_payload = relay
+                .complete(TunnelLlmCompleteRequest {
+                    messages: vec![
+                        json!({"role": "system", "content": "You are KB-RAG."}),
+                        json!({"role": "user", "content": "What was FY2024 net income?"}),
+                        json!({
+                            "role": "assistant",
+                            "content": turn1_res.content,
+                            "reasoning_content": turn1_res.reasoning_content,
+                            "tool_calls": [{
+                                "id": "call_ds_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "search_notes",
+                                    "arguments": turn1_res.tool_calls[0].arguments.to_string()
+                                }
+                            }]
+                        }),
+                        json!({
+                            "role": "tool",
+                            "tool_call_id": "call_ds_1",
+                            "name": "search_notes",
+                            "content": "finance/fy2024.md: Net income was $1,250M."
+                        }),
+                    ],
+                    tools: vec![json!({"type": "function", "function": {"name": "search_notes"}})],
+                    tool_choice: None,
+                    temperature: Some(0.0),
+                    max_tokens: Some(4096),
+                    model: None,
+                    prompt_cache_key: None,
+                })
+                .await;
+
+            let turn2_res = match turn2_payload {
+                TunnelPayload::LlmComplete(res) => res,
+                other => panic!("expected Turn 2 LlmComplete (no HTTP 400) for {model}, got {other:?}"),
+            };
+            assert_eq!(turn2_res.content.as_deref(), Some("Net income was $1,250M [E1]."));
+            assert_eq!(turn2_res.reasoning_content.as_deref(), Some(canary_turn2.as_str()));
+
+            let recorded = captured_bodies.lock().await;
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0]["max_tokens"].as_u64(), Some(8192));
+            assert_eq!(recorded[1]["max_tokens"].as_u64(), Some(8192));
+            assert_eq!(
+                recorded[1]["messages"][2]["reasoning_content"].as_str(),
+                Some(canary_turn1.as_str())
+            );
+
+            // Zero-retention & zero-leak checks: Debug (relay & result), metadata, and persisted
+            // config.json never contain reasoning_content.
+            let dbg = format!("{relay:?}");
+            let turn1_dbg = format!("{turn1_res:?}");
+            let turn2_dbg = format!("{turn2_res:?}");
+            let meta_json = serde_json::to_string(&relay.metadata()).expect("serialize metadata");
+            let saved_cfg_text = std::fs::read_to_string(&cfg_path).expect("read config.json");
+            for needle in [canary_turn1.as_str(), canary_turn2.as_str()] {
+                assert!(!dbg.contains(needle), "reasoning_content leaked into relay Debug");
+                assert!(
+                    !turn1_dbg.contains(needle),
+                    "reasoning_content leaked into Turn 1 Debug"
+                );
+                assert!(
+                    !turn2_dbg.contains(needle),
+                    "reasoning_content leaked into Turn 2 Debug"
+                );
+                assert!(!meta_json.contains(needle), "reasoning_content leaked into metadata");
+                assert!(
+                    !saved_cfg_text.contains(needle),
+                    "reasoning_content persisted into config.json"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_multiturn_mock_http_non_thinking_model_omits_reasoning_content_and_keeps_4096_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let captured_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_srv = Arc::clone(&captured_bodies);
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let turn_srv = Arc::clone(&turn_counter);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Some((_, _, body_bytes)) = read_http_request(&mut stream).await else {
+                    continue;
+                };
+                let req_json: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                captured_srv.lock().await.push(req_json);
+                let turn = turn_srv.fetch_add(1, Ordering::SeqCst);
+
+                let resp_body = if turn == 0 {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_chat_1",
+                                    "type": "function",
+                                    "function": { "name": "search_notes", "arguments": "{\"query\":\"q\"}" }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 15 }
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Plain chat answer."
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 80, "completion_tokens": 10 }
+                    })
+                    .to_string()
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let relay = AgentLlmRelay::new(&AgentLlmConfig {
+            provider: "deepseek".to_owned(),
+            base_url: format!("http://{addr}/v1"),
+            model: "deepseek-chat".to_owned(),
+            reasoning_effort: None,
+            api_key: "sk-ds-chat".to_owned(),
+            oauth: None,
+        })
+        .expect("build chat relay")
+        .with_retry_base_backoff(Duration::ZERO);
+
+        let t1 = relay
+            .complete(TunnelLlmCompleteRequest {
+                messages: vec![json!({"role": "user", "content": "Hi"})],
+                tools: vec![json!({"type": "function", "function": {"name": "search_notes"}})],
+                tool_choice: None,
+                temperature: Some(0.0),
+                max_tokens: Some(4096),
+                model: None,
+                prompt_cache_key: None,
+            })
+            .await;
+        match t1 {
+            TunnelPayload::LlmComplete(res) => assert_eq!(res.reasoning_content, None),
+            other => panic!("expected LlmComplete, got {other:?}"),
+        }
+
+        let t2 = relay
+            .complete(TunnelLlmCompleteRequest {
+                messages: vec![
+                    json!({"role": "user", "content": "Hi"}),
+                    json!({
+                        "role": "assistant",
+                        "content": null,
+                        "reasoning_content": "",
+                        "tool_calls": [{
+                            "id": "call_chat_1",
+                            "type": "function",
+                            "function": { "name": "search_notes", "arguments": "{\"query\":\"q\"}" }
+                        }]
+                    }),
+                    json!({
+                        "role": "tool",
+                        "tool_call_id": "call_chat_1",
+                        "name": "search_notes",
+                        "content": "hit"
+                    }),
+                ],
+                tools: vec![json!({"type": "function", "function": {"name": "search_notes"}})],
+                tool_choice: None,
+                temperature: Some(0.0),
+                max_tokens: Some(4096),
+                model: None,
+                prompt_cache_key: None,
+            })
+            .await;
+        match t2 {
+            TunnelPayload::LlmComplete(res) => {
+                assert_eq!(res.content.as_deref(), Some("Plain chat answer."));
+                assert_eq!(res.reasoning_content, None);
+            }
+            other => panic!("expected LlmComplete, got {other:?}"),
+        }
+
+        let recorded = captured_bodies.lock().await;
+        assert_eq!(recorded.len(), 2);
+        for req in recorded.iter() {
+            assert_eq!(req["max_tokens"].as_u64(), Some(4096));
+            for msg in req["messages"].as_array().expect("messages array") {
+                assert!(
+                    msg.get("reasoning_content").is_none(),
+                    "non-thinking model must not receive reasoning_content: {msg}"
+                );
+            }
+        }
     }
 }

@@ -5,6 +5,10 @@ use serde_json::{Value, json};
 /// runaway repetition loops are bounded.
 pub const DEFAULT_RUNAWAY_MAX_TOKENS: u32 = 4096;
 
+/// Minimum runaway completion token ceiling for reasoning/thinking models so extended
+/// chain-of-thought (`reasoning_content`) does not truncate `submit_answer` JSON payloads.
+pub const REASONING_MODEL_MIN_MAX_TOKENS: u32 = 8192;
+
 /// Official-source-backed provider prompt-caching strategy derived strictly from
 /// endpoint host and model ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,17 +119,78 @@ fn is_openrouter_explicit_cache_model(model: &str) -> bool {
     lower.starts_with("anthropic/") || lower.starts_with("alibaba/") || lower.starts_with("qwen/")
 }
 
+fn has_model_token(model_name: &str, target: &str) -> bool {
+    model_name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == target)
+}
+
 fn is_openai_reasoning_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
-    lower == "o1"
-        || lower.starts_with("o1-")
-        || lower == "o3"
-        || lower.starts_with("o3-")
-        || lower == "o4"
-        || lower.starts_with("o4-")
-        || lower == "gpt-5"
-        || lower.starts_with("gpt-5-")
-        || lower.starts_with("gpt-5.")
+    let model_name = lower.rsplit_once('/').map_or(lower.as_str(), |(_, tail)| tail);
+    let base_name = model_name.split_once(':').map_or(model_name, |(base, _)| base);
+    base_name == "o1"
+        || base_name.starts_with("o1-")
+        || base_name == "o3"
+        || base_name.starts_with("o3-")
+        || base_name == "o4"
+        || base_name.starts_with("o4-")
+        || base_name == "gpt-5"
+        || base_name.starts_with("gpt-5-")
+        || base_name.starts_with("gpt-5.")
+}
+
+/// Returns `true` when `model_id` on `api.openai.com` rejects custom `temperature` values
+/// (`o1`, `o3`, `o4`, `gpt-5` families).
+#[must_use]
+pub fn is_openai_fixed_temperature_model(base_url: &str, model_id: &str) -> bool {
+    extract_normalized_host(base_url).as_deref() == Some("api.openai.com") && is_openai_reasoning_model(model_id)
+}
+
+/// Returns `true` when `(base_url, model_id)` targets a DeepSeek thinking model that emits
+/// `reasoning_content` and requires echoing it back on multi-turn tool calls.
+#[must_use]
+pub fn is_deepseek_thinking_model(base_url: &str, model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let model_name = lower.rsplit_once('/').map_or(lower.as_str(), |(_, tail)| tail);
+    let is_deepseek =
+        lower.contains("deepseek") || extract_normalized_host(base_url).as_deref() == Some("api.deepseek.com");
+    if !is_deepseek {
+        return false;
+    }
+    model_name.contains("reasoner")
+        || model_name.contains("thinking")
+        || has_model_token(model_name, "pro")
+        || has_model_token(model_name, "r1")
+}
+
+/// Returns `true` when `model_id` denotes a reasoning/thinking model requiring expanded
+/// completion token headroom (`>= REASONING_MODEL_MIN_MAX_TOKENS`).
+#[must_use]
+pub fn is_reasoning_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let model_name = lower.rsplit_once('/').map_or(lower.as_str(), |(_, tail)| tail);
+    let is_deepseek = lower.contains("deepseek");
+    model_name.contains("reasoner")
+        || model_name.contains("thinking")
+        || (is_deepseek && has_model_token(model_name, "pro"))
+        || has_model_token(model_name, "r1")
+        || model_name.starts_with("qwq")
+        || is_openai_reasoning_model(model_id)
+}
+
+/// Returns `true` when an outbound assistant message should include `"reasoning_content"`.
+///
+/// Always emits non-empty `reasoning_content` when present; emits an empty string only for
+/// DeepSeek thinking models so non-DeepSeek OpenAI-compatible endpoints never receive
+/// unexpected null or empty `reasoning_content` fields.
+#[must_use]
+pub fn should_emit_reasoning_content(base_url: &str, model_id: &str, reasoning_content: Option<&str>) -> bool {
+    match reasoning_content {
+        Some(rc) if !rc.is_empty() => true,
+        Some(_) => is_deepseek_thinking_model(base_url, model_id),
+        None => false,
+    }
 }
 
 /// Classifies the provider prompt-caching strategy strictly from `(base_url, model)`.
@@ -557,5 +622,90 @@ mod tests {
             "completion_tokens": 50
         }));
         assert_eq!(clamped.cached_prompt_tokens, 500);
+    }
+
+    #[test]
+    fn reasoning_thinking_and_fixed_temperature_classifiers_match_provider_contracts() {
+        for model in [
+            "deepseek-reasoner",
+            "deepseek-v4-pro",
+            "deepseek-pro",
+            "deepseek/deepseek-v4-pro",
+            "deepseek/deepseek-r1",
+            "deepseek/r1-0528",
+        ] {
+            assert!(is_reasoning_model(model), "expected reasoning model: {model}");
+            assert!(
+                is_deepseek_thinking_model("https://api.deepseek.com/v1", model),
+                "expected DeepSeek thinking model: {model}"
+            );
+            assert!(should_emit_reasoning_content(
+                "https://api.deepseek.com/v1",
+                model,
+                Some("")
+            ));
+            assert!(should_emit_reasoning_content(
+                "https://api.deepseek.com/v1",
+                model,
+                Some("chain")
+            ));
+            assert!(!should_emit_reasoning_content(
+                "https://api.deepseek.com/v1",
+                model,
+                None
+            ));
+        }
+
+        for non_thinking in [
+            "deepseek-chat",
+            "deepseek-flash",
+            "deepseek-prover-v2",
+            "gpt-4o-mini",
+            "qwen-plus",
+            "r100-custom",
+        ] {
+            assert!(
+                !is_reasoning_model(non_thinking),
+                "unexpected reasoning model: {non_thinking}"
+            );
+            assert!(
+                !is_deepseek_thinking_model("https://api.deepseek.com/v1", non_thinking),
+                "unexpected DeepSeek thinking model: {non_thinking}"
+            );
+            assert!(!should_emit_reasoning_content(
+                "https://api.openai.com/v1",
+                non_thinking,
+                Some("")
+            ));
+        }
+
+        for oai_model in [
+            "o1",
+            "o1-mini",
+            "o3",
+            "o3-mini",
+            "o4-mini",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5.4",
+        ] {
+            assert!(is_reasoning_model(oai_model));
+            assert!(is_openai_fixed_temperature_model(
+                "https://api.openai.com/v1",
+                oai_model
+            ));
+        }
+        assert!(is_reasoning_model("openai/o4-mini"));
+        assert!(is_reasoning_model("openai/o3:nitro"));
+        assert!(is_reasoning_model("openai/o1:free"));
+        assert!(is_reasoning_model("openai/gpt-5:nitro"));
+        assert!(!is_openai_fixed_temperature_model(
+            "https://openrouter.ai/api/v1",
+            "openai/o4-mini"
+        ));
+        assert!(!is_openai_fixed_temperature_model(
+            "https://api.deepseek.com/v1",
+            "deepseek-reasoner"
+        ));
     }
 }

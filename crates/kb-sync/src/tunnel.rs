@@ -123,7 +123,8 @@ pub struct AgentLlmRelayMetadata {
 /// OpenAI-compatible chat completion request dispatched from the KB-RAG server to `kb-rag-agent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TunnelLlmCompleteRequest {
-    /// OpenAI-compatible `messages` array (`role`, `content`, `tool_calls`, `tool_call_id`, `name`).
+    /// OpenAI-compatible `messages` array (`role`, `content`, optional ephemeral `reasoning_content`,
+    /// `tool_calls`, `tool_call_id`, `name`).
     pub messages: Vec<Value>,
     /// Optional OpenAI-compatible tool definitions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -562,10 +563,17 @@ pub struct TunnelLlmTiming {
 }
 
 /// Parsed chat completion result returned by `kb-rag-agent` over the tunnel.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+///
+/// NOTE: `reasoning_content` is strictly ephemeral in-memory for the active multi-turn tool loop
+/// (required by DeepSeek thinking models) and must NEVER be logged or persisted. The custom
+/// [`std::fmt::Debug`] implementation redacts `reasoning_content` so formatting this struct or
+/// enclosing tunnel envelopes can never leak raw chain-of-thought into logs.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TunnelLlmCompleteResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<TunnelLlmToolCall>,
     #[serde(default)]
@@ -574,6 +582,22 @@ pub struct TunnelLlmCompleteResult {
     pub timing: Option<TunnelLlmTiming>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+}
+
+impl std::fmt::Debug for TunnelLlmCompleteResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelLlmCompleteResult")
+            .field("content", &self.content)
+            .field(
+                "reasoning_content",
+                &self.reasoning_content.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("tool_calls", &self.tool_calls)
+            .field("usage", &self.usage)
+            .field("timing", &self.timing)
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -655,6 +679,7 @@ mod tests {
 
         let payload = TunnelPayload::LlmComplete(TunnelLlmCompleteResult {
             content: Some("Answer".to_owned()),
+            reasoning_content: None,
             tool_calls: vec![TunnelLlmToolCall {
                 id: "call_1".to_owned(),
                 name: "submit_answer".to_owned(),
@@ -674,13 +699,68 @@ mod tests {
             model: Some("deepseek-chat".to_owned()),
         });
         let payload_json = serde_json::to_string(&payload).expect("serialize payload");
+        assert!(
+            !payload_json.contains("reasoning_content"),
+            "reasoning_content must be omitted on wire when None"
+        );
         let payload_decoded: TunnelPayload = serde_json::from_str(&payload_json).expect("deserialize payload");
         match payload_decoded {
             TunnelPayload::LlmComplete(res) => {
+                assert_eq!(res.reasoning_content, None);
                 assert_eq!(res.usage.cached_prompt_tokens, 40);
                 assert_eq!(res.tool_calls.len(), 1);
             }
             other => panic!("expected LlmComplete payload, got {other:?}"),
+        }
+
+        // Backwards compatibility: legacy TunnelLlmCompleteResult JSON without reasoning_content still decodes.
+        let legacy_result_json = json!({
+            "kind": "llm_complete",
+            "data": {
+                "content": "Legacy answer",
+                "usage": { "prompt_tokens": 10, "cached_prompt_tokens": 0, "completion_tokens": 5 }
+            }
+        });
+        let legacy_result: TunnelPayload =
+            serde_json::from_value(legacy_result_json).expect("decode legacy llm_complete result");
+        match legacy_result {
+            TunnelPayload::LlmComplete(res) => {
+                assert_eq!(res.content.as_deref(), Some("Legacy answer"));
+                assert_eq!(res.reasoning_content, None);
+            }
+            other => panic!("expected LlmComplete payload, got {other:?}"),
+        }
+
+        // Ephemeral reasoning_content round-trips cleanly when present (including empty string).
+        for rc in ["step-by-step reasoning", ""] {
+            let thinking_payload = TunnelPayload::LlmComplete(TunnelLlmCompleteResult {
+                content: None,
+                reasoning_content: Some(rc.to_owned()),
+                tool_calls: vec![TunnelLlmToolCall {
+                    id: "call_r1".to_owned(),
+                    name: "search_notes".to_owned(),
+                    arguments: json!({"query": "revenue"}),
+                }],
+                usage: TunnelLlmUsage::default(),
+                timing: None,
+                model: Some("deepseek-reasoner".to_owned()),
+            });
+            let encoded = serde_json::to_string(&thinking_payload).expect("serialize thinking payload");
+            let decoded: TunnelPayload = serde_json::from_str(&encoded).expect("deserialize thinking payload");
+            let dbg = format!("{decoded:?}");
+            if !rc.is_empty() {
+                assert!(
+                    !dbg.contains(rc),
+                    "Debug output must redact ephemeral reasoning_content: {dbg}"
+                );
+            }
+            assert!(dbg.contains("[REDACTED]"));
+            match decoded {
+                TunnelPayload::LlmComplete(res) => {
+                    assert_eq!(res.reasoning_content.as_deref(), Some(rc));
+                }
+                other => panic!("expected LlmComplete payload, got {other:?}"),
+            }
         }
     }
 
