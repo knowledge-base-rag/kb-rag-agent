@@ -25,7 +25,7 @@ Most AI note tools ask you to upload your entire Obsidian vault or company folde
 
 </details>
 
-See [THREAT_MODEL.md](THREAT_MODEL.md) for an honest breakdown of what stays on your machine vs. what traverses TLS when connected to a control plane, [SECURITY.md](SECURITY.md) for vulnerability reporting, and [CHANGELOG.md](CHANGELOG.md) for full `v0.12.0` release notes.
+See [THREAT_MODEL.md](THREAT_MODEL.md) for an honest breakdown of what stays on your machine vs. what traverses TLS when connected to a control plane, [SECURITY.md](SECURITY.md) for vulnerability reporting, and [CHANGELOG.md](CHANGELOG.md) for full `v0.12.1` release notes.
 
 ### Verifiable Benchmark Proof ([`kb-eval-bench v0.3.0`](https://github.com/knowledge-base-rag/kb-eval-bench))
 
@@ -388,10 +388,10 @@ sha256sum -c SHA256SUMS.txt
 gh attestation verify kb-rag-agent-macos-aarch64.tar.gz --repo knowledge-base-rag/kb-rag-agent
 
 # Verify the GHCR multi-arch container image (SLSA provenance + attached SBOM)
-gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.0 \
+gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.1 \
   --repo knowledge-base-rag/kb-rag-agent
 docker buildx imagetools inspect --format '{{json .SBOM}}' \
-  ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.0
+  ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.1
 
 # Run the full local test and supply-chain check suite
 cargo fmt --all -- --check
@@ -412,5 +412,5 @@ cargo build --release --locked -p kb-agent --bin kb-rag-agent
 - [SECURITY.md](SECURITY.md) — Vulnerability disclosure policy and supported versions.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup, security invariants, and contribution guidelines.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Contributor Covenant v2.1 community standards.
-- [CHANGELOG.md](CHANGELOG.md) — Release history and `v0.12.0` release notes.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and `v0.12.1` release notes.
 - Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
