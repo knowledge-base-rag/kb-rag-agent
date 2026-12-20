@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-20
+
+### Added
+
+- **Ephemeral `reasoning_content` pass-through & reasoning model gating in Agent LLM Relay (`#41`):**
+  - Added optional ephemeral `reasoning_content` to `kb_sync::tunnel::TunnelLlmCompleteResult` (`serde(default, skip_serializing_if = "Option::is_none")` with redacted `Debug` output) and shared reasoning/thinking/fixed-temperature model helpers in `kb_sync::llm_cache` (including OpenRouter `:variant` suffix handling).
+  - Parsed `choices[0].message.reasoning_content` in `kb_agent::llm_relay`, sanitized outbound assistant messages without emitting `null`/empty fields on non-thinking models, omitted `temperature` on `api.openai.com` fixed-temperature reasoning models, raised the outbound completion token floor to `8192` (`REASONING_MODEL_MIN_MAX_TOKENS`) for reasoning/thinking models, and preserved strict zero-retention with deterministic unit and mock-HTTP multi-turn tests.
+
+### Changed
+
+- **README benchmark metrics & patch release (`#40`):**
+  - Synced refreshed `kb-eval-bench` `v0.12.0` headline metrics in `README.md` (`obsidian_help_v1` `100.0%` verified / `$0.00644` / `3,478ms` p50; `scale_kb_v2` `97.9%` verified / `100%` `pass^3` / `6/6` strict live mutations / `$0.00553` / `3,049ms` p50) and bumped workspace crates (`kb-agent`, `kb-vault`, `kb-sync`) to `0.12.1`.
+
 ## [0.12.0] - 2026-12-19
 
 ### Added
@@ -98,7 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Defense-in-depth filesystem security:** Non-overridable hardcoded credential file blocking, `.kb-rag-ignore` support, TOCTOU-resistant canonical symlink containment, per-mount isolation, and confined `_staging/` drafts.
 - **Cross-platform packaging & verified updates:** Zero-sudo background services (`launchd`, `systemd --user`, Windows Task Scheduler), Unix/Windows installers, multi-arch Docker image (`linux/amd64`, `linux/arm64`), and SHA-256 verified self-updater with rollback.
 
-[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.9.0...v0.10.0
