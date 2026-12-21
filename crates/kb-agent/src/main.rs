@@ -374,20 +374,22 @@ struct RunArgs {
     /// Heartbeat and mount-sentinel check interval in seconds.
     #[arg(long, default_value_t = 30, env = "KB_RAG_HEARTBEAT_SECS")]
     heartbeat_secs: u64,
-    /// Opt in to automatic idle background self-updates (disabled by default for corporate/managed laptop safety; overrides config.json `auto_update`).
+    /// Opt in to automatic idle and remote background self-updates (disabled by default for corporate/managed laptop safety; overrides config.json `auto_update`, overridden by `--no-auto-update`).
     #[arg(
         long,
         default_value_t = false,
         env = "KB_RAG_AUTO_UPDATE",
-        conflicts_with = "no_auto_update"
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
     )]
     auto_update: bool,
-    /// Explicitly disable automatic background self-updates (overrides config.json `auto_update`).
+    /// Explicitly disable automatic and remote background self-updates (takes precedence over `--auto-update`, `KB_RAG_AUTO_UPDATE`, and config.json `auto_update`).
     #[arg(
         long,
         default_value_t = false,
         env = "KB_RAG_NO_AUTO_UPDATE",
-        conflicts_with = "auto_update"
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
     )]
     no_auto_update: bool,
     #[arg(long, env = "KB_RAG_SERVER")]
@@ -1893,6 +1895,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                                     current_platform,
                                     current_exe.as_ref(),
                                     in_docker,
+                                    auto_update_enabled,
                                     update_in_progress,
                                     &trigger_check_tx,
                                     req,
@@ -2026,7 +2029,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
 
             if check {
                 if let Some(manifest) = sha256sums_manifest.as_deref() {
-                    let _ = resolve_expected_sha256(&meta, Some(manifest))?;
+                    let _ = resolve_expected_sha256(&meta, Some(platform.updater_asset_name()), Some(manifest))?;
                 }
                 if newer {
                     println!(
@@ -2054,6 +2057,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 AGENT_VERSION,
                 &current_exe,
                 force,
+                Some(platform.updater_asset_name()),
                 sha256sums_manifest.as_deref(),
             )
             .await?;
@@ -4550,11 +4554,13 @@ struct CompletedRemoteUpdateCheck {
 
 /// Non-blocking first stage for `TriggerUpdate`: rejects immediate preconditions synchronously,
 /// otherwise spawns a bounded (8s) HTTP check task so `Run`'s `select!` loop never stalls.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_remote_update_check(
     http_client: &AgentClient,
     current_platform: Option<AgentPlatform>,
     current_exe: Option<&PathBuf>,
     in_docker: bool,
+    auto_update_enabled: bool,
     update_in_progress: bool,
     completed_tx: &mpsc::Sender<CompletedRemoteUpdateCheck>,
     req: UpdateTriggerRequest,
@@ -4575,6 +4581,16 @@ fn dispatch_remote_update_check(
             current_version: AGENT_VERSION.to_owned(),
             target_version: req.target_version,
             message: "Auto-update is disabled inside Docker containers. Pull the latest ghcr.io/knowledge-base-rag/kb-rag-agent image instead.".to_owned(),
+        });
+        return;
+    }
+
+    if !auto_update_enabled {
+        let _ = req.reply_tx.send(TunnelUpdateStatusResult {
+            status: "disabled".to_owned(),
+            current_version: AGENT_VERSION.to_owned(),
+            target_version: req.target_version,
+            message: "Remote and idle self-update is disabled (opt-in required). Start `kb-rag-agent run --auto-update` (or set `\"auto_update\": true` in config.json), or run `kb-rag-agent update` locally.".to_owned(),
         });
         return;
     }
@@ -5676,6 +5692,66 @@ mod tests {
                 ));
             }
             other => panic!("expected Run, got {other:?}"),
+        }
+
+        // Passing both `--auto-update` and `--no-auto-update` (e.g. env opt-in + CLI disable) parses cleanly
+        // and `--no-auto-update` takes fail-safe precedence.
+        let parsed_run_both = Cli::try_parse_from(["kb-rag-agent", "run", "--auto-update", "--no-auto-update"])
+            .expect("parse both flags without conflict");
+        match parsed_run_both.command {
+            Commands::Run(args) => {
+                assert!(args.auto_update);
+                assert!(args.no_auto_update);
+                assert!(!resolve_idle_auto_update_enabled(
+                    Some(true),
+                    args.auto_update,
+                    args.no_auto_update,
+                    false,
+                    true,
+                    true
+                ));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        // BoolishValueParser accepts numeric env values ("1"/"0") documented in README/THREAT_MODEL.
+        {
+            use clap::builder::TypedValueParser;
+            let parser = clap::builder::BoolishValueParser::new();
+            let cmd = clap::Command::new("test");
+            let arg = clap::Arg::new("auto-update");
+            assert!(parser.parse_ref(&cmd, Some(&arg), std::ffi::OsStr::new("1")).unwrap());
+            assert!(!parser.parse_ref(&cmd, Some(&arg), std::ffi::OsStr::new("0")).unwrap());
+        }
+
+        // Remote TriggerUpdate RPC fails closed when opt-in auto_update_enabled is false.
+        {
+            use kb_agent::client::AgentClient;
+            use kb_agent::updater::UpdateTriggerRequest;
+            use tokio::sync::{mpsc, oneshot};
+
+            use super::dispatch_remote_update_check;
+
+            let client = AgentClient::new("http://127.0.0.1:1", "kbr_live_test").unwrap();
+            let (completed_tx, _completed_rx) = mpsc::channel(1);
+            let (reply_tx, mut reply_rx) = oneshot::channel();
+            let exe = PathBuf::from("/usr/local/bin/kb-rag-agent");
+            dispatch_remote_update_check(
+                &client,
+                Some(kb_sync::protocol::AgentPlatform::LinuxX86_64),
+                Some(&exe),
+                false,
+                false,
+                false,
+                &completed_tx,
+                UpdateTriggerRequest {
+                    target_version: Some("99.0.0".to_owned()),
+                    force: true,
+                    reply_tx,
+                },
+            );
+            let reply = reply_rx.try_recv().expect("immediate disabled reply");
+            assert_eq!(reply.status, "disabled");
         }
 
         // Config default `auto_update: None` is disabled; explicit `Some(true)` opts in.

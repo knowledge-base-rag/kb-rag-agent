@@ -302,9 +302,11 @@ pub fn normalize_sha256_hex(raw: &str) -> Result<String> {
 
 /// Strictly parse a GNU `SHA256SUMS.txt` manifest into a map of `asset_name -> lowercase sha256`.
 ///
-/// Fails closed when the manifest is empty, contains malformed lines, has invalid digests,
-/// or declares conflicting digests for the same asset name.
+/// Strips an optional leading UTF-8 BOM (common on Windows PowerShell/Notepad) and fails closed
+/// when the manifest is empty, contains malformed lines, has invalid digests, or declares
+/// conflicting digests for the same asset name.
 pub fn parse_sha256sums(manifest: &str) -> Result<BTreeMap<String, String>> {
+    let manifest = manifest.strip_prefix('\u{feff}').unwrap_or(manifest);
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
     for (idx, raw_line) in manifest.lines().enumerate() {
         let line_no = idx + 1;
@@ -353,22 +355,26 @@ pub fn lookup_sha256sums_entry(manifest: &str, asset_name: &str) -> Result<Strin
         .with_context(|| format!("SHA256SUMS.txt is missing an entry for '{target}'; refusing unverified update"))
 }
 
-/// Read a local `SHA256SUMS.txt` manifest file with strict size bounds, failing closed if missing or empty.
+/// Read a local `SHA256SUMS.txt` manifest file (or FIFO/process-substitution stream) with strict
+/// bounded streaming I/O, failing closed if missing, empty, oversized, or syntactically invalid.
 pub fn read_sha256sums_file(path: &Path) -> Result<String> {
-    let meta =
-        std::fs::metadata(path).with_context(|| format!("failed to read SHA256SUMS.txt at '{}'", path.display()))?;
-    if meta.len() == 0 {
+    let file = File::open(path).with_context(|| format!("failed to open SHA256SUMS.txt at '{}'", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_SHA256SUMS_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read SHA256SUMS.txt at '{}'", path.display()))?;
+    if buf.is_empty() {
         bail!("SHA256SUMS.txt at '{}' is empty", path.display());
     }
-    if meta.len() > MAX_SHA256SUMS_BYTES {
+    if buf.len() as u64 > MAX_SHA256SUMS_BYTES {
         bail!(
             "SHA256SUMS.txt at '{}' exceeds maximum size limit ({} bytes)",
             path.display(),
             MAX_SHA256SUMS_BYTES
         );
     }
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read UTF-8 SHA256SUMS.txt at '{}'", path.display()))?;
+    let content =
+        String::from_utf8(buf).with_context(|| format!("SHA256SUMS.txt at '{}' is not valid UTF-8", path.display()))?;
     // Validate syntax immediately so callers fail closed before any network I/O.
     let _ = parse_sha256sums(&content)?;
     Ok(content)
@@ -413,8 +419,14 @@ pub fn verify_file_against_sha256sums(manifest: &str, asset_name: &str, path: &P
 }
 
 /// Resolve and cross-check the expected SHA-256 digest from server metadata and an optional
-/// `SHA256SUMS.txt` manifest. Always fails closed on missing, invalid, or disagreeing digests.
-pub fn resolve_expected_sha256(meta: &AgentUpdateCheckResponse, sha256sums: Option<&str>) -> Result<String> {
+/// `SHA256SUMS.txt` manifest. When `expected_asset_name` is supplied (pinned to
+/// [`AgentPlatform::updater_asset_name`]), also refuses any mismatched or missing server
+/// `asset_name`. Always fails closed on missing, invalid, or disagreeing digests.
+pub fn resolve_expected_sha256(
+    meta: &AgentUpdateCheckResponse,
+    expected_asset_name: Option<&str>,
+    sha256sums: Option<&str>,
+) -> Result<String> {
     let server_sha_raw = meta
         .sha256
         .as_deref()
@@ -424,17 +436,25 @@ pub fn resolve_expected_sha256(meta: &AgentUpdateCheckResponse, sha256sums: Opti
     let server_sha =
         normalize_sha256_hex(server_sha_raw).context("refusing update: server returned invalid SHA-256 digest")?;
 
+    let server_asset = meta.asset_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(expected_asset) = expected_asset_name {
+        let actual_asset =
+            server_asset.context("server update response missing asset_name required to verify platform asset")?;
+        if actual_asset != expected_asset {
+            bail!(
+                "refusing update: server returned asset '{actual_asset}', expected platform asset '{expected_asset}'"
+            );
+        }
+    }
+
     if let Some(manifest) = sha256sums {
-        let asset_name = meta
-            .asset_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let lookup_asset = expected_asset_name
+            .or(server_asset)
             .context("server update response missing asset_name required to verify SHA256SUMS.txt")?;
-        let manifest_sha = lookup_sha256sums_entry(manifest, asset_name)?;
+        let manifest_sha = lookup_sha256sums_entry(manifest, lookup_asset)?;
         if manifest_sha != server_sha {
             bail!(
-                "SHA256SUMS.txt mismatch for '{asset_name}': manifest has {manifest_sha}, server advertised {server_sha}"
+                "SHA256SUMS.txt mismatch for '{lookup_asset}': manifest has {manifest_sha}, server advertised {server_sha}"
             );
         }
     }
@@ -749,17 +769,19 @@ pub async fn prepare_staged_update(
     target_exe: &Path,
     force: bool,
 ) -> Result<StagedUpdate> {
-    prepare_staged_update_with_sha256sums(client, meta, current_version, target_exe, force, None).await
+    prepare_staged_update_with_sha256sums(client, meta, current_version, target_exe, force, None, None).await
 }
 
-/// Variant of [`prepare_staged_update`] that additionally cross-verifies the downloaded archive
-/// against an explicit `SHA256SUMS.txt` manifest before staging or swapping any binary.
+/// Variant of [`prepare_staged_update`] that additionally pins the expected platform asset name
+/// and cross-verifies against an explicit `SHA256SUMS.txt` manifest before downloading, staging,
+/// or swapping any binary.
 pub async fn prepare_staged_update_with_sha256sums(
     client: &AgentClient,
     meta: &AgentUpdateCheckResponse,
     current_version: &str,
     target_exe: &Path,
     force: bool,
+    expected_asset_name: Option<&str>,
     sha256sums: Option<&str>,
 ) -> Result<StagedUpdate> {
     if !meta.available {
@@ -771,7 +793,7 @@ pub async fn prepare_staged_update_with_sha256sums(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .context("server update response missing latest_version")?;
-    let sha256 = resolve_expected_sha256(meta, sha256sums)?;
+    let sha256 = resolve_expected_sha256(meta, expected_asset_name, sha256sums)?;
     let download_path = meta
         .download_path
         .as_deref()
@@ -799,19 +821,9 @@ pub async fn prepare_staged_update_with_sha256sums(
         "downloading verified kb-rag-agent update"
     );
 
+    // `sha256` is already cross-verified against `sha256sums` (when supplied) above, and
+    // `download_and_verify_gz` computes SHA-256 incrementally while streaming and fails closed.
     download_and_verify_gz(client, download_path, &sha256, &gz_path).await?;
-    if let Some(manifest) = sha256sums {
-        let asset_name = meta
-            .asset_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .context("server update response missing asset_name required to verify SHA256SUMS.txt")?;
-        if let Err(err) = verify_file_against_sha256sums(manifest, asset_name, &gz_path) {
-            let _ = std::fs::remove_file(&gz_path);
-            return Err(err);
-        }
-    }
 
     let gz_for_unpack = gz_path.clone();
     let staged_for_unpack = staged_path.clone();
@@ -866,7 +878,16 @@ pub async fn check_and_stage_update(
     if !force && !is_newer_version(current_version, latest) {
         return Ok(None);
     }
-    let staged = prepare_staged_update(client, &meta, current_version, target_exe, force).await?;
+    let staged = prepare_staged_update_with_sha256sums(
+        client,
+        &meta,
+        current_version,
+        target_exe,
+        force,
+        Some(platform.updater_asset_name()),
+        None,
+    )
+    .await?;
     Ok(Some(staged))
 }
 
@@ -1285,9 +1306,16 @@ mod tests {
         let other_sha = sha256_hex(b"other-platform-archive");
 
         let manifest = format!(
-            "# Release checksums\n{}  kb-rag-agent-linux-x86_64.gz\n{} *./kb-rag-agent-macos-aarch64.gz\n",
+            "\u{feff}# Release checksums\n{}  kb-rag-agent-linux-x86_64.gz\n{} *./kb-rag-agent-macos-aarch64.gz\n",
             valid_sha.to_uppercase(),
             other_sha,
+        );
+        // Also verify UTF-8 BOM right at the start of a digest line (Windows PowerShell/Notepad).
+        let bom_digest_manifest = format!("\u{feff}{valid_sha}  kb-rag-agent-linux-x86_64.gz\n");
+        assert_eq!(
+            lookup_sha256sums_entry(&bom_digest_manifest, "kb-rag-agent-linux-x86_64.gz")
+                .expect("leading UTF-8 BOM on digest line parses cleanly"),
+            valid_sha
         );
 
         // 1. Valid checksum (case-insensitive hex + GNU `*` / `./` prefixes) passes.
@@ -1392,6 +1420,7 @@ mod tests {
             "0.12.1",
             &current_exe,
             false,
+            Some("kb-rag-agent-linux-x86_64.gz"),
             Some(&missing_manifest),
         )
         .await
@@ -1399,7 +1428,16 @@ mod tests {
         assert!(err.to_string().contains("missing an entry"));
         assert!(!staged_binary_path(&current_exe).exists());
 
-        // 2. Tampered checksum in SHA256SUMS.txt aborts before staging.
+        // 2. Cross-platform asset substitution aborts even when SHA256SUMS.txt contains the substituted asset.
+        let cross_platform_err = resolve_expected_sha256(
+            &meta,
+            Some("kb-rag-agent-macos-aarch64.gz"),
+            Some(&format!("{valid_sha}  kb-rag-agent-linux-x86_64.gz\n")),
+        )
+        .expect_err("mismatched platform asset_name must fail closed");
+        assert!(cross_platform_err.to_string().contains("expected platform asset"));
+
+        // 3. Tampered checksum in SHA256SUMS.txt aborts before staging.
         let tampered_manifest = format!("{}  kb-rag-agent-linux-x86_64.gz\n", "b".repeat(64));
         let err = prepare_staged_update_with_sha256sums(
             &client,
@@ -1407,6 +1445,7 @@ mod tests {
             "0.12.1",
             &current_exe,
             false,
+            Some("kb-rag-agent-linux-x86_64.gz"),
             Some(&tampered_manifest),
         )
         .await
@@ -1414,12 +1453,19 @@ mod tests {
         assert!(err.to_string().contains("SHA256SUMS.txt mismatch"));
         assert!(!staged_binary_path(&current_exe).exists());
 
-        // 3. Valid SHA256SUMS.txt entry passes full download + verify + pre-flight staging.
+        // 4. Valid SHA256SUMS.txt entry passes full download + verify + pre-flight staging.
         let valid_manifest = format!("{valid_sha}  kb-rag-agent-linux-x86_64.gz\n");
-        let staged =
-            prepare_staged_update_with_sha256sums(&client, &meta, "0.12.1", &current_exe, false, Some(&valid_manifest))
-                .await
-                .expect("valid SHA256SUMS.txt stages cleanly");
+        let staged = prepare_staged_update_with_sha256sums(
+            &client,
+            &meta,
+            "0.12.1",
+            &current_exe,
+            false,
+            Some("kb-rag-agent-linux-x86_64.gz"),
+            Some(&valid_manifest),
+        )
+        .await
+        .expect("valid SHA256SUMS.txt stages cleanly");
         assert_eq!(staged.target_version, "0.13.0");
         assert!(staged.staged_path.exists());
 

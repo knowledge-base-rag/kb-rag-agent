@@ -349,12 +349,22 @@ jobs:
                   codesign --verify --strict --verbose=2 "$BIN_PATH"
 
                   if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+                      NOTARY_JSON="${WORK_DIR}/notary-result.json"
                       ditto -c -k --keepParent "$BIN_PATH" "$NOTARY_ZIP"
                       xcrun notarytool submit "$NOTARY_ZIP" \
                           --apple-id "$APPLE_ID" \
                           --password "$APPLE_APP_PASSWORD" \
                           --team-id "$APPLE_TEAM_ID" \
-                          --wait
+                          --output-format json \
+                          --wait > "$NOTARY_JSON"
+                      NOTARY_STATUS="$(jq -r '.status // empty' "$NOTARY_JSON")"
+                      NOTARY_ID="$(jq -r '.id // empty' "$NOTARY_JSON")"
+                      echo "Apple notarization result: id=${NOTARY_ID:-unknown}, status=${NOTARY_STATUS:-unknown}"
+                      if [ "$NOTARY_STATUS" != "Accepted" ]; then
+                          echo "::error::Apple notarization failed with status '${NOTARY_STATUS:-unknown}' (submission id: ${NOTARY_ID:-unknown})."
+                          cat "$NOTARY_JSON"
+                          exit 1
+                      fi
                       echo "macOS binary notarized cleanly via Apple notarytool (ticket published online for Gatekeeper)."
                   else
                       echo "Signed with Developer ID; skipping Apple notarization because APPLE_ID/APPLE_APP_PASSWORD/APPLE_TEAM_ID are not all configured."
