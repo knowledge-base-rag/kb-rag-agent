@@ -70,11 +70,11 @@ Zero-Retention Privacy Summary:
 - Outbound-only HTTPS (port 443): zero open router/firewall ports required.
 
 Logs, Updates & Uninstall:
-- Auto-Update: Enabled by default when idle (SHA-256 verified, zero MOTW
-               SmartScreen re-prompts, automatic crash rollback). You can also
-               click "Update Agent Now" in Vault Health, run
-               `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe update --check`,
-               or disable with `"auto_update": false` in config.json.
+- Auto-Update: Opt-in (disabled by default for managed/corporate PC safety).
+               Run `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe update` (SHA-256
+               verified, zero MOTW SmartScreen re-prompts, automatic crash rollback)
+               anytime locally. Opt in to idle & Vault Health remote updates with
+               `--auto-update` or `"auto_update": true` in config.json.
 - Logs:      %LOCALAPPDATA%\kb-rag-agent\logs\agent.log
 - Releases:  https://github.com/knowledge-base-rag/kb-rag-agent/releases
 - Issues:    https://github.com/knowledge-base-rag/kb-rag-agent/issues
@@ -137,10 +137,11 @@ Logs, Updates & Uninstall:
 - 纯出站 HTTPS (443)：无需配置路由器端口映射或公网 IP。
 
 日志、更新与卸载 / 日誌、更新與解除安裝：
-- 自动更新：默认在空闲时自动更新（SHA-256 校验、无 SmartScreen 重复提示、
-            启动异常自动回滚）；也可在网页 Vault Health 一键更新，或运行
-            `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe update --check`
-            （可在 config.json 中设置 `"auto_update": false` 关闭）。
+- 自动更新：默认关闭（按需开启，保障企业/受管电脑安全）；可随时在本地终端运行
+            `%LOCALAPPDATA%\kb-rag-agent\kb-rag-agent.exe update`
+            （SHA-256 校验、无 SmartScreen 重复提示、启动异常自动回滚）；如需开启空闲及
+            Vault Health 远程自动更新，请添加 `--auto-update` 或在 config.json 中设置
+            `"auto_update": true`。
 - 运行日志：%LOCALAPPDATA%\kb-rag-agent\logs\agent.log
 - 版本下载：https://github.com/knowledge-base-rag/kb-rag-agent/releases
 - 问题反馈：https://github.com/knowledge-base-rag/kb-rag-agent/issues

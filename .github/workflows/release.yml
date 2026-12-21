@@ -258,6 +258,168 @@ jobs:
                   KB_RAG_AGENT_RELEASE_VERSION: ${{ needs.prepare.outputs.docker_version }}
               run: cargo build --release --locked --target ${{ matrix.target }} -p kb-agent --bin kb-rag-agent
 
+            - name: Strip Unix release binary before optional signing
+              if: matrix.archive_type == 'tar.gz'
+              shell: bash
+              env:
+                  EXPECTED_VERSION: ${{ needs.prepare.outputs.docker_version }}
+              run: |
+                  set -euo pipefail
+                  BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.binary_name }}"
+
+                  if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+                      strip "$BIN_PATH"
+                      VERSION_OUT=$("$BIN_PATH" --version)
+                      echo "Built binary version: $VERSION_OUT"
+                      if ! echo "$VERSION_OUT" | grep -Fq "$EXPECTED_VERSION"; then
+                          echo "::error::Expected binary version '$EXPECTED_VERSION', got '$VERSION_OUT'"
+                          exit 1
+                      fi
+                  elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+                      if command -v aarch64-linux-musl-strip >/dev/null 2>&1; then
+                          aarch64-linux-musl-strip "$BIN_PATH"
+                      fi
+                  elif [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+                      strip -x "$BIN_PATH"
+                      VERSION_OUT=$("$BIN_PATH" --version)
+                      echo "Built binary version: $VERSION_OUT"
+                      if ! echo "$VERSION_OUT" | grep -Fq "$EXPECTED_VERSION"; then
+                          echo "::error::Expected binary version '$EXPECTED_VERSION', got '$VERSION_OUT'"
+                          exit 1
+                      fi
+                  elif [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+                      strip -x "$BIN_PATH"
+                  fi
+
+            # Conditional macOS Developer ID signing & notarization (stays green when secrets are unset).
+            # Provision MACOS_SIGNING_CERT_P12 (+ MACOS_SIGNING_CERT_PASSWORD, optional MACOS_SIGNING_IDENTITY)
+            # and APPLE_ID / APPLE_APP_PASSWORD / APPLE_TEAM_ID repository secrets to enable signed/notarized releases.
+            - name: Sign and notarize macOS binary (conditional on secrets)
+              if: matrix.os == 'macos-15'
+              shell: bash
+              env:
+                  MACOS_SIGNING_CERT_P12: ${{ secrets.MACOS_SIGNING_CERT_P12 }}
+                  MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+                  MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+                  APPLE_ID: ${{ secrets.APPLE_ID }}
+                  APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+                  APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+              run: |
+                  set -euo pipefail
+                  if [ -z "${MACOS_SIGNING_CERT_P12:-}" ]; then
+                      echo "Skipping macOS Developer ID signing: MACOS_SIGNING_CERT_P12 secret is not configured."
+                      exit 0
+                  fi
+
+                  BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.binary_name }}"
+                  WORK_DIR="$(mktemp -d)"
+                  KEYCHAIN_PATH="${WORK_DIR}/kb-rag-signing.keychain-db"
+                  KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+                  P12_PATH="${WORK_DIR}/cert.p12"
+                  NOTARY_ZIP="${WORK_DIR}/kb-rag-agent-notary.zip"
+
+                  cleanup() {
+                      security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+                      rm -rf "$WORK_DIR"
+                  }
+                  trap cleanup EXIT
+
+                  printf '%s' "$MACOS_SIGNING_CERT_P12" | base64 --decode > "$P12_PATH"
+                  security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+                  security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+                  security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+                  security import "$P12_PATH" \
+                      -k "$KEYCHAIN_PATH" \
+                      -P "${MACOS_SIGNING_CERT_PASSWORD:-}" \
+                      -T /usr/bin/codesign \
+                      -T /usr/bin/security
+                  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+                  security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+                  SIGN_IDENTITY="${MACOS_SIGNING_IDENTITY:-}"
+                  if [ -z "$SIGN_IDENTITY" ]; then
+                      SIGN_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+                  fi
+                  if [ -z "$SIGN_IDENTITY" ]; then
+                      echo "::error::Could not find a 'Developer ID Application' identity in MACOS_SIGNING_CERT_P12."
+                      exit 1
+                  fi
+
+                  codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$BIN_PATH"
+                  codesign --verify --strict --verbose=2 "$BIN_PATH"
+
+                  if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+                      NOTARY_JSON="${WORK_DIR}/notary-result.json"
+                      ditto -c -k --keepParent "$BIN_PATH" "$NOTARY_ZIP"
+                      xcrun notarytool submit "$NOTARY_ZIP" \
+                          --apple-id "$APPLE_ID" \
+                          --password "$APPLE_APP_PASSWORD" \
+                          --team-id "$APPLE_TEAM_ID" \
+                          --output-format json \
+                          --wait > "$NOTARY_JSON"
+                      NOTARY_STATUS="$(jq -r '.status // empty' "$NOTARY_JSON")"
+                      NOTARY_ID="$(jq -r '.id // empty' "$NOTARY_JSON")"
+                      echo "Apple notarization result: id=${NOTARY_ID:-unknown}, status=${NOTARY_STATUS:-unknown}"
+                      if [ "$NOTARY_STATUS" != "Accepted" ]; then
+                          echo "::error::Apple notarization failed with status '${NOTARY_STATUS:-unknown}' (submission id: ${NOTARY_ID:-unknown})."
+                          cat "$NOTARY_JSON"
+                          exit 1
+                      fi
+                      echo "macOS binary notarized cleanly via Apple notarytool (ticket published online for Gatekeeper)."
+                  else
+                      echo "Signed with Developer ID; skipping Apple notarization because APPLE_ID/APPLE_APP_PASSWORD/APPLE_TEAM_ID are not all configured."
+                  fi
+
+            # Conditional Windows Authenticode signing (stays green when secrets are unset).
+            # Provision WINDOWS_SIGNING_CERT_PFX (+ WINDOWS_SIGNING_CERT_PASSWORD, optional WINDOWS_TIMESTAMP_URL)
+            # repository secrets to automatically sign kb-rag-agent.exe before packaging.
+            - name: Sign Windows binary with Authenticode (conditional on secrets)
+              if: matrix.os == 'windows-latest'
+              shell: pwsh
+              env:
+                  WINDOWS_SIGNING_CERT_PFX: ${{ secrets.WINDOWS_SIGNING_CERT_PFX }}
+                  WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+                  WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+              run: |
+                  $ErrorActionPreference = 'Stop'
+                  if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERT_PFX)) {
+                      Write-Host "Skipping Windows Authenticode signing: WINDOWS_SIGNING_CERT_PFX secret is not configured."
+                      exit 0
+                  }
+
+                  $binPath = (Resolve-Path "target/${{ matrix.target }}/release/${{ matrix.binary_name }}").Path
+                  $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+                      Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+                      Sort-Object FullName -Descending |
+                      Select-Object -First 1 -ExpandProperty FullName
+                  if (-not $signtool) {
+                      throw "signtool.exe not found in Windows SDK."
+                  }
+
+                  $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) {
+                      "http://timestamp.digicert.com"
+                  } else {
+                      $env:WINDOWS_TIMESTAMP_URL
+                  }
+
+                  $pfxPath = Join-Path ([System.IO.Path]::GetTempPath()) ("kb-rag-signing-" + [System.Guid]::NewGuid().ToString("N") + ".pfx")
+                  try {
+                      [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_SIGNING_CERT_PFX))
+                      $signArgs = @("sign", "/fd", "SHA256", "/td", "SHA256", "/tr", $timestampUrl, "/f", $pfxPath)
+                      if (-not [string]::IsNullOrEmpty($env:WINDOWS_SIGNING_CERT_PASSWORD)) {
+                          $signArgs += @("/p", $env:WINDOWS_SIGNING_CERT_PASSWORD)
+                      }
+                      $signArgs += $binPath
+                      & $signtool @signArgs
+                      if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+
+                      & $signtool verify /pa /v $binPath
+                      if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
+                      Write-Host "Windows binary Authenticode signed and verified cleanly."
+                  } finally {
+                      Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+                  }
+
             - name: Package Windows client bundle
               if: matrix.archive_type == 'zip'
               shell: pwsh
@@ -302,38 +464,12 @@ jobs:
                       $inStream.Dispose()
                   }
 
-            - name: Strip and package Unix archive
+            - name: Package Unix archive
               if: matrix.archive_type == 'tar.gz'
               shell: bash
-              env:
-                  EXPECTED_VERSION: ${{ needs.prepare.outputs.docker_version }}
               run: |
                   set -euo pipefail
                   BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.binary_name }}"
-
-                  if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-                      strip "$BIN_PATH"
-                      VERSION_OUT=$("$BIN_PATH" --version)
-                      echo "Built binary version: $VERSION_OUT"
-                      if ! echo "$VERSION_OUT" | grep -Fq "$EXPECTED_VERSION"; then
-                          echo "::error::Expected binary version '$EXPECTED_VERSION', got '$VERSION_OUT'"
-                          exit 1
-                      fi
-                  elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-                      if command -v aarch64-linux-musl-strip >/dev/null 2>&1; then
-                          aarch64-linux-musl-strip "$BIN_PATH"
-                      fi
-                  elif [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
-                      strip -x "$BIN_PATH"
-                      VERSION_OUT=$("$BIN_PATH" --version)
-                      echo "Built binary version: $VERSION_OUT"
-                      if ! echo "$VERSION_OUT" | grep -Fq "$EXPECTED_VERSION"; then
-                          echo "::error::Expected binary version '$EXPECTED_VERSION', got '$VERSION_OUT'"
-                          exit 1
-                      fi
-                  elif [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
-                      strip -x "$BIN_PATH"
-                  fi
 
                   mkdir -p dist/stage dist/release
                   cp "$BIN_PATH" dist/stage/kb-rag-agent

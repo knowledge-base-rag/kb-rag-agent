@@ -378,11 +378,20 @@ This repository is a standalone Rust workspace with three crates and zero propri
 | [`crates/kb-vault`](crates/kb-vault) | Pure-Rust Markdown parser, YAML frontmatter & wikilink resolver, BM25 tokenizer, regex/literal grep, vault map |
 | [`crates/kb-sync`](crates/kb-sync) | Tunnel wire protocol (`search_filters` capability & `filters_applied` echoes), typed `SourceLocator` (`MarkdownLines`, `DocumentPage`, `DocumentSection`), SemVer comparison, path normalization, canonical symlink containment, hardcoded credential & `.kb-rag-ignore` rules, shared MCP contracts |
 
-### Verify Release Binaries, SLSA Provenance & Container SBOM
+### Verify Release Binaries, Opt-In Updates, SLSA Provenance & Container SBOM
 
-Every release asset and multi-arch container image is built directly from SHA-pinned GitHub Actions workflows in [`.github/workflows/release.yml`](.github/workflows/release.yml), accompanied by `SHA256SUMS.txt`, signed **SLSA build provenance attestations** (`actions/attest-build-provenance`), and Docker **SBOM + provenance** manifests:
+Every release asset and multi-arch container image is built directly from SHA-pinned GitHub Actions workflows in [`.github/workflows/release.yml`](.github/workflows/release.yml) (with optional secret-gated macOS Developer ID + notarization and Windows Authenticode signing hooks), accompanied by `SHA256SUMS.txt`, signed **SLSA build provenance attestations** (`actions/attest-build-provenance`), and Docker **SBOM + provenance** manifests.
+
+For managed and corporate laptop safety, **idle background auto-update is opt-in (disabled by default)** — `kb-rag-agent run` never silently mutates binaries unless you explicitly pass `--auto-update` (or set `KB_RAG_AUTO_UPDATE=1` / `"auto_update": true` in `config.json`). On-demand updates remain available anytime via `kb-rag-agent update` (with strict fail-closed SHA-256 verification and optional `--sha256sums SHA256SUMS.txt` cross-check):
 
 ```bash
+# Check or apply an explicit on-demand update (optional local SHA256SUMS.txt cross-check)
+kb-rag-agent update --check
+kb-rag-agent update --sha256sums SHA256SUMS.txt
+
+# Opt in to idle background auto-updates when desired (off by default)
+kb-rag-agent run --auto-update
+
 # Verify a downloaded release archive (SHA-256 checksum + SLSA build provenance)
 sha256sum -c SHA256SUMS.txt
 gh attestation verify kb-rag-agent-macos-aarch64.tar.gz --repo knowledge-base-rag/kb-rag-agent
