@@ -28,7 +28,7 @@ RUN cargo build --release --locked -p kb-agent --bin kb-rag-agent \
 # ---------------------------------------------------------------------------
 # Minimal Alpine runtime image (~15-20 MB total with stripped binary)
 # ---------------------------------------------------------------------------
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 
 RUN apk add --no-cache ca-certificates \
     && addgroup -g 10001 -S kbrag \

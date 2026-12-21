@@ -1,7 +1,7 @@
 # Fast CI multi-arch runtime image packaging precompiled static musl binaries
 # produced by .github/workflows/release.yml (identical runtime layer to Dockerfile.agent).
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 ARG TARGETARCH
 
