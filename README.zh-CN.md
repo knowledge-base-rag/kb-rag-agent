@@ -95,7 +95,7 @@ kb-rag-agent mcp \
 | --- | --- |
 | `vault_search` | 混合 BM25（保留原子标识符、精确字面加权与长短文档校准）、可选量化语义向量 + RRF 融合、标题/标签/别名匹配，以及基于双链、标准 Markdown 链接与 Pandoc 引文的 HippoRAG 图谱 PPR。支持 `path_prefix`、`tag`、`frontmatter`、`as_of`、`as_of_field` 与 `strict_as_of`，并回显 `filters_applied`。 |
 | `vault_list` | 列出已索引的笔记与目录，支持按 `path_prefix`（或 `prefix`）、`tag`、`frontmatter`、`as_of`、`as_of_field` 与 `strict_as_of` 过滤。 |
-| `vault_grep` | 在已索引笔记中执行精确字面或有界 Rust 正则检索，支持同样的 `path_prefix`、`tag`、`frontmatter` 与 `as_of` 过滤条件。 |
+| `vault_grep` | 在已索引笔记中执行精确字面或有界 Rust 正则检索，支持 `path_prefix`、`tag`、`frontmatter`、`as_of`、`as_of_field` 与 `strict_as_of` 过滤。 |
 | `vault_read_verified` | 按限定行号范围读取允许访问的笔记，返回带行号的逐字原文、确定性 `[E#]` 定位符（`path:start-end`）以及片段 SHA-256 + BLAKE3 校验和。强制执行敏感文件屏蔽、`_staging/` 隔离、`--exclude-glob` 与符号链接边界校验。 |
 | `vault_status` | 返回不含正文的轻量元数据（挂载点列表、各挂载点与总笔记数、附件数、索引版本号、被屏蔽敏感文件数、暂存文件数及文件监听状态），支持传 `refresh: true` 按需重扫。 |
 
@@ -162,7 +162,7 @@ kb-rag-agent status \
 - `as_of_field`：可选 frontmatter 时间字段名（如 `known_at_ts`）。未指定时按序查找 `known_at_ts`、`effective_date`、`published_at`、`published`、`upload_date`、`date`、`updated`、`created`、`year`（支持 ISO 日期、紧凑 `YYYYMMDD` 与 4 位年份 `YYYY`），最后才回退到文件系统 `mtime`（`updated_at`），除非开启严格模式。
 - `strict_as_of`：可选布尔开关（需配合 `as_of`），开启后闭锁排除缺乏显式 frontmatter 时间戳的笔记，不再回退到可变的文件系统 `mtime`。若需在整进程内全局启用严格时间点回放（如新克隆的 git 仓库或 worktree），可在 `mcp`/`search`/`status`/`run`/`serve-once` 中传入 `--as-of-no-mtime-fallback`（或设置 `KB_RAG_AS_OF_NO_MTIME_FALLBACK=true` / `config.json` 中 `"as_of_no_mtime_fallback": true`；传入 `--as-of-no-mtime-fallback=false` 可覆盖环境变量或配置默认值）。
 
-所有过滤条件统一作用于 BM25、量化语义向量、RRF 融合、子串回退、命中外链与 HippoRAG 图谱 PPR。隧道注册时，`kb-rag-agent` 会声明 `search_filters` 与 `strict_as_of` 能力并在检索响应中回显 `filters_applied`，防止旧版客户端静默忽略过滤条件。
+所有过滤条件统一作用于 BM25、量化语义向量、RRF 融合、子串回退、命中外链与 HippoRAG 图谱 PPR。隧道注册时，`kb-rag-agent` 会声明 `search_filters` 与 `strict_as_of` 能力并在检索响应中回显 `filters_applied`，以便服务端在连接旧版 `kb-rag-agent` 时闭锁拒绝（fail closed），绝不静默丢弃过滤条件。
 
 ```json
 {
