@@ -51,10 +51,10 @@ Logs, Auto-Update & Privacy:
 - macOS logs: ~/Library/Logs/kb-rag-agent/agent.log
 - Linux logs: ~/.local/state/kb-rag-agent/agent.log
 - Config:     ~/.config/kb-rag-agent/config.json (mode 0600)
-- Auto-Update: Enabled by default when idle (SHA-256 verified, atomic swap,
-               automatic restart via launchd KeepAlive / systemd Restart=always).
-               Click "Update Agent Now" in Vault Health or run
-               `kb-rag-agent update --check`. Disable with `"auto_update": false`.
+- Auto-Update: Opt-in (disabled by default for managed/corporate laptop safety).
+               Run `kb-rag-agent update --check` / `kb-rag-agent update` for
+               SHA-256-verified on-demand updates, or opt in to idle updates with
+               `--auto-update` or `"auto_update": true` in config.json.
 - Zero-Retention: 0 bytes of your notes, attachments, or API keys are ever
                   stored on the KB-RAG server. `.env`, `*.key`, `*.pem`, and
                   `id_rsa*` are skipped automatically.

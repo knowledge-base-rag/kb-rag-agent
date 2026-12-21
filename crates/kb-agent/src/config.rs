@@ -1250,7 +1250,8 @@ pub struct AgentConfig {
     /// Optional local-only hybrid semantic search embeddings endpoint (NEVER sent to KB-RAG server).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embeddings: Option<AgentEmbeddingsConfig>,
-    /// Automatic background self-updates (defaults to `true` when omitted; auto-disabled in Docker).
+    /// Automatic background self-updates (opt-in; defaults to `false` when omitted for
+    /// corporate/managed laptop safety; auto-disabled in Docker).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
     /// Local binary document (`.pdf`, `.docx`) ingestion mode (defaults to `Quarantine`).
@@ -1330,10 +1331,10 @@ impl AgentConfig {
             .unwrap_or_default()
     }
 
-    /// Returns whether automatic background self-updates are enabled in config (defaults to `true`).
+    /// Returns whether automatic background self-updates are enabled in config (opt-in; defaults to `false`).
     #[must_use]
     pub fn auto_update_enabled(&self) -> bool {
-        self.auto_update.unwrap_or(true)
+        self.auto_update.unwrap_or(false)
     }
 
     /// Returns the effective local document ingestion mode (defaults to [`IngestMode::Quarantine`]).

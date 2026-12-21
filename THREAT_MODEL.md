@@ -87,10 +87,10 @@ We draw a sharp, honest distinction between **zero server persistence** and **en
 
 ## 5. Supply Chain & Self-Update Verification
 
-- Release archives and raw binaries are built transparently from public source commits in [`.github/workflows/release.yml`](.github/workflows/release.yml) with published `SHA256SUMS.txt`.
+- Release archives and raw binaries are built transparently from public source commits in [`.github/workflows/release.yml`](.github/workflows/release.yml) with published `SHA256SUMS.txt` and conditional secret-gated macOS Developer ID / Windows Authenticode signing hooks.
 - `packaging/unix/install.sh` verifies `SHA256SUMS.txt` before installing downloaded binaries.
-- Built-in self-updates (`kb-rag-agent update` and idle auto-update) verify the SHA-256 digest before performing an atomic binary swap and support automatic rollback if the updated binary fails startup health checks.
-- Auto-update can be disabled at any time via `--no-auto-update`, `KB_RAG_NO_AUTO_UPDATE=1`, or `"auto_update": false` in `config.json`, and is automatically disabled inside Docker containers (`KB_RAG_IN_DOCKER=1`).
+- Built-in self-updates (`kb-rag-agent update [--sha256sums SHA256SUMS.txt]` and opt-in idle auto-update) fail closed on missing or mismatched SHA-256 digests before performing an atomic binary swap and support automatic rollback if the updated binary fails startup health checks.
+- Idle background auto-update is **disabled by default** for managed/corporate laptop safety; opt in explicitly via `--auto-update`, `KB_RAG_AUTO_UPDATE=1`, or `"auto_update": true` in `config.json` (override off anytime with `--no-auto-update` / `KB_RAG_NO_AUTO_UPDATE=1`, and always disabled inside Docker containers with `KB_RAG_IN_DOCKER=1`).
 
 ---
 

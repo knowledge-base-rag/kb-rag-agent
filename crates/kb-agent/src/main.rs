@@ -57,7 +57,8 @@ use kb_agent::tunnel_client::TunnelClient;
 use kb_agent::updater::{
     InflightRpcTracker, OLD_BINARY_CLEANUP_DELAY, RPC_DRAIN_TIMEOUT, StagedUpdate, UpdateTriggerRequest,
     atomic_swap_binary, check_and_stage_update, cleanup_old_binary, is_running_in_docker, load_failed_versions,
-    prepare_staged_update, record_pending_update_target, restart_after_update,
+    prepare_staged_update, prepare_staged_update_with_sha256sums, read_sha256sums_file, record_pending_update_target,
+    resolve_expected_sha256, restart_after_update,
 };
 use kb_sync::mcp_contract::McpVaultScope;
 use kb_sync::protocol::{AgentPlatform, AgentUpdateCheckResponse, HeartbeatRequest, HeartbeatResponse};
@@ -373,8 +374,21 @@ struct RunArgs {
     /// Heartbeat and mount-sentinel check interval in seconds.
     #[arg(long, default_value_t = 30, env = "KB_RAG_HEARTBEAT_SECS")]
     heartbeat_secs: u64,
-    /// Disable automatic background self-updates (overrides config.json `auto_update`).
-    #[arg(long, default_value_t = false, env = "KB_RAG_NO_AUTO_UPDATE")]
+    /// Opt in to automatic idle background self-updates (disabled by default for corporate/managed laptop safety; overrides config.json `auto_update`).
+    #[arg(
+        long,
+        default_value_t = false,
+        env = "KB_RAG_AUTO_UPDATE",
+        conflicts_with = "no_auto_update"
+    )]
+    auto_update: bool,
+    /// Explicitly disable automatic background self-updates (overrides config.json `auto_update`).
+    #[arg(
+        long,
+        default_value_t = false,
+        env = "KB_RAG_NO_AUTO_UPDATE",
+        conflicts_with = "auto_update"
+    )]
     no_auto_update: bool,
     #[arg(long, env = "KB_RAG_SERVER")]
     server: Option<String>,
@@ -505,6 +519,9 @@ enum Commands {
         /// Apply the update even if already running the same/newer version or inside Docker.
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Optional path to a local release `SHA256SUMS.txt` manifest to cross-verify before staging or swapping (fails closed on missing entry or mismatch).
+        #[arg(long, value_name = "SHA256SUMS_FILE")]
+        sha256sums: Option<PathBuf>,
         #[arg(long, env = "KB_RAG_SERVER")]
         server: Option<String>,
         #[arg(long, env = "KB_RAG_TOKEN")]
@@ -1456,6 +1473,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
         Commands::Run(args) => {
             let RunArgs {
                 heartbeat_secs,
+                auto_update,
                 no_auto_update,
                 server,
                 token,
@@ -1469,6 +1487,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
             fn boxed_run(
                 config_path: PathBuf,
                 heartbeat_secs: u64,
+                auto_update: bool,
                 no_auto_update: bool,
                 server: Option<String>,
                 token: Option<String>,
@@ -1509,11 +1528,14 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                     let current_exe = std::env::current_exe().ok();
                     let current_platform = AgentPlatform::current();
                     let in_docker = is_running_in_docker();
-                    let auto_update_enabled = cfg.auto_update_enabled()
-                        && !no_auto_update
-                        && !in_docker
-                        && current_platform.is_some()
-                        && current_exe.is_some();
+                    let auto_update_enabled = resolve_idle_auto_update_enabled(
+                        cfg.auto_update,
+                        auto_update,
+                        no_auto_update,
+                        in_docker,
+                        current_platform.is_some(),
+                        current_exe.is_some(),
+                    );
                     let started_at = Instant::now();
                     let mut old_cleaned_up = false;
                     let mut failed_update_versions: HashSet<String> =
@@ -1950,6 +1972,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
             boxed_run(
                 config_path,
                 heartbeat_secs,
+                auto_update,
                 no_auto_update,
                 server,
                 token,
@@ -1964,6 +1987,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
         Commands::Update {
             check,
             force,
+            sha256sums,
             server,
             token,
         } => {
@@ -1976,6 +2000,11 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                     "auto-update is disabled inside Docker containers; pull the latest ghcr.io/knowledge-base-rag/kb-rag-agent image instead (or pass --force)"
                 );
             }
+
+            let sha256sums_manifest = match sha256sums.as_deref() {
+                Some(path) => Some(read_sha256sums_file(path)?),
+                None => None,
+            };
 
             let client = AgentClient::new(server_url, token_val)?;
             let meta = client.check_update(platform).await?;
@@ -1996,6 +2025,9 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
             let newer = is_newer_version(AGENT_VERSION, latest);
 
             if check {
+                if let Some(manifest) = sha256sums_manifest.as_deref() {
+                    let _ = resolve_expected_sha256(&meta, Some(manifest))?;
+                }
                 if newer {
                     println!(
                         "Update available: v{} -> v{} (asset: {}, sha256: {})",
@@ -2016,7 +2048,15 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
             }
 
             let current_exe = std::env::current_exe().context("failed to locate current executable path")?;
-            let staged = prepare_staged_update(&client, &meta, AGENT_VERSION, &current_exe, force).await?;
+            let staged = prepare_staged_update_with_sha256sums(
+                &client,
+                &meta,
+                AGENT_VERSION,
+                &current_exe,
+                force,
+                sha256sums_manifest.as_deref(),
+            )
+            .await?;
             atomic_swap_binary(&staged.target_exe, &staged.staged_path)?;
             println!(
                 "Updated kb-rag-agent from v{} to v{} at {}. Restart any running agent service to apply.",
@@ -4438,6 +4478,30 @@ fn resolve_server_and_token(
     Ok((server_url, token_val))
 }
 
+/// Resolve whether idle background self-update is enabled for `kb-rag-agent run`.
+///
+/// Defaults to **disabled** (`false`) for corporate/managed laptop safety unless the user
+/// explicitly opts in via `--auto-update` / `KB_RAG_AUTO_UPDATE=1` or `"auto_update": true` in
+/// `config.json`. Always disabled inside Docker, when `--no-auto-update` is passed, or when
+/// platform/executable metadata is unavailable.
+#[must_use]
+const fn resolve_idle_auto_update_enabled(
+    cfg_auto_update: Option<bool>,
+    cli_auto_update: bool,
+    cli_no_auto_update: bool,
+    in_docker: bool,
+    has_platform: bool,
+    has_exe: bool,
+) -> bool {
+    if in_docker || !has_platform || !has_exe || cli_no_auto_update {
+        return false;
+    }
+    if cli_auto_update {
+        return true;
+    }
+    matches!(cfg_auto_update, Some(true))
+}
+
 fn maybe_schedule_auto_update(
     hb: &HeartbeatResponse,
     auto_update_enabled: bool,
@@ -5506,37 +5570,137 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_update_and_no_auto_update_and_avoids_failed_version_retry_loop() {
+    fn cli_parses_update_and_opt_in_auto_update_and_avoids_failed_version_retry_loop() {
         use std::collections::HashSet;
 
         use clap::Parser;
         use kb_sync::protocol::HeartbeatResponse;
 
-        use super::{Cli, Commands, maybe_schedule_auto_update};
+        use super::{Cli, Commands, maybe_schedule_auto_update, resolve_idle_auto_update_enabled};
 
         let parsed_check = Cli::try_parse_from(["kb-rag-agent", "update", "--check"]).expect("parse update --check");
         match parsed_check.command {
-            Commands::Update { check, force, .. } => {
+            Commands::Update {
+                check,
+                force,
+                sha256sums,
+                ..
+            } => {
                 assert!(check);
                 assert!(!force);
+                assert!(sha256sums.is_none());
             }
             other => panic!("expected Update, got {other:?}"),
         }
 
-        let parsed_force = Cli::try_parse_from(["kb-rag-agent", "update", "--force"]).expect("parse update --force");
+        let parsed_force = Cli::try_parse_from([
+            "kb-rag-agent",
+            "update",
+            "--force",
+            "--sha256sums",
+            "/tmp/SHA256SUMS.txt",
+        ])
+        .expect("parse update --force --sha256sums");
         match parsed_force.command {
-            Commands::Update { check, force, .. } => {
+            Commands::Update {
+                check,
+                force,
+                sha256sums,
+                ..
+            } => {
                 assert!(!check);
                 assert!(force);
+                assert_eq!(sha256sums.as_deref(), Some(std::path::Path::new("/tmp/SHA256SUMS.txt")));
             }
             other => panic!("expected Update, got {other:?}"),
         }
 
-        let parsed_run = Cli::try_parse_from(["kb-rag-agent", "run", "--no-auto-update"]).expect("parse run flag");
-        match parsed_run.command {
-            Commands::Run(args) => assert!(args.no_auto_update),
+        // Default `run` has idle auto-update OFF.
+        let parsed_run_default = Cli::try_parse_from(["kb-rag-agent", "run"]).expect("parse default run");
+        match parsed_run_default.command {
+            Commands::Run(args) => {
+                assert!(!args.auto_update);
+                assert!(!args.no_auto_update);
+                assert!(!resolve_idle_auto_update_enabled(
+                    None,
+                    args.auto_update,
+                    args.no_auto_update,
+                    false,
+                    true,
+                    true
+                ));
+            }
             other => panic!("expected Run, got {other:?}"),
         }
+
+        // Explicit opt-in `--auto-update` enables idle auto-update (except inside Docker).
+        let parsed_run_optin =
+            Cli::try_parse_from(["kb-rag-agent", "run", "--auto-update"]).expect("parse run --auto-update");
+        match parsed_run_optin.command {
+            Commands::Run(args) => {
+                assert!(args.auto_update);
+                assert!(!args.no_auto_update);
+                assert!(resolve_idle_auto_update_enabled(
+                    None,
+                    args.auto_update,
+                    args.no_auto_update,
+                    false,
+                    true,
+                    true
+                ));
+                assert!(!resolve_idle_auto_update_enabled(
+                    None,
+                    args.auto_update,
+                    args.no_auto_update,
+                    true,
+                    true,
+                    true
+                ));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        // Explicit `--no-auto-update` overrides config opt-in (`auto_update: Some(true)`).
+        let parsed_run = Cli::try_parse_from(["kb-rag-agent", "run", "--no-auto-update"]).expect("parse run flag");
+        match parsed_run.command {
+            Commands::Run(args) => {
+                assert!(!args.auto_update);
+                assert!(args.no_auto_update);
+                assert!(!resolve_idle_auto_update_enabled(
+                    Some(true),
+                    args.auto_update,
+                    args.no_auto_update,
+                    false,
+                    true,
+                    true
+                ));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        // Config default `auto_update: None` is disabled; explicit `Some(true)` opts in.
+        let default_cfg = AgentConfig {
+            server: "https://kb.example.com".to_owned(),
+            token: "kbr_live_test".to_owned(),
+            vault_path: PathBuf::from("/tmp/vault"),
+            mounts: Vec::new(),
+            previously_synced: false,
+            llm: None,
+            embeddings: None,
+            auto_update: None,
+            ingest_mode: None,
+            as_of_no_mtime_fallback: None,
+            adaptation: None,
+        };
+        assert!(!default_cfg.auto_update_enabled());
+        assert!(resolve_idle_auto_update_enabled(
+            Some(true),
+            false,
+            false,
+            false,
+            true,
+            true
+        ));
 
         let hb = HeartbeatResponse {
             ok: true,
