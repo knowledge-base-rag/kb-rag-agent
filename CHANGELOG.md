@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Opt-in verified auto-update & conditional signing hooks (`#47`):**
-  - Switched background idle auto-updates to **opt-in (off by default)** — enable explicitly via `kb-rag-agent run --auto-update`, `KB_RAG_AUTO_UPDATE=1`, or `"auto_update": true` in `agent.json` (with `--no-auto-update` override, while manual `kb-rag-agent update` works anytime).
-  - Hardened release verification in the self-updater to require fail-closed `SHA256SUMS.txt` digest validation before applying any binary replacement.
+  - Switched background idle auto-updates to **opt-in (off by default)** — enable explicitly via `kb-rag-agent run --auto-update`, `KB_RAG_AUTO_UPDATE=1`, or `"auto_update": true` in `config.json` (with `--no-auto-update` / `KB_RAG_NO_AUTO_UPDATE=1` override, while manual `kb-rag-agent update` works anytime).
+  - Hardened release verification in the self-updater to fail closed on missing or mismatched SHA-256 digests before applying any binary replacement, and added an optional fail-closed `--sha256sums SHA256SUMS.txt` manifest cross-check to `kb-rag-agent update`.
   - Added conditional secret-gated macOS codesigning/notarization and Windows Authenticode signing hooks to `.github/workflows/release.yml`.
 - **Simplified Chinese documentation (`#48`):**
   - Added a dedicated [`README.zh-CN.md`](README.zh-CN.md) with language switcher links across `README.md` and `README.zh-CN.md`.
