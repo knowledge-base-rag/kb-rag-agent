@@ -1,0 +1,87 @@
+# Hardened system-wide systemd unit for always-on headless team kb-rag-agent daemons.
+#
+# Full deployment guide:
+#   EN:    https://github.com/knowledge-base-rag/kb-rag-agent/blob/main/docs/HEADLESS_TEAM_AGENT.md
+#   zh-CN: https://github.com/knowledge-base-rag/kb-rag-agent/blob/main/docs/HEADLESS_TEAM_AGENT.zh-CN.md
+#
+# Quick setup (Linux VM / server):
+#   1. Install pinned binary to /usr/local/bin/kb-rag-agent (verified with SHA256SUMS.txt).
+#   2. Create dedicated system user and state directory:
+#        sudo useradd --system --no-create-home --shell /usr/sbin/nologin kb-rag-agent
+#        sudo install -d -o kb-rag-agent -g kb-rag-agent -m 0700 /var/lib/kb-rag-agent
+#   3. Create /etc/kb-rag-agent/agent.env with strict 0600 permissions (systemd reads
+#      EnvironmentFile= as root before dropping privileges to User=kb-rag-agent):
+#        sudo install -d -o root -g root -m 0755 /etc/kb-rag-agent
+#        sudo tee /etc/kb-rag-agent/agent.env >/dev/null <<'EOF'
+#        KB_RAG_SERVER=https://kb-rag.syzroy.com
+#        KB_RAG_TOKEN=kbr_live_replace_with_one_time_token
+#        KB_RAG_VAULT_PATH=/srv/vault
+#        KB_RAG_HEARTBEAT_SECS=30
+#        RUST_LOG=info
+#        # Optional: Local Agent LLM Relay (LAN Ollama / vLLM or ZDR provider)
+#        # KB_RAG_AGENT_LLM_PROVIDER=ollama
+#        # KB_RAG_AGENT_LLM_BASE_URL=http://127.0.0.1:11434/v1
+#        # KB_RAG_AGENT_LLM_MODEL=qwen2.5:14b
+#        EOF
+#        sudo chown root:root /etc/kb-rag-agent/agent.env
+#        sudo chmod 0600 /etc/kb-rag-agent/agent.env
+#   4. Ensure /srv/vault exists and is readable (read-only) by user/group kb-rag-agent.
+#   5. Copy this unit to /etc/systemd/system/kb-rag-agent.service, then run:
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now kb-rag-agent.service
+
+[Unit]
+Description=KB-RAG Headless Zero-Retention Live Tunnel Agent
+Documentation=https://github.com/knowledge-base-rag/kb-rag-agent/blob/main/docs/HEADLESS_TEAM_AGENT.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kb-rag-agent
+Group=kb-rag-agent
+WorkingDirectory=/var/lib/kb-rag-agent
+
+# EnvironmentFile holds KB_RAG_SERVER, KB_RAG_TOKEN, KB_RAG_VAULT_PATH, and optional
+# KB_RAG_AGENT_LLM_* / KB_RAG_INGEST_MODE variables. Keep mode 0600 (root:root).
+EnvironmentFile=/etc/kb-rag-agent/agent.env
+Environment="HOME=/var/lib/kb-rag-agent"
+Environment="XDG_CONFIG_HOME=/var/lib/kb-rag-agent/config"
+Environment="XDG_CACHE_HOME=/var/lib/kb-rag-agent/cache"
+Environment="KB_RAG_SERVICE_MANAGER=systemd"
+Environment="RUST_LOG=info"
+
+# Auto-update is OFF by default in kb-rag-agent v0.12.2+; --no-auto-update keeps pinned
+# server deployments deterministic because /usr/local/bin is read-only under ProtectSystem=strict.
+# For multiple named mounts, omit KB_RAG_VAULT_PATH from agent.env, pass repeatable
+# --vault name=/path flags here, and replace ReadOnlyPaths=/srv/vault below with each
+# exact mount directory (systemd exits with 226/NAMESPACE if a listed path is missing).
+ExecStart=/usr/local/bin/kb-rag-agent run --no-auto-update
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+
+# Filesystem & privilege hardening (vault is strictly read-only; state/cache stays under /var/lib/kb-rag-agent)
+StateDirectory=kb-rag-agent
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=/srv/vault
+ReadWritePaths=/var/lib/kb-rag-agent
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kb-rag-agent
+
+[Install]
+WantedBy=multi-user.target

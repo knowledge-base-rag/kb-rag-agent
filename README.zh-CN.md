@@ -368,6 +368,10 @@ docker pull ghcr.io/knowledge-base-rag/kb-rag-agent:latest
 
 加固版只读 Compose 模板见 [packaging/docker/docker-compose.agent.yml](packaging/docker/docker-compose.agent.yml)（`read_only: true`、`cap_drop: [ALL]`、非 root UID `10001`、知识库以 `:ro` 只读挂载）。
 
+### 团队 7×24 小时无头常驻部署（`systemd` 与 Docker `:ro`）
+
+需要把团队共享知识库部署在 Linux 虚拟机或 NAS 上持续在线，避免笔记本合盖休眠断连？请查看 [无头常驻团队部署指南](docs/HEADLESS_TEAM_AGENT.zh-CN.md)（[English](docs/HEADLESS_TEAM_AGENT.md)）及加固参考单元 [`packaging/unix/kb-rag-agent.service`](packaging/unix/kb-rag-agent.service)。
+
 ---
 
 ## 5. 工作区架构与可复现构建
@@ -419,6 +423,7 @@ cargo build --release --locked -p kb-agent --bin kb-rag-agent
 ## 相关文档、社区与开源协议
 
 - [kb-eval-bench](https://github.com/knowledge-base-rag/kb-eval-bench/blob/main/README.zh-CN.md) — 开源黑盒引用核验与个人知识库评测基准（`MIT OR Apache-2.0`）。
+- [docs/HEADLESS_TEAM_AGENT.zh-CN.md](docs/HEADLESS_TEAM_AGENT.zh-CN.md)（[English](docs/HEADLESS_TEAM_AGENT.md)）— Linux 虚拟机与 NAS 7×24 小时无头常驻团队部署指南（`systemd` 与 Docker `:ro`）。
 - [THREAT_MODEL.md](THREAT_MODEL.md) — 如实界定隐私、持久化、传输与文件系统安全边界。
 - [SECURITY.md](SECURITY.md) — 安全漏洞披露政策与受支持版本。
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 开发环境搭建、安全不变量与贡献指南。
