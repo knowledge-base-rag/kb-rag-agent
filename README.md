@@ -368,6 +368,10 @@ docker pull ghcr.io/knowledge-base-rag/kb-rag-agent:latest
 
 See [packaging/docker/docker-compose.agent.yml](packaging/docker/docker-compose.agent.yml) for a hardened read-only Compose template (`read_only: true`, `cap_drop: [ALL]`, non-root UID `10001`, vault mounted `:ro`).
 
+### Headless Always-On Team Daemon (`systemd` & Docker `:ro`)
+
+Running a shared team vault 24/7 on a Linux VM or NAS instead of a laptop that sleeps? Follow the [Headless Always-On Team Agent Guide](docs/HEADLESS_TEAM_AGENT.md) ([简体中文](docs/HEADLESS_TEAM_AGENT.zh-CN.md)) and hardened reference unit [`packaging/unix/kb-rag-agent.service`](packaging/unix/kb-rag-agent.service).
+
 ---
 
 ## 5. Workspace Architecture & Reproducible Builds
@@ -419,6 +423,7 @@ cargo build --release --locked -p kb-agent --bin kb-rag-agent
 ## Documentation, Community & License
 
 - [kb-eval-bench](https://github.com/knowledge-base-rag/kb-eval-bench) — Open-source black-box citation-verification & personal KB benchmark (`MIT OR Apache-2.0`).
+- [docs/HEADLESS_TEAM_AGENT.md](docs/HEADLESS_TEAM_AGENT.md) ([简体中文](docs/HEADLESS_TEAM_AGENT.zh-CN.md)) — Production guide for always-on team daemons (`systemd` & Docker `:ro` on Linux VMs and NAS).
 - [THREAT_MODEL.md](THREAT_MODEL.md) — Honest privacy, persistence, transport, and filesystem security boundaries.
 - [SECURITY.md](SECURITY.md) — Vulnerability disclosure policy and supported versions.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development setup, security invariants, and contribution guidelines.
