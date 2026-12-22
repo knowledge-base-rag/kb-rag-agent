@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-22
+
+### Added
+
+- **Opt-in verified auto-update & conditional signing hooks (`#47`):**
+  - Switched background idle auto-updates to **opt-in (off by default)** — enable explicitly via `kb-rag-agent run --auto-update`, `KB_RAG_AUTO_UPDATE=1`, or `"auto_update": true` in `config.json` (with `--no-auto-update` / `KB_RAG_NO_AUTO_UPDATE=1` override, while manual `kb-rag-agent update` works anytime).
+  - Hardened release verification in the self-updater to fail closed on missing or mismatched SHA-256 digests before applying any binary replacement, and added an optional fail-closed `--sha256sums SHA256SUMS.txt` manifest cross-check to `kb-rag-agent update`.
+  - Added conditional secret-gated macOS codesigning/notarization and Windows Authenticode signing hooks to `.github/workflows/release.yml`.
+- **Simplified Chinese documentation (`#48`):**
+  - Added a dedicated [`README.zh-CN.md`](README.zh-CN.md) with language switcher links across `README.md` and `README.zh-CN.md`.
+
+### Changed
+
+- **Dependencies & release bump (`#46`):**
+  - Consolidated Dependabot updates (`alpine` `3.25`, `zip` `9.10.0`, `cross-toolchain` `1.46.1`) and bumped workspace crates (`kb-agent`, `kb-vault`, `kb-sync`) to `0.12.2`.
+
 ## [0.12.1] - 2026-12-20
 
 ### Added
@@ -111,7 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Defense-in-depth filesystem security:** Non-overridable hardcoded credential file blocking, `.kb-rag-ignore` support, TOCTOU-resistant canonical symlink containment, per-mount isolation, and confined `_staging/` drafts.
 - **Cross-platform packaging & verified updates:** Zero-sudo background services (`launchd`, `systemd --user`, Windows Task Scheduler), Unix/Windows installers, multi-arch Docker image (`linux/amd64`, `linux/arm64`), and SHA-256 verified self-updater with rollback.
 
-[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.2...HEAD
+[0.12.2]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.10.0...v0.11.0

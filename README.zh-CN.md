@@ -27,7 +27,7 @@
 
 </details>
 
-详见 [THREAT_MODEL.md](THREAT_MODEL.md)（如实说明哪些数据留在本地、哪些在接入控制平面时经 TLS 传输）、[SECURITY.md](SECURITY.md)（安全漏洞披露渠道）与 [CHANGELOG.md](CHANGELOG.md)（`v0.12.1` 完整更新日志）。
+详见 [THREAT_MODEL.md](THREAT_MODEL.md)（如实说明哪些数据留在本地、哪些在接入控制平面时经 TLS 传输）、[SECURITY.md](SECURITY.md)（安全漏洞披露渠道）与 [CHANGELOG.md](CHANGELOG.md)（`v0.12.2` 完整更新日志）。
 
 ### 可复现开源评测数据（[`kb-eval-bench v0.3.0`](https://github.com/knowledge-base-rag/kb-eval-bench/blob/main/README.zh-CN.md)）
 
@@ -399,10 +399,10 @@ sha256sum -c SHA256SUMS.txt
 gh attestation verify kb-rag-agent-macos-aarch64.tar.gz --repo knowledge-base-rag/kb-rag-agent
 
 # 核验 GHCR 多架构容器镜像（SLSA 溯源证明 + 随附 SBOM）
-gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.1 \
+gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.2 \
   --repo knowledge-base-rag/kb-rag-agent
 docker buildx imagetools inspect --format '{{json .SBOM}}' \
-  ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.1
+  ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.2
 
 # 运行完整本地测试与供应链安全检查
 cargo fmt --all -- --check
@@ -423,5 +423,5 @@ cargo build --release --locked -p kb-agent --bin kb-rag-agent
 - [SECURITY.md](SECURITY.md) — 安全漏洞披露政策与受支持版本。
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 开发环境搭建、安全不变量与贡献指南。
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Contributor Covenant v2.1 社区行为准则。
-- [CHANGELOG.md](CHANGELOG.md) — 版本发布历史与 `v0.12.1` 更新说明。
+- [CHANGELOG.md](CHANGELOG.md) — 版本发布历史与 `v0.12.2` 更新说明。
 - 采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双重开源协议，由您任选其一。

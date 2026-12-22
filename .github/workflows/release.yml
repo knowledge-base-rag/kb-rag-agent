@@ -4,9 +4,9 @@ on:
     workflow_dispatch:
         inputs:
             version:
-                description: 'Release tag (e.g. v0.12.1, v0.12.1-rc.1, or agent-v0.12.1)'
+                description: 'Release tag (e.g. v0.12.2, v0.12.2-rc.1, or agent-v0.12.2)'
                 required: true
-                default: 'v0.12.1'
+                default: 'v0.12.2'
                 type: string
             prerelease:
                 description: 'Mark GitHub Release as prerelease'
