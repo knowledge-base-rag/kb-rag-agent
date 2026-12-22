@@ -53,8 +53,9 @@ Environment="RUST_LOG=info"
 
 # Auto-update is OFF by default in kb-rag-agent v0.12.2+; --no-auto-update keeps pinned
 # server deployments deterministic because /usr/local/bin is read-only under ProtectSystem=strict.
-# For multiple named mounts, replace KB_RAG_VAULT_PATH with repeatable --vault name=/path flags
-# (and add each mount directory to ReadOnlyPaths= below).
+# For multiple named mounts, omit KB_RAG_VAULT_PATH from agent.env, pass repeatable
+# --vault name=/path flags here, and replace ReadOnlyPaths=/srv/vault below with each
+# exact mount directory (systemd exits with 226/NAMESPACE if a listed path is missing).
 ExecStart=/usr/local/bin/kb-rag-agent run --no-auto-update
 
 Restart=on-failure

@@ -83,9 +83,10 @@ RUST_LOG=info
 # KB_RAG_AGENT_LLM_BASE_URL=http://127.0.0.1:11434/v1
 # KB_RAG_AGENT_LLM_MODEL=qwen2.5:14b
 #
-# Example 2 — Zero Data Retention (ZDR) cloud provider:
-# KB_RAG_AGENT_LLM_PROVIDER=deepseek
-# KB_RAG_AGENT_LLM_MODEL=deepseek-flash
+# Example 2 — Zero Data Retention (ZDR) cloud preset (`bailian-intl`, `tencent-tokenhub`,
+# `openrouter`, or `fireworks`; standard API presets like `deepseek`/`openai` also work):
+# KB_RAG_AGENT_LLM_PROVIDER=bailian-intl
+# KB_RAG_AGENT_LLM_MODEL=qwen-flash
 # KB_RAG_AGENT_LLM_API_KEY=sk-replace-me
 EOF
 
@@ -93,7 +94,7 @@ sudo chown root:root /etc/kb-rag-agent/agent.env
 sudo chmod 0600 /etc/kb-rag-agent/agent.env
 ```
 
-> **Multiple vault folders?** Omit `KB_RAG_VAULT_PATH` and pass repeatable `--vault name=/path` flags in `ExecStart` (for example `ExecStart=/usr/local/bin/kb-rag-agent run --no-auto-update --vault handbooks=/srv/vault/handbooks --vault rfcs=/srv/vault/rfcs`), and list each directory in `ReadOnlyPaths=`. Alternatively, keep multi-mount or `configure-llm` settings in a `0600` `config.json` at `/var/lib/kb-rag-agent/config/kb-rag-agent/config.json` (owned by `kb-rag-agent:kb-rag-agent`).
+> **Multiple vault folders?** Remove `KB_RAG_VAULT_PATH` from `/etc/kb-rag-agent/agent.env` (it takes precedence over `config.json` mounts), then either pass repeatable `--vault name=/path` flags in `ExecStart` (for example `ExecStart=/usr/local/bin/kb-rag-agent run --no-auto-update --vault handbooks=/srv/vault/handbooks --vault rfcs=/srv/vault/rfcs`) or store multi-mount / `configure-llm` settings in a `0600` `config.json` at `/var/lib/kb-rag-agent/config/kb-rag-agent/config.json` (owned by `kb-rag-agent:kb-rag-agent`). In either case, replace `ReadOnlyPaths=/srv/vault` in the unit file with your exact mount directories (systemd exits with `226/NAMESPACE` if any listed path does not exist).
 
 ### Step 4: Install and start the hardened reference systemd unit
 

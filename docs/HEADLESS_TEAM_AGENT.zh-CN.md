@@ -83,8 +83,9 @@ RUST_LOG=info
 # KB_RAG_AGENT_LLM_BASE_URL=http://127.0.0.1:11434/v1
 # KB_RAG_AGENT_LLM_MODEL=qwen2.5:14b
 #
-# 示例 2 — 无数据留存（ZDR）云端模型商（支持 deepseek、bailian-cn、bailian-intl、tencent-tokenhub、volcano-ark、glm 等）：
-# KB_RAG_AGENT_LLM_PROVIDER=deepseek
+# 示例 2 — 无数据留存（ZDR）云端预设（`tencent-tokenhub`、`bailian-intl`、`openrouter`、`fireworks`；
+# 也支持 `deepseek`、`bailian-cn`、`volcano-ark`、`glm` 等常规 API 预设）：
+# KB_RAG_AGENT_LLM_PROVIDER=tencent-tokenhub
 # KB_RAG_AGENT_LLM_MODEL=deepseek-flash
 # KB_RAG_AGENT_LLM_API_KEY=sk-replace-me
 EOF
@@ -93,7 +94,7 @@ sudo chown root:root /etc/kb-rag-agent/agent.env
 sudo chmod 0600 /etc/kb-rag-agent/agent.env
 ```
 
-> **需要挂载多个团队目录？** 可省略 `KB_RAG_VAULT_PATH`，在 `ExecStart` 中重复传入 `--vault name=/path`（如 `ExecStart=/usr/local/bin/kb-rag-agent run --no-auto-update --vault handbooks=/srv/vault/handbooks --vault rfcs=/srv/vault/rfcs`），并将各目录一并加入 `ReadOnlyPaths=`；也可将多挂载或 `configure-llm` 配置保存在 `/var/lib/kb-rag-agent/config/kb-rag-agent/config.json`（`kb-rag-agent:kb-rag-agent`，权限 `0600`）。
+> **需要挂载多个团队目录？** 请先从 `/etc/kb-rag-agent/agent.env` 中移除 `KB_RAG_VAULT_PATH`（该环境变量优先级高于 `config.json` 中的多挂载配置），再二选一：在 `ExecStart` 中重复传入 `--vault name=/path`（如 `ExecStart=/usr/local/bin/kb-rag-agent run --no-auto-update --vault handbooks=/srv/vault/handbooks --vault rfcs=/srv/vault/rfcs`），或将多挂载与 `configure-llm` 配置写入 `/var/lib/kb-rag-agent/config/kb-rag-agent/config.json`（`kb-rag-agent:kb-rag-agent`，权限 `0600`）。无论采用哪种方式，都请将服务单元中的 `ReadOnlyPaths=/srv/vault` 替换为实际存在的全部挂载目录（若 `ReadOnlyPaths=` 中包含不存在的路径，`systemd` 会以 `226/NAMESPACE` 启动失败）。
 
 ### 第 4 步：安装并启动加固版 `systemd` 服务单元
 
