@@ -35,8 +35,8 @@ flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
 jiff = { version = "1", default-features = false, features = ["std", "serde"] }
-kb-sync = { version = "0.12.1", path = "../kb-sync" }
-kb-vault = { version = "0.12.1", path = "../kb-vault" }
+kb-sync = { version = "0.12.2", path = "../kb-sync" }
+kb-vault = { version = "0.12.2", path = "../kb-vault" }
 notify = "9"
 notify-debouncer-full = "0.8"
 pdf_oxide = { version = "0.3.78", default-features = false }
