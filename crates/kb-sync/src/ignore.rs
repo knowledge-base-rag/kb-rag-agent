@@ -150,6 +150,10 @@ impl IgnoreRules {
     /// Returns `true` when `rel_path` matches any default, credential, or `.kb-rag-ignore` rule.
     #[must_use]
     pub fn is_ignored(&self, rel_path: &str) -> bool {
+        if !rel_path.contains('\\') {
+            let trimmed = rel_path.trim_start_matches('/');
+            return !trimmed.is_empty() && self.matcher.is_match(trimmed);
+        }
         let candidate = rel_path.replace('\\', "/");
         let trimmed = candidate.trim_start_matches('/');
         if trimmed.is_empty() {
@@ -161,6 +165,10 @@ impl IgnoreRules {
     /// Returns `true` specifically when `rel_path` matches a default credential/secret exclusion rule.
     #[must_use]
     pub fn is_credential_file(&self, rel_path: &str) -> bool {
+        if !rel_path.contains('\\') {
+            let trimmed = rel_path.trim_start_matches('/');
+            return !trimmed.is_empty() && self.credential_matcher.is_match(trimmed);
+        }
         let candidate = rel_path.replace('\\', "/");
         let trimmed = candidate.trim_start_matches('/');
         if trimmed.is_empty() {

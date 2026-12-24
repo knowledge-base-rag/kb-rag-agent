@@ -763,19 +763,58 @@ const CROSS_STRAIT_PHRASES: &[(&str, &str)] = &[
 ];
 
 /// Normalizes ASCII case, fullwidth ASCII, Traditional-to-Simplified Chinese (T2S) characters,
+/// and common cross-strait technical/financial terminology into `out`, reusing `out`'s allocation.
+pub fn normalize_t2s_into(input: &str, out: &mut String) {
+    out.clear();
+    if input.is_ascii() {
+        out.push_str(input);
+        out.make_ascii_lowercase();
+        return;
+    }
+    out.reserve(input.len());
+    let mut maybe_cross_strait = false;
+    for ch in input.chars() {
+        let mapped = map_t2s_char(ch);
+        if !maybe_cross_strait
+            && matches!(
+                mapped,
+                '合' | '资'
+                    | '软'
+                    | '硬'
+                    | '网'
+                    | '伺'
+                    | '记'
+                    | '非'
+                    | '快'
+                    | '专'
+                    | '模'
+                    | '栏'
+                    | '变'
+                    | '函'
+                    | '阵'
+                    | '递'
+            )
+        {
+            maybe_cross_strait = true;
+        }
+        out.push(mapped);
+    }
+    if maybe_cross_strait {
+        for &(from, to) in CROSS_STRAIT_PHRASES {
+            if out.contains(from) {
+                *out = out.replace(from, to);
+            }
+        }
+    }
+}
+
+/// Normalizes ASCII case, fullwidth ASCII, Traditional-to-Simplified Chinese (T2S) characters,
 /// and common cross-strait technical/financial terminology so Simplified queries match Traditional
 /// notes and vice versa across search, grep, and fallback synthesis.
 #[must_use]
 pub fn normalize_t2s(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        out.push(map_t2s_char(ch));
-    }
-    for &(from, to) in CROSS_STRAIT_PHRASES {
-        if out.contains(from) {
-            out = out.replace(from, to);
-        }
-    }
+    normalize_t2s_into(input, &mut out);
     out
 }
 
@@ -1117,6 +1156,13 @@ mod tests {
             "繁体中文数据库索引与备份设计"
         );
         assert_eq!(normalize_t2s("ＩＦＲＳ１７"), "ifrs17");
+
+        // Ensure every CROSS_STRAIT_PHRASES source phrase is matched by `normalize_t2s_into`'s fast guard.
+        let mut scratch = String::new();
+        for &(from, to) in CROSS_STRAIT_PHRASES {
+            normalize_t2s_into(from, &mut scratch);
+            assert_eq!(scratch, to, "cross-strait phrase {from} must normalize to {to}");
+        }
     }
 
     #[test]
