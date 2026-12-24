@@ -4,11 +4,11 @@ on:
     push:
         branches: [main]
         paths-ignore:
-            - '**.md'
+            - '*.md'
+            - '.github/**/*.md'
             - 'docs/**'
             - 'assets/**'
             - 'LICENSE*'
-            - 'THIRD_PARTY_NOTICES.md'
             - 'CHANGELOG*'
     pull_request:
     workflow_dispatch:
@@ -88,11 +88,13 @@ jobs:
                       [ -z "$p" ] && continue
                       seen=$((seen + 1))
                       case "$p" in
-                          crates/*)
+                          docs/*|assets/*|.github/*.md)
+                              ;;
+                          */*)
                               code=true
                               break
                               ;;
-                          *.md|docs/*|assets/*|LICENSE*|CHANGELOG*)
+                          *.md|LICENSE*|CHANGELOG*)
                               ;;
                           *)
                               code=true
@@ -143,9 +145,13 @@ jobs:
                   bash -n scripts/ci-stub-unused-dep-libs.sh
 
             - name: Slim unused dependency C-ABI libraries before cache save
-              if: always() && !cancelled()
+              if: always() && !cancelled() && github.ref == 'refs/heads/main'
+              continue-on-error: true
               shell: bash
-              run: ./scripts/ci-stub-unused-dep-libs.sh
+              run: |
+                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
+                      ./scripts/ci-stub-unused-dep-libs.sh
+                  fi
 
     check-macos:
         name: Check (macos-15)
@@ -182,9 +188,13 @@ jobs:
               run: bash -n packaging/unix/install.sh
 
             - name: Slim unused dependency C-ABI libraries before cache save
-              if: always() && !cancelled()
+              if: always() && !cancelled() && github.ref == 'refs/heads/main'
+              continue-on-error: true
               shell: bash
-              run: ./scripts/ci-stub-unused-dep-libs.sh
+              run: |
+                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
+                      ./scripts/ci-stub-unused-dep-libs.sh
+                  fi
 
     check-windows:
         name: Check (windows-latest)
@@ -232,9 +242,13 @@ jobs:
                   }
 
             - name: Slim unused dependency C-ABI libraries before cache save
-              if: always() && !cancelled()
+              if: always() && !cancelled() && github.ref == 'refs/heads/main'
+              continue-on-error: true
               shell: bash
-              run: ./scripts/ci-stub-unused-dep-libs.sh
+              run: |
+                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
+                      ./scripts/ci-stub-unused-dep-libs.sh
+                  fi
 
     check-local-embed:
         name: Check (local-embed)
@@ -264,9 +278,13 @@ jobs:
               run: cargo test -p kb-agent --features local-embed
 
             - name: Slim unused dependency C-ABI libraries before cache save
-              if: always() && !cancelled()
+              if: always() && !cancelled() && github.ref == 'refs/heads/main'
+              continue-on-error: true
               shell: bash
-              run: ./scripts/ci-stub-unused-dep-libs.sh
+              run: |
+                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
+                      ./scripts/ci-stub-unused-dep-libs.sh
+                  fi
 
     deny:
         name: Supply Chain (cargo-deny)
