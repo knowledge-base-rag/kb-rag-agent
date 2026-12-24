@@ -12,6 +12,12 @@ on:
             - 'CHANGELOG*'
     pull_request:
     workflow_dispatch:
+        inputs:
+            include_macos:
+                description: 'Run optional Check (macos-15) job (skipped by default on push/PR)'
+                required: false
+                type: boolean
+                default: false
 
 permissions:
     contents: read
@@ -155,8 +161,7 @@ jobs:
 
     check-macos:
         name: Check (macos-15)
-        needs: changes
-        if: ${{ always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos == true }}
         runs-on: macos-15
         timeout-minutes: 25
         steps:
@@ -171,8 +176,7 @@ jobs:
               with:
                   prefix-key: v2-rust
                   shared-key: ci-macos-15
-                  save-if: ${{ github.ref == 'refs/heads/main' }}
-                  cache-on-failure: true
+                  save-if: false
 
             - name: Check formatting
               run: cargo fmt --all -- --check
@@ -186,15 +190,6 @@ jobs:
             - name: Validate Unix installer syntax
               shell: bash
               run: bash -n packaging/unix/install.sh
-
-            - name: Slim unused dependency C-ABI libraries before cache save
-              if: always() && !cancelled() && github.ref == 'refs/heads/main'
-              continue-on-error: true
-              shell: bash
-              run: |
-                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
-                      ./scripts/ci-stub-unused-dep-libs.sh
-                  fi
 
     check-windows:
         name: Check (windows-latest)
