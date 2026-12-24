@@ -100,10 +100,10 @@ sha256sum -c SHA256SUMS.txt
 gh attestation verify kb-rag-agent-macos-aarch64.tar.gz --repo knowledge-base-rag/kb-rag-agent
 
 # Verify the GHCR multi-arch container image (SLSA provenance + attached SBOM)
-gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.2 \
+gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.3 \
   --repo knowledge-base-rag/kb-rag-agent
 docker buildx imagetools inspect --format '{{json .SBOM}}' \
-  ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.2
+  ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.3
 ```
 
 ---

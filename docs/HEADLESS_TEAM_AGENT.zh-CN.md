@@ -12,16 +12,16 @@
 
 ## 1. Linux 虚拟机 / 服务器部署（`systemd`）
 
-适用于 Ubuntu、Debian、Rocky Linux、AlmaLinux 或 Arch 等常见 Linux 发行版。以下所有命令、参数与环境变量均已对照 **`kb-rag-agent v0.12.2`** 实际二进制核实。
+适用于 Ubuntu、Debian、Rocky Linux、AlmaLinux 或 Arch 等常见 Linux 发行版。以下所有命令、参数与环境变量均已对照 **`kb-rag-agent v0.12.3`** 实际二进制核实。
 
-### 第 1 步：安装并核验固定版本 `v0.12.2` 二进制
+### 第 1 步：安装并核验固定版本 `v0.12.3` 二进制
 
 团队服务器建议显式锁定版本号，而非盲目跟随 `latest`：
 
 ```bash
 # 方式 A：官方安装脚本（自动核验 SHA256SUMS.txt 并仅安装二进制，不启动交互引导）
 curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh \
-  | sudo bash -s -- --version v0.12.2 --install-dir /usr/local/bin --no-setup
+  | sudo bash -s -- --version v0.12.3 --install-dir /usr/local/bin --no-setup
 
 # 确认已安装版本
 /usr/local/bin/kb-rag-agent --version
@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/mai
 若内部合规要求在安装前手动核验压缩包哈希与 **SLSA v1 构建溯源证明**：
 
 ```bash
-TAG="v0.12.2"
+TAG="v0.12.3"
 ARCH="linux-x86_64"   # ARM64 主机请改为 linux-aarch64
 ARCHIVE="kb-rag-agent-${ARCH}.tar.gz"
 BASE="https://github.com/knowledge-base-rag/kb-rag-agent/releases/download/${TAG}"
@@ -140,12 +140,12 @@ sudo -u kb-rag-agent /usr/local/bin/kb-rag-agent status --vault /srv/vault --jso
 
 ### 第 6 步：版本锁定与按需升级策略
 
-在 `kb-rag-agent v0.12.2` 中，**空闲后台自动更新默认关闭**（需显式开启 `--auto-update` 才会生效）。加固版 `systemd` 单元额外显式传入 `--no-auto-update`，因为在 `ProtectSystem=strict` 下 `/usr/local/bin` 为只读目录，无法也不应原地自替换二进制。需要升级时，在维护窗口按固定版本号受控更新即可：
+在 `kb-rag-agent v0.12.2+` 中，**空闲后台自动更新默认关闭**（需显式开启 `--auto-update` 才会生效）。加固版 `systemd` 单元额外显式传入 `--no-auto-update`，因为在 `ProtectSystem=strict` 下 `/usr/local/bin` 为只读目录，无法也不应原地自替换二进制。需要升级时，在维护窗口按固定版本号受控更新即可：
 
 ```bash
-# 将 v0.12.2 替换为新版本号，校验哈希/溯源证明后平滑重启
+# 将 v0.12.3 替换为新版本号，校验哈希/溯源证明后平滑重启
 curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh \
-  | sudo bash -s -- --version v0.12.2 --install-dir /usr/local/bin --no-setup
+  | sudo bash -s -- --version v0.12.3 --install-dir /usr/local/bin --no-setup
 sudo systemctl restart kb-rag-agent.service
 ```
 
@@ -153,12 +153,12 @@ sudo systemctl restart kb-rag-agent.service
 
 ## 2. NAS（群晖 Synology / TrueNAS / Unraid）与 Docker Compose（`:ro`）
 
-多架构容器镜像（`linux/amd64` 与 `linux/arm64`）直接发布在 GHCR：**`ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.2`**。容器默认以非 root 用户 `10001:10001`（`kbrag`）运行，内置 `KB_RAG_IN_DOCKER=1`（禁用原地自更新）及 `HEALTHCHECK` 探针。
+多架构容器镜像（`linux/amd64` 与 `linux/arm64`）直接发布在 GHCR：**`ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.3`**。容器默认以非 root 用户 `10001:10001`（`kbrag`）运行，内置 `KB_RAG_IN_DOCKER=1`（禁用原地自更新）及 `HEALTHCHECK` 探针。
 
 ### 第 1 步：核验容器镜像构建溯源（可选，建议执行）
 
 ```bash
-gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.2 \
+gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.3 \
   --repo knowledge-base-rag/kb-rag-agent
 ```
 
@@ -181,12 +181,12 @@ chmod 0600 .env
 
 ### 第 3 步：部署只读加固版 `docker-compose.yml`
 
-该配置在 [`packaging/docker/docker-compose.agent.yml`](../packaging/docker/docker-compose.agent.yml) 基础上锁定 `v0.12.2` 标签并附带可选局域网 Ollama/vLLM 中继配置：
+该配置在 [`packaging/docker/docker-compose.agent.yml`](../packaging/docker/docker-compose.agent.yml) 基础上锁定 `v0.12.3` 标签并附带可选局域网 Ollama/vLLM 中继配置：
 
 ```yaml
 services:
   kb-rag-agent:
-    image: ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.2
+    image: ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.3
     container_name: kb-rag-agent
     restart: unless-stopped
     # 若 NAS 共享目录需要指定只读 UID:GID，请取消注释并修改

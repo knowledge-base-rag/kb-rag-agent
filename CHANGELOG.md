@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-25
+
+### Performance
+
+- **5,000-note `search_notes` latency optimization (`#54`):**
+  - Added exact branch-and-bound pruning on `search_notes` literal/hub scoring, slot-indexed wikilink PPR, and pure-ASCII / leading-character Traditional-to-Simplified fast paths while preserving identical ranking and snippet results.
+  - Measured on `kb-bench --release`: 5,000-note `search_notes` p50 `39.88 ms -> 9.03 ms` (`4.41×` faster) and p95 `65.97 ms -> 17.61 ms` (`3.75×` faster); 1,000-note p50 `12.21 ms -> 2.90 ms` (`4.21×` faster).
+
+### Fixed
+
+- **Linux staged-binary updater retry (`#53`):**
+  - Added bounded retry (`retry_on_etxtbsy`) for transient Linux `ETXTBSY` (`ExecutableFileBusy` / errno `26`) when invoking a freshly staged binary during `kb-rag-agent update`.
+
+### Documentation & Packaging
+
+- **Headless always-on team daemon packaging & guide (`#50`):**
+  - Added a hardened reference systemd unit ([`packaging/unix/kb-rag-agent.service`](packaging/unix/kb-rag-agent.service)) and paired bilingual deployment guides ([`docs/HEADLESS_TEAM_AGENT.md`](docs/HEADLESS_TEAM_AGENT.md) / [`docs/HEADLESS_TEAM_AGENT.zh-CN.md`](docs/HEADLESS_TEAM_AGENT.zh-CN.md)) for 24/7 Linux VM (`systemd`) and NAS (Docker `:ro`) vaults.
+- **Slimmed bilingual README & split reference guides (`#55`):**
+  - Trimmed `README.md` and `README.zh-CN.md` (`432 -> 125` lines) to put Quickstart first and moved deep-dive reference material into paired bilingual guides under `docs/` (`LOCAL_MCP_AND_SEARCH`, `DOCUMENT_INGESTION`, `TUNNEL_AND_LLM_RELAY`).
+
+### Changed
+
+- **CI & release workflow slimming (`#51`, `#52`):**
+  - Slimmed Rust CI caches (`-88%`), added a ruleset-safe docs-only PR gate and prebuilt `cargo-deny`, and removed redundant debug test runs from `release.yml`.
+
 ## [0.12.2] - 2026-12-22
 
 ### Added
