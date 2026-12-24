@@ -66,26 +66,28 @@ stub_if_rlib_sibling() {
     done
 }
 
-# Proc-macros never emit a sibling .rlib; C build-script libs in build/*/out never
-# have a matching .rlib alongside them. Only dual-crate-type Rust deps (e.g.
-# pdf_oxide, office_oxide) emit staticlib/cdylib outputs beside their .rlib.
+# Single recursive pass over target/: proc-macros never emit a sibling .rlib, and
+# C build-script libs in build/*/out never have a matching .rlib alongside them.
+# Only dual-crate-type Rust deps (e.g. pdf_oxide, office_oxide) emit staticlib/
+# cdylib outputs beside their .rlib.
 while IFS= read -r -d '' f; do
-    stub_if_rlib_sibling "$f" "${f%.*}.rlib"
-done < <(find "$target_dir" -type f \( -name 'lib*.a' -o -name 'lib*.so' -o -name 'lib*.dylib' \) -print0)
-
-# Windows MSVC cdylib/staticlib outputs: <name>[ -<hash>].{dll,dll.lib,lib}
-# alongside lib<name>[ -<hash>].rlib (or <name>[ -<hash>].rlib) in the same dir.
-while IFS= read -r -d '' f; do
-    dir="$(dirname "$f")"
     base="$(basename "$f")"
     case "$base" in
-        *.dll.lib) stem="${base%.dll.lib}" ;;
-        *.dll)     stem="${base%.dll}" ;;
-        *.lib)     stem="${base%.lib}" ;;
-        *)         continue ;;
+        lib*.a|lib*.so|lib*.dylib)
+            stub_if_rlib_sibling "$f" "${f%.*}.rlib"
+            ;;
+        *.dll.lib)
+            dir="$(dirname "$f")"
+            stem="${base%.dll.lib}"
+            stub_if_rlib_sibling "$f" "${dir}/lib${stem}.rlib" "${dir}/${stem}.rlib"
+            ;;
+        *.dll|*.lib)
+            dir="$(dirname "$f")"
+            stem="${base%.*}"
+            stub_if_rlib_sibling "$f" "${dir}/lib${stem}.rlib" "${dir}/${stem}.rlib"
+            ;;
     esac
-    stub_if_rlib_sibling "$f" "${dir}/lib${stem}.rlib" "${dir}/${stem}.rlib"
-done < <(find "$target_dir" -type f \( -name '*.dll' -o -name '*.dll.lib' -o -name '*.lib' \) -print0)
+done < <(find "$target_dir" -type f \( -name 'lib*.a' -o -name 'lib*.so' -o -name 'lib*.dylib' -o -name '*.dll' -o -name '*.lib' \) -print0)
 
 reclaimed_mib=$((reclaimed_bytes / 1048576))
 echo "ci-stub-unused-dep-libs: stubbed ${stubbed_count} unused dep C-ABI file(s) (~${reclaimed_mib} MiB reclaimed)"
