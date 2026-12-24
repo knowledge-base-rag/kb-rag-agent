@@ -3624,14 +3624,15 @@ impl LocalVaultIndex {
         });
         // Exact pre-boost cutoff: any candidate whose score * max_post_boost_after_ppr is strictly
         // below the `limit`-th largest unboosted score can never reach the final top `limit`.
-        let post_boost_min_score = if scored.len() > limit {
-            let mut raw_scores: Vec<f64> = scored.iter().map(|c| c.score).collect();
-            let kth_idx = limit - 1;
-            let (_, kth_ref, _) = raw_scores.select_nth_unstable_by(kth_idx, |a, b| b.total_cmp(a));
-            (*kth_ref / max_post_boost_after_ppr) - 1e-9
-        } else {
-            0.0
-        };
+        let post_boost_min_score =
+            if limit > 0 && (self.total_links > 0 || adaptation_hub_active) && scored.len() > limit {
+                let mut raw_scores: Vec<f64> = scored.iter().map(|c| c.score).collect();
+                let kth_idx = limit - 1;
+                let (_, kth_ref, _) = raw_scores.select_nth_unstable_by(kth_idx, |a, b| b.total_cmp(a));
+                (*kth_ref / max_post_boost_after_ppr) - 1e-9
+            } else {
+                0.0
+            };
 
         if self.total_links > 0 && !scored.is_empty() {
             let mut seed_indices: Vec<usize> = (0..scored.len()).collect();
@@ -13555,6 +13556,141 @@ Actual visible finding on line 5.
                 );
             }
         }
+    }
+
+    #[test]
+    fn branch_and_bound_pruning_matches_unpruned_top_k_and_handles_ascii_folding_and_zero_limit() {
+        use std::collections::BTreeMap;
+
+        use crate::adaptation::{HubNoteEntry, VaultAdaptationState};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kb-agent-bnb-equiv-{}-{}",
+            std::process::id(),
+            Timestamp::now().as_nanosecond()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("notes")).expect("create notes dir");
+        std::fs::write(dir.join(".kb-rag-vault"), "test\n").expect("write sentinel");
+
+        // 1. 28 filler notes mentioning both query tokens separately (no verbatim phrase) with varying lengths.
+        for i in 0..28 {
+            let pad = " filler_word".repeat(i * 4);
+            let link = if i < 12 { "[[notes/borderline-hub]]" } else { "" };
+            std::fs::write(
+                dir.join(format!("notes/filler-{i:02}.md")),
+                format!(
+                    "---\ntitle: Filler {i:02}\nstatus: active\n---\n# Filler {i:02}\n\nAlpha protocol overview.{pad} Mentioned separately from beacon.{pad}\n{link}\n"
+                ),
+            )
+            .expect("write filler");
+        }
+
+        // 2. Borderline candidate with lower base BM25 (long body) that overtakes top-3 via exact literal +
+        //    12 inbound links + pinned adaptation hub boost (`limit = 3 < PPR_MAX_SEEDS = 6`).
+        let long_pad = " background_context".repeat(45);
+        std::fs::write(
+            dir.join("notes/borderline-hub.md"),
+            format!(
+                "---\ntitle: Borderline Hub\nstatus: active\n---\n# Borderline Hub\n\n{long_pad}\n- **alpha beacon**: canonical specification.\n"
+            ),
+        )
+        .expect("write borderline-hub");
+
+        // 3. Fullwidth + Kelvin/dotted-I ASCII-folding body match (`Ｆｕｌｌｗｉｄｔｈ` / `Kelvin` / `İstanbul`).
+        std::fs::write(
+            dir.join("notes/fullwidth-folding.md"),
+            "---\ntitle: Folding Test\nstatus: active\n---\n# Folding Test\n\n- **ＡＬＰＨＡ ＢＥＡＣＯＮ**: fullwidth match and Kelvin İstanbul check.\n",
+        )
+        .expect("write fullwidth-folding");
+
+        let mut index = LocalVaultIndex::load(&dir, false).expect("load index");
+        let fp = index.adaptation_fingerprint();
+        let mut hub_notes = BTreeMap::new();
+        hub_notes.insert(
+            "notes/borderline-hub.md".to_owned(),
+            HubNoteEntry {
+                pinned: true,
+                weight: 1.0,
+                citation_count: 15,
+                note: None,
+            },
+        );
+        index.set_adaptation(Some(VaultAdaptationState {
+            enabled: true,
+            hub_notes,
+            ..VaultAdaptationState::new(fp)
+        }));
+
+        let scope = TunnelScope::default();
+        // Compare pruned `limit = 3` against unpruned `limit = 40` (larger than total note count 30).
+        let pruned = index.rank_notes_for_search(
+            "alpha beacon",
+            3,
+            &scope,
+            None,
+            DEFAULT_EMBEDDINGS_MIN_COSINE,
+            None,
+            |_| true,
+        );
+        let unpruned = index.rank_notes_for_search(
+            "alpha beacon",
+            40,
+            &scope,
+            None,
+            DEFAULT_EMBEDDINGS_MIN_COSINE,
+            None,
+            |_| true,
+        );
+        assert_eq!(pruned.total_matches, unpruned.total_matches);
+        assert_eq!(pruned.hits.len(), 3);
+        let pruned_paths: Vec<&str> = pruned.hits.iter().map(|h| h.note.rel_path.as_str()).collect();
+        let unpruned_top3: Vec<&str> = unpruned.hits.iter().take(3).map(|h| h.note.rel_path.as_str()).collect();
+        assert_eq!(
+            pruned_paths, unpruned_top3,
+            "branch-and-bound top-3 must match unpruned top-3 exactly"
+        );
+        assert!(
+            pruned_paths.contains(&"notes/borderline-hub.md"),
+            "borderline hub with exact literal + link + adaptation boost must enter top-3: {pruned_paths:?}"
+        );
+        assert!(
+            pruned_paths.contains(&"notes/fullwidth-folding.md"),
+            "fullwidth ASCII-folding note must match exact literal and enter top-3: {pruned_paths:?}"
+        );
+
+        // Verify Kelvin (`K` -> `k`) and dotted-I (`İ` -> `i`) body exact-literal matching works via fallback guard.
+        let kelvin_rank = index.rank_notes_for_search(
+            "kelvin istanbul",
+            5,
+            &scope,
+            None,
+            DEFAULT_EMBEDDINGS_MIN_COSINE,
+            None,
+            |_| true,
+        );
+        assert!(
+            kelvin_rank
+                .hits
+                .iter()
+                .any(|h| h.note.rel_path == "notes/fullwidth-folding.md" && h.exact_literal != ExactLiteralMatch::None),
+            "Kelvin/dotted-I exact literal match must succeed"
+        );
+
+        // Verify `limit == 0` never panics or underflows.
+        let zero_limit = index.rank_notes_for_search(
+            "alpha beacon",
+            0,
+            &scope,
+            None,
+            DEFAULT_EMBEDDINGS_MIN_COSINE,
+            None,
+            |_| true,
+        );
+        assert!(zero_limit.hits.is_empty());
+        assert_eq!(zero_limit.total_matches, unpruned.total_matches);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
