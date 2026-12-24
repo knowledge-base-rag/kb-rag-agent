@@ -152,7 +152,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Defense-in-depth filesystem security:** Non-overridable hardcoded credential file blocking, `.kb-rag-ignore` support, TOCTOU-resistant canonical symlink containment, per-mount isolation, and confined `_staging/` drafts.
 - **Cross-platform packaging & verified updates:** Zero-sudo background services (`launchd`, `systemd --user`, Windows Task Scheduler), Unix/Windows installers, multi-arch Docker image (`linux/amd64`, `linux/arm64`), and SHA-256 verified self-updater with rollback.
 
-[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.2...HEAD
+[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.3...HEAD
+[0.12.3]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.11.0...v0.12.0
