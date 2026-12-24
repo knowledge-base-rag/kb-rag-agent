@@ -3,6 +3,13 @@ name: CI
 on:
     push:
         branches: [main]
+        paths-ignore:
+            - '*.md'
+            - '.github/**/*.md'
+            - 'docs/**'
+            - 'assets/**'
+            - 'LICENSE*'
+            - 'CHANGELOG*'
     pull_request:
     workflow_dispatch:
 
@@ -16,15 +23,97 @@ concurrency:
 env:
     CARGO_TERM_COLOR: always
     CARGO_INCREMENTAL: 0
+    CARGO_PROFILE_DEV_DEBUG: '0'
+    CARGO_PROFILE_TEST_DEBUG: '0'
+    CARGO_PROFILE_DEV_STRIP: 'symbols'
+    CARGO_PROFILE_TEST_STRIP: 'symbols'
 
 jobs:
-    check:
-        name: Check (${{ matrix.os }})
-        runs-on: ${{ matrix.os }}
-        strategy:
-            fail-fast: false
-            matrix:
-                os: [ubuntu-latest, macos-15, windows-latest]
+    # PR-level docs-only filter runs as a lightweight gate instead of on.pull_request.paths-ignore
+    # so required status checks ("Check (ubuntu-latest)", "Check (windows-latest)") explicitly
+    # report `skipped` (which GitHub Rulesets treat as passing) rather than hanging as Expected.
+    changes:
+        name: Detect changed paths
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions:
+            contents: read
+            pull-requests: read
+        outputs:
+            code: ${{ steps.filter.outputs.code }}
+        steps:
+            - id: filter
+              name: Classify changed files
+              env:
+                  EVENT_NAME: ${{ github.event_name }}
+                  GH_TOKEN: ${{ github.token }}
+                  PR_NUM: ${{ github.event.pull_request.number }}
+                  REPO: ${{ github.repository }}
+              run: |
+                  set -euo pipefail
+                  if [ "$EVENT_NAME" != "pull_request" ]; then
+                      echo "code=true" >> "$GITHUB_OUTPUT"
+                      echo "Non-PR event (${EVENT_NAME}); running full CI."
+                      exit 0
+                  fi
+                  if [ -z "$PR_NUM" ]; then
+                      echo "code=true" >> "$GITHUB_OUTPUT"
+                      echo "Missing PR number; failing open."
+                      exit 0
+                  fi
+                  if ! pr_json=$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUM}/files?per_page=100"); then
+                      echo "code=true" >> "$GITHUB_OUTPUT"
+                      echo "PR files API query failed; failing open."
+                      exit 0
+                  fi
+                  if ! file_count=$(jq -er 'if all(.[]; type == "array") then [.[][]] | length else error("unexpected payload") end' <<< "$pr_json"); then
+                      echo "code=true" >> "$GITHUB_OUTPUT"
+                      echo "Unexpected PR files API payload; failing open."
+                      exit 0
+                  fi
+                  if [ "$file_count" -eq 0 ] || [ "$file_count" -ge 3000 ]; then
+                      echo "code=true" >> "$GITHUB_OUTPUT"
+                      echo "PR #${PR_NUM} returned ${file_count} file(s); failing open."
+                      exit 0
+                  fi
+                  if ! changed_files=$(jq -er '[.[][] | (.filename | strings), (.previous_filename // empty | strings)] | .[]' <<< "$pr_json"); then
+                      echo "code=true" >> "$GITHUB_OUTPUT"
+                      echo "Failed to extract PR filenames; failing open."
+                      exit 0
+                  fi
+                  code=false
+                  seen=0
+                  while IFS= read -r raw || [ -n "$raw" ]; do
+                      p="${raw%$'\r'}"
+                      [ -z "$p" ] && continue
+                      seen=$((seen + 1))
+                      case "$p" in
+                          docs/*|assets/*|.github/*.md)
+                              ;;
+                          */*)
+                              code=true
+                              break
+                              ;;
+                          *.md|LICENSE*|CHANGELOG*)
+                              ;;
+                          *)
+                              code=true
+                              break
+                              ;;
+                      esac
+                  done <<< "$changed_files"
+                  if [ "$seen" -eq 0 ]; then
+                      code=true
+                  fi
+                  echo "code=${code}" >> "$GITHUB_OUTPUT"
+                  echo "PR #${PR_NUM}: ${file_count} file(s) inspected (${seen} path(s)) -> code=${code}"
+
+    check-ubuntu:
+        name: Check (ubuntu-latest)
+        needs: changes
+        if: ${{ always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 25
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -35,7 +124,54 @@ jobs:
 
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
               with:
-                  prefix-key: ci-${{ matrix.os }}
+                  prefix-key: v2-rust
+                  shared-key: ci-ubuntu-latest
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+                  cache-on-failure: true
+
+            - name: Check formatting
+              run: cargo fmt --all -- --check
+
+            - name: Lint (Clippy)
+              run: cargo clippy --workspace --all-targets -- -D warnings
+
+            - name: Test workspace
+              run: cargo test --workspace
+
+            - name: Validate Unix installer & CI scripts syntax
+              shell: bash
+              run: |
+                  bash -n packaging/unix/install.sh
+                  bash -n scripts/ci-stub-unused-dep-libs.sh
+
+            - name: Slim unused dependency C-ABI libraries before cache save
+              if: always() && !cancelled() && github.ref == 'refs/heads/main'
+              continue-on-error: true
+              shell: bash
+              run: |
+                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
+                      ./scripts/ci-stub-unused-dep-libs.sh
+                  fi
+
+    check-macos:
+        name: Check (macos-15)
+        needs: changes
+        if: ${{ always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+        runs-on: macos-15
+        timeout-minutes: 25
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+              with:
+                  toolchain: stable
+                  components: rustfmt, clippy
+
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  prefix-key: v2-rust
+                  shared-key: ci-macos-15
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
                   cache-on-failure: true
 
             - name: Check formatting
@@ -48,12 +184,49 @@ jobs:
               run: cargo test --workspace
 
             - name: Validate Unix installer syntax
-              if: runner.os != 'Windows'
               shell: bash
               run: bash -n packaging/unix/install.sh
 
+            - name: Slim unused dependency C-ABI libraries before cache save
+              if: always() && !cancelled() && github.ref == 'refs/heads/main'
+              continue-on-error: true
+              shell: bash
+              run: |
+                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
+                      ./scripts/ci-stub-unused-dep-libs.sh
+                  fi
+
+    check-windows:
+        name: Check (windows-latest)
+        needs: changes
+        if: ${{ always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+        runs-on: windows-latest
+        timeout-minutes: 25
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+              with:
+                  toolchain: stable
+                  components: rustfmt, clippy
+
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  prefix-key: v2-rust
+                  shared-key: ci-windows-latest
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+                  cache-on-failure: true
+
+            - name: Check formatting
+              run: cargo fmt --all -- --check
+
+            - name: Lint (Clippy)
+              run: cargo clippy --workspace --all-targets -- -D warnings
+
+            - name: Test workspace
+              run: cargo test --workspace
+
             - name: Validate Windows installer syntax
-              if: runner.os == 'Windows'
               shell: pwsh
               run: |
                   $ErrorActionPreference = 'Stop'
@@ -68,9 +241,21 @@ jobs:
                       Write-Host "PowerShell syntax OK: $script"
                   }
 
+            - name: Slim unused dependency C-ABI libraries before cache save
+              if: always() && !cancelled() && github.ref == 'refs/heads/main'
+              continue-on-error: true
+              shell: bash
+              run: |
+                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
+                      ./scripts/ci-stub-unused-dep-libs.sh
+                  fi
+
     check-local-embed:
         name: Check (local-embed)
+        needs: changes
+        if: ${{ always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
         runs-on: ubuntu-latest
+        timeout-minutes: 25
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -81,7 +266,9 @@ jobs:
 
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
               with:
-                  prefix-key: ci-local-embed-ubuntu-latest
+                  prefix-key: v2-rust
+                  shared-key: ci-local-embed-ubuntu-latest
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
                   cache-on-failure: true
 
             - name: Lint (Clippy --features local-embed)
@@ -90,12 +277,27 @@ jobs:
             - name: Test (kb-agent --features local-embed)
               run: cargo test -p kb-agent --features local-embed
 
+            - name: Slim unused dependency C-ABI libraries before cache save
+              if: always() && !cancelled() && github.ref == 'refs/heads/main'
+              continue-on-error: true
+              shell: bash
+              run: |
+                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
+                      ./scripts/ci-stub-unused-dep-libs.sh
+                  fi
+
     deny:
         name: Supply Chain (cargo-deny)
+        needs: changes
+        if: ${{ always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
         runs-on: ubuntu-latest
+        timeout-minutes: 10
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-            - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+            - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
               with:
-                  command: check
+                  tool: cargo-deny
+
+            - name: Check advisories, licenses, bans, and sources
+              run: cargo deny check

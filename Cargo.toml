@@ -23,5 +23,9 @@ proptest = "1"
 [profile.dev]
 debug = "line-tables-only"
 
+# Compile non-workspace dependencies with opt-level = 1 while keeping full debug
+# assertions and overflow checks enabled across all crates (workspace crates stay
+# at opt-level = 0) to shrink dependency .rlib volume and CI rust-cache size.
 [profile.dev.package."*"]
 debug = false
+opt-level = 1

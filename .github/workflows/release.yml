@@ -161,6 +161,7 @@ jobs:
         name: Build ${{ matrix.label }}
         needs: prepare
         runs-on: ${{ matrix.os }}
+        timeout-minutes: 30
         strategy:
             fail-fast: false
             matrix:
@@ -225,10 +226,11 @@ jobs:
 
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
               with:
-                  prefix-key: agent-${{ matrix.label }}
+                  prefix-key: v2-rust
+                  shared-key: release-${{ matrix.label }}
                   cache-on-failure: true
 
-            - name: Validate Windows scripts & run Windows unit tests
+            - name: Validate Windows installer scripts
               if: matrix.os == 'windows-latest'
               shell: pwsh
               run: |
@@ -243,15 +245,13 @@ jobs:
                       }
                       Write-Host "PowerShell syntax OK: $script"
                   }
-                  cargo test --locked -p kb-sync -p kb-vault -p kb-agent
 
-            - name: Validate Unix installer & run native Unix tests
+            - name: Validate Unix installer script
               if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin'
               shell: bash
               run: |
                   set -euo pipefail
                   bash -n packaging/unix/install.sh
-                  cargo test --locked -p kb-sync -p kb-vault -p kb-agent
 
             - name: Build release binary (${{ matrix.target }})
               env:
@@ -500,6 +500,15 @@ jobs:
                   name: docker-bin-${{ matrix.docker_arch }}
                   path: dist/docker/linux-${{ matrix.docker_arch }}/kb-rag-agent
                   if-no-files-found: error
+
+            - name: Slim unused dependency C-ABI libraries before cache save
+              if: always() && !cancelled()
+              continue-on-error: true
+              shell: bash
+              run: |
+                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
+                      ./scripts/ci-stub-unused-dep-libs.sh
+                  fi
 
     publish-docker:
         name: Build & Push Multi-Arch NAS Docker Image
