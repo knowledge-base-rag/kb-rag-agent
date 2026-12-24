@@ -99,7 +99,7 @@ Black-box evaluation on [`knowledge-base-rag/kb-eval-bench`](https://github.com/
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `long-context-1m` | **97.9%** | **0.0%** *(HTTP 400: `11.44×` 1M)* | `$0.042` *(cached)* → N/A | Cache busted on edit | **0 B** *(ships `2.10 MiB`/call)* |
 | `long-context-128k` | `45.8%` | `52.8%` | `$0.016` → `$0.016` | Truncated | **0 B** *(ships `342–364 KiB`/call)* |
-| `bm25-fixed` / `hybrid-open` | `89.6%` / `85.4%` | `66.7%` / `72.2%` | `$0.0007` → `$0.0013` | `0/6` *(static)* | `6.6–14.9 MiB` → `104–215 MiB` |
+| `bm25-fixed` / `hybrid-open` | `89.6%` / `85.4%` | `66.7%` / `72.2%` | `$0.0007–$0.0008` → `$0.0011–$0.0013` | `0/6` *(static)* | `6.6–14.9 MiB` → `104–215 MiB` |
 | `agentic-open` *(equal-compute)* | `93.8%` | **100.0%** | `$0.0046` → `$0.0066` | Static unless watched | `14.9 MiB` → `215.4 MiB` *(`13m` embed)* |
 | **KB-RAG (`kb-rag-agent`)** | **97.9%** | **100.0%** | `$0.0055` → `$0.0064` | **6/6 strict** | **0 B** *(`<1 s` index; `0/0/0` DB)* |
 
