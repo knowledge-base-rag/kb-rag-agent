@@ -253,6 +253,15 @@ jobs:
                   set -euo pipefail
                   bash -n packaging/unix/install.sh
 
+            - name: Run native macOS unit tests
+              if: matrix.target == 'aarch64-apple-darwin'
+              env:
+                  CARGO_PROFILE_DEV_DEBUG: '0'
+                  CARGO_PROFILE_TEST_DEBUG: '0'
+                  CARGO_PROFILE_DEV_STRIP: 'symbols'
+                  CARGO_PROFILE_TEST_STRIP: 'symbols'
+              run: cargo test --locked -p kb-sync -p kb-vault -p kb-agent
+
             - name: Build release binary (${{ matrix.target }})
               env:
                   KB_RAG_AGENT_RELEASE_VERSION: ${{ needs.prepare.outputs.docker_version }}

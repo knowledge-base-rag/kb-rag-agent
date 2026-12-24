@@ -78,7 +78,7 @@ Before submitting changes, review [THREAT_MODEL.md](THREAT_MODEL.md). Pull reque
 2. Keep commits focused and include tests covering new behavior or bug fixes.
 3. Update `README.md`, `THREAT_MODEL.md`, or `CHANGELOG.md` (`[Unreleased]`) when user-facing behavior or security boundaries change.
 4. Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo deny check` before opening your PR.
-5. Fill out the pull request template clearly. All required CI checks (`ubuntu-latest`, `macos-15`, `windows-latest`, and `cargo-deny`) must pass before merge.
+5. Fill out the pull request template clearly. All CI checks (`ubuntu-latest`, `windows-latest`, `local-embed`, and `cargo-deny`; optional `macos-15` via manual `workflow_dispatch` and native `macos-aarch64` unit tests in `release.yml`) must pass before merge.
 
 ## Licensing
 
