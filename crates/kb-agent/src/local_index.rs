@@ -20,8 +20,8 @@ use kb_sync::tunnel::{
 };
 use kb_vault::{
     ExtractedLink, GrepFileRef, GrepOptions, HeadingSpan, LinkKind, LinkResolver, ParsedNote, VaultMapEntry,
-    build_vault_map, grep_text_refs, is_compound_identifier, parse_markdown, strip_cjk_question_boilerplate,
-    token_matches_line, tokenize_bilingual_with_dups, tokenize_line_set,
+    build_vault_map, grep_text_refs, is_compound_identifier, normalize_t2s_into, parse_markdown,
+    strip_cjk_question_boilerplate, token_matches_line, tokenize_bilingual_with_dups, tokenize_line_set,
 };
 pub use kb_vault::{normalize_t2s, tokenize_bilingual};
 use serde::Serialize;
@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, watch};
 use tracing::{debug, info, warn};
 
-use crate::adaptation::{VaultAdaptationState, vault_adaptation_fingerprint_from_pairs};
+use crate::adaptation::{ADAPTATION_HUB_BOOST_MAX, VaultAdaptationState, vault_adaptation_fingerprint_from_pairs};
 use crate::client::AGENT_VERSION;
 use crate::config::{
     IngestMode, VaultMount, clean_canonical_vault_path, validate_mount_names, validate_non_overlapping_canonical_roots,
@@ -205,6 +205,8 @@ struct IndexedNote {
     updated_at: Option<Timestamp>,
     is_virtual_ingested: bool,
     has_source_provenance: bool,
+    has_ascii_folding_non_ascii: bool,
+    has_non_factual_ingest_lines: bool,
 }
 
 impl IndexedNote {
@@ -251,6 +253,9 @@ impl IndexedNote {
         let status_multiplier = compute_status_ranking_multiplier(&parsed.frontmatter_json);
         let has_source_provenance =
             requires_source_freshness_check(&parsed.frontmatter_json, &parsed.normalized_markdown);
+        let body_slice = body_for_search_slice(&parsed.normalized_markdown, parsed.frontmatter_end_line as u32);
+        let has_ascii_folding_non_ascii = has_ascii_folding_non_ascii(body_slice);
+        let has_non_factual_ingest_lines = is_virtual_ingested || body_slice.lines().any(is_non_factual_ingest_line);
         let note_parse_warnings = parsed
             .warnings
             .iter()
@@ -290,6 +295,8 @@ impl IndexedNote {
             updated_at,
             is_virtual_ingested,
             has_source_provenance,
+            has_ascii_folding_non_ascii,
+            has_non_factual_ingest_lines,
         }
     }
 
@@ -337,9 +344,11 @@ enum FileRef {
 #[derive(Debug, Clone)]
 struct ResolvedLink {
     id: i64,
+    src_note_slot: u32,
     src_path: String,
     src_file_id: i64,
     src_title: String,
+    dst_note_slot: Option<u32>,
     dst_path: Option<String>,
     dst_file_id: Option<i64>,
     dst_title: Option<String>,
@@ -1832,9 +1841,11 @@ impl LocalVaultIndex {
         }
 
         // 4. Compact vacant slots only after mass deletions (> 50% empty) and keep deterministic path order.
+        let mut compacted_notes = false;
         if !was_empty && self.free_note_slots.len() > self.notes.len() / 2 && self.notes.len() > 64 {
             self.bm25 = Bm25Index::default();
             bulk_bm25 = true;
+            compacted_notes = true;
             self.compact_note_slots();
         }
         if !was_empty && self.free_attachment_slots.len() > self.attachments.len() / 2 && self.attachments.len() > 64 {
@@ -1852,8 +1863,8 @@ impl LocalVaultIndex {
             self.bm25.refresh_ref_doc_len();
         }
 
-        // 6. Update wikilinks (full re-resolve when file path set changed; O(degree) incremental otherwise).
-        if was_empty || delta.paths_changed {
+        // 6. Update wikilinks (full re-resolve when file path set or note slots changed; O(degree) incremental otherwise).
+        if was_empty || delta.paths_changed || compacted_notes {
             self.rebuild_all_links();
             vault_map_dirty = true;
         } else {
@@ -1953,6 +1964,7 @@ impl LocalVaultIndex {
         path_to_ref: &HashMap<String, FileRef>,
         notes: &[Option<IndexedNote>],
         attachments: &[Option<IndexedAttachment>],
+        src_slot: usize,
         src: &IndexedNote,
         link: &ExtractedLink,
         link_id: i64,
@@ -2032,19 +2044,29 @@ impl LocalVaultIndex {
                 }
             }
         };
-        let (dst_path, dst_file_id, dst_title) = match resolved_target {
+        let (dst_note_slot, dst_path, dst_file_id, dst_title) = match resolved_target {
             Some(dst) => match path_to_ref.get(dst) {
                 Some(&FileRef::Note(di)) => {
                     let dn = notes[di].as_ref().expect("occupied note slot");
-                    (Some(dn.rel_path.clone()), Some(dn.file_id), Some(dn.title.clone()))
+                    (
+                        Some(di as u32),
+                        Some(dn.rel_path.clone()),
+                        Some(dn.file_id),
+                        Some(dn.title.clone()),
+                    )
                 }
                 Some(&FileRef::Attachment(ai)) => {
                     let da = attachments[ai].as_ref().expect("occupied attachment slot");
-                    (Some(da.rel_path.clone()), Some(da.file_id), Some(da.title.clone()))
+                    (
+                        None,
+                        Some(da.rel_path.clone()),
+                        Some(da.file_id),
+                        Some(da.title.clone()),
+                    )
                 }
-                None => (None, None, None),
+                None => (None, None, None, None),
             },
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
 
         // Optional Pandoc citations that do not match any note in the vault are external
@@ -2055,9 +2077,11 @@ impl LocalVaultIndex {
 
         Some(Arc::new(ResolvedLink {
             id: link_id,
+            src_note_slot: src_slot as u32,
             src_path: src.rel_path.clone(),
             src_file_id: src.file_id,
             src_title: src.title.clone(),
+            dst_note_slot,
             dst_path,
             dst_file_id,
             dst_title,
@@ -2125,6 +2149,7 @@ impl LocalVaultIndex {
                     &self.path_to_ref,
                     &self.notes,
                     &self.attachments,
+                    note_slot,
                     src,
                     link,
                     self.next_link_seq,
@@ -2223,6 +2248,7 @@ impl LocalVaultIndex {
                     &self.path_to_ref,
                     &self.notes,
                     &self.attachments,
+                    note_slot,
                     src,
                     link,
                     self.next_link_seq,
@@ -3135,6 +3161,8 @@ impl LocalVaultIndex {
         let has_primary_tokens = primary_token_count > 0;
         let literal_needle = collapse_ascii_whitespace(&query_norm);
         let spaced_query = normalize_stem_separators(&literal_needle);
+        let stem_matcher = QueryStemMatcher::new(&literal_needle, &spaced_query);
+        let literal_matcher = LiteralNeedleMatcher::new(&literal_needle);
         let check_exact_literal = is_phrase_or_literal_query(&literal_needle, &weighted_query_tokens);
         let asks_for_historical = query_asks_for_draft_or_historical(&query_norm);
 
@@ -3146,15 +3174,20 @@ impl LocalVaultIndex {
         };
         struct Bm25Candidate<'b> {
             doc_idx: usize,
+            base_score: f64,
+            status_mult: f64,
             score: f64,
             bm25_matched: bool,
             coverage: f64,
+            can_be_exact_literal: bool,
             exact_literal: ExactLiteralMatch,
             stem_matched: bool,
             note: &'b IndexedNote,
         }
         let mut bm25_candidates: Vec<Bm25Candidate<'_>> = Vec::new();
         let mut literal_scratch = String::new();
+        let mut t2s_scratch = String::new();
+        let mut visible_buf = String::new();
 
         for (doc_idx, slot) in self.notes.iter().enumerate() {
             let Some(note) = slot.as_ref() else {
@@ -3187,8 +3220,7 @@ impl LocalVaultIndex {
                 bm25_matched = true;
             }
 
-            let stem_match =
-                evaluate_filename_stem_match(note, &literal_needle, &spaced_query, &self.bm25, total_query_idf);
+            let stem_match = evaluate_filename_stem_match(note, &stem_matcher, &self.bm25, total_query_idf);
             let stem_matched = !matches!(stem_match, StemMatch::None);
 
             if note.title_norm == query_norm {
@@ -3223,32 +3255,20 @@ impl LocalVaultIndex {
                 // so skip full-body line scans in O(1) for partial-token matches.
                 let can_be_exact_literal = check_exact_literal
                     && (!has_primary_tokens || (matched_primary_count as usize) >= primary_token_count);
-                let exact_literal = if can_be_exact_literal {
-                    note_exact_literal_match(note, &literal_needle, &mut literal_scratch)
+                let status_mult = if !asks_for_historical {
+                    effective_status_multiplier(note, as_of_cutoff)
                 } else {
-                    ExactLiteralMatch::None
+                    1.0
                 };
-                match exact_literal {
-                    ExactLiteralMatch::Definition => {
-                        score = score * 1.65 + (3.8 * total_query_idf).max(16.5);
-                    }
-                    ExactLiteralMatch::Plain => {
-                        score = score * 1.5 + (3.0 * total_query_idf).max(12.0);
-                    }
-                    ExactLiteralMatch::CodeFence => {
-                        score = score * 1.25 + (2.2 * total_query_idf).max(9.0);
-                    }
-                    ExactLiteralMatch::None => {}
-                }
-                if !asks_for_historical {
-                    score *= effective_status_multiplier(note, as_of_cutoff);
-                }
                 bm25_candidates.push(Bm25Candidate {
                     doc_idx,
-                    score,
+                    base_score: score,
+                    status_mult,
+                    score: score * status_mult,
                     bm25_matched,
                     coverage,
-                    exact_literal,
+                    can_be_exact_literal,
+                    exact_literal: ExactLiteralMatch::None,
                     stem_matched,
                     note,
                 });
@@ -3338,6 +3358,7 @@ impl LocalVaultIndex {
             sem_match: Option<SemanticChunkMatch>,
         }
         struct FinalCandidate<'b> {
+            doc_idx: usize,
             score: f64,
             bm25_matched: bool,
             bm25_coverage: f64,
@@ -3349,9 +3370,35 @@ impl LocalVaultIndex {
         }
         let mut engine = "local_bm25_t2s";
         let mut scored: Vec<FinalCandidate<'_>> = Vec::new();
+        let def_exact_add = (3.8 * total_query_idf).max(16.5);
+        let plain_exact_add = (3.0 * total_query_idf).max(12.0);
+        let fence_exact_add = (2.2 * total_query_idf).max(9.0);
+        let adaptation_hub_active = self
+            .adaptation
+            .as_ref()
+            .is_some_and(|a| a.enabled && !a.hub_notes.is_empty());
 
         if !semantic_candidates.is_empty() {
             engine = "local_hybrid_bm25_vec";
+            for cand in &mut bm25_candidates {
+                if cand.can_be_exact_literal {
+                    cand.exact_literal = note_exact_literal_match_fast(
+                        cand.note,
+                        &literal_matcher,
+                        &mut literal_scratch,
+                        &mut t2s_scratch,
+                        &mut visible_buf,
+                    );
+                    let boosted = apply_exact_literal_score(
+                        cand.base_score,
+                        cand.exact_literal,
+                        def_exact_add,
+                        plain_exact_add,
+                        fence_exact_add,
+                    );
+                    cand.score = boosted * cand.status_mult;
+                }
+            }
             bm25_candidates.sort_by(|a, b| {
                 b.score
                     .partial_cmp(&a.score)
@@ -3416,6 +3463,7 @@ impl LocalVaultIndex {
                         entry.rrf_score *= effective_status_multiplier(note, as_of_cutoff);
                     }
                     Some(FinalCandidate {
+                        doc_idx,
                         score: entry.rrf_score,
                         bm25_matched: entry.bm25_matched,
                         bm25_coverage: entry.coverage,
@@ -3428,9 +3476,87 @@ impl LocalVaultIndex {
                 })
                 .collect();
         } else if !bm25_candidates.is_empty() {
+            // Exact branch-and-bound for body exact-literal scanning in BM25-only mode:
+            // evaluate `note_exact_literal_match` in descending order of maximum possible pre-link
+            // score and stop once remaining candidates cannot reach either the top `PPR_MAX_SEEDS`
+            // pre-link seeds or the top `limit` final hits even under maximum link + hub boosts.
+            let max_link_mult = if self.total_links > 0 {
+                1.0 + PRIMARY_LINK_BOOST_MAX
+            } else {
+                1.0
+            };
+            let max_hub_mult = if adaptation_hub_active {
+                1.0 + ADAPTATION_HUB_BOOST_MAX
+            } else {
+                1.0
+            };
+            let max_post_boost = max_link_mult * max_hub_mult;
+
+            let mut exact_queue: Vec<(usize, f64)> = Vec::new();
+            let mut top_seeds: Vec<(f64, usize)> = Vec::with_capacity(PPR_MAX_SEEDS);
+            let mut top_limit: Vec<(f64, usize)> = Vec::with_capacity(limit);
+
+            for (idx, cand) in bm25_candidates.iter().enumerate() {
+                if self.total_links > 0 {
+                    upsert_top_k_floor(&mut top_seeds, PPR_MAX_SEEDS, idx, cand.score);
+                }
+                upsert_top_k_floor(&mut top_limit, limit, idx, cand.score);
+                if cand.can_be_exact_literal {
+                    let max_pre_link = (cand.base_score * 1.65 + def_exact_add) * cand.status_mult;
+                    exact_queue.push((idx, max_pre_link));
+                }
+            }
+
+            if !exact_queue.is_empty() {
+                exact_queue.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| {
+                            bm25_candidates[a.0]
+                                .note
+                                .rel_path
+                                .cmp(&bm25_candidates[b.0].note.rel_path)
+                        })
+                });
+                for (cand_idx, max_pre_link) in exact_queue {
+                    let seed_floor = if self.total_links > 0 {
+                        top_k_min_score(&top_seeds, PPR_MAX_SEEDS)
+                    } else {
+                        f64::INFINITY
+                    };
+                    let limit_floor = top_k_min_score(&top_limit, limit);
+                    if max_pre_link < seed_floor - 1e-9 && max_pre_link * max_post_boost < limit_floor - 1e-9 {
+                        break;
+                    }
+                    let cand = &mut bm25_candidates[cand_idx];
+                    cand.exact_literal = note_exact_literal_match_fast(
+                        cand.note,
+                        &literal_matcher,
+                        &mut literal_scratch,
+                        &mut t2s_scratch,
+                        &mut visible_buf,
+                    );
+                    if cand.exact_literal != ExactLiteralMatch::None {
+                        let boosted = apply_exact_literal_score(
+                            cand.base_score,
+                            cand.exact_literal,
+                            def_exact_add,
+                            plain_exact_add,
+                            fence_exact_add,
+                        );
+                        cand.score = boosted * cand.status_mult;
+                        if self.total_links > 0 {
+                            upsert_top_k_floor(&mut top_seeds, PPR_MAX_SEEDS, cand_idx, cand.score);
+                        }
+                        upsert_top_k_floor(&mut top_limit, limit, cand_idx, cand.score);
+                    }
+                }
+            }
+
             scored = bm25_candidates
                 .into_iter()
                 .map(|cand| FinalCandidate {
+                    doc_idx: cand.doc_idx,
                     score: cand.score,
                     bm25_matched: cand.bm25_matched,
                     bm25_coverage: cand.coverage,
@@ -3445,20 +3571,27 @@ impl LocalVaultIndex {
             // Substring fallback when query is punctuation-heavy or very short (enforce identifier
             // boundaries and HTML comment suppression so filtered atomic queries never leak substrings).
             engine = "local_substring_fallback";
-            for (_, note) in self.live_notes_in_order() {
+            for (doc_idx, note) in self.live_notes_in_order() {
                 if !matches_filter(note) {
                     continue;
                 }
                 collapse_ascii_whitespace_into(&note.title_norm, &mut literal_scratch);
                 let title_hit = contains_literal_with_boundaries(&literal_scratch, &literal_needle);
                 let body_hit = !title_hit
-                    && note_exact_literal_match(note, &literal_needle, &mut literal_scratch) != ExactLiteralMatch::None;
+                    && note_exact_literal_match_fast(
+                        note,
+                        &literal_matcher,
+                        &mut literal_scratch,
+                        &mut t2s_scratch,
+                        &mut visible_buf,
+                    ) != ExactLiteralMatch::None;
                 if (title_hit || body_hit) && self.verify_note_source_freshness(note).is_ok() {
                     let mut score = if title_hit { 6.0 } else { 1.0 };
                     if !asks_for_historical {
                         score *= effective_status_multiplier(note, as_of_cutoff);
                     }
                     scored.push(FinalCandidate {
+                        doc_idx,
                         score,
                         bm25_matched: false,
                         bm25_coverage: 0.0,
@@ -3475,6 +3608,31 @@ impl LocalVaultIndex {
         // Fuse bounded, deterministic in-memory link authority + query-seeded PPR graph mass
         // strictly over notes passing `scope` and `matches_filter` (preserving strict PIT `as_of`
         // and frontmatter invariance so excluded/future notes never influence primary rankings).
+        let boost_scale = if engine == "local_hybrid_bm25_vec" {
+            PRIMARY_RRF_LINK_BOOST_MAX / PRIMARY_LINK_BOOST_MAX
+        } else {
+            1.0
+        };
+        let max_post_boost_after_ppr = (if self.total_links > 0 {
+            1.0 + PRIMARY_LINK_BOOST_MAX * boost_scale
+        } else {
+            1.0
+        }) * (if adaptation_hub_active {
+            1.0 + ADAPTATION_HUB_BOOST_MAX * boost_scale
+        } else {
+            1.0
+        });
+        // Exact pre-boost cutoff: any candidate whose score * max_post_boost_after_ppr is strictly
+        // below the `limit`-th largest unboosted score can never reach the final top `limit`.
+        let post_boost_min_score = if scored.len() > limit {
+            let mut raw_scores: Vec<f64> = scored.iter().map(|c| c.score).collect();
+            let kth_idx = limit - 1;
+            let (_, kth_ref, _) = raw_scores.select_nth_unstable_by(kth_idx, |a, b| b.total_cmp(a));
+            (*kth_ref / max_post_boost_after_ppr) - 1e-9
+        } else {
+            0.0
+        };
+
         if self.total_links > 0 && !scored.is_empty() {
             let mut seed_indices: Vec<usize> = (0..scored.len()).collect();
             let seed_count = seed_indices.len().min(PPR_MAX_SEEDS);
@@ -3490,27 +3648,38 @@ impl LocalVaultIndex {
                 seed_indices.truncate(seed_count);
             }
             seed_indices.sort_by(seed_cmp);
-            let ppr_seeds: Vec<(&IndexedNote, f64)> = seed_indices
+            let ppr_seeds: Vec<(usize, f64)> = seed_indices
                 .into_iter()
-                .map(|idx| (scored[idx].note, scored[idx].score))
+                .map(|idx| (scored[idx].doc_idx, scored[idx].score))
                 .collect();
             let graph_ppr = self.compute_primary_ppr_graph_mass(&ppr_seeds, scope, &matches_filter);
-            let mut seen_sources: HashSet<&str> = HashSet::new();
+            let mut seen_marks: Vec<u32> = vec![0; self.notes.len()];
+            let mut mark_gen: u32 = 0;
             let log_sat = (1.0 + PRIMARY_INBOUND_AUTH_SATURATION).ln();
-            let boost_scale = if engine == "local_hybrid_bm25_vec" {
-                PRIMARY_RRF_LINK_BOOST_MAX / PRIMARY_LINK_BOOST_MAX
-            } else {
-                1.0
-            };
 
             for cand in &mut scored {
+                if cand.score < post_boost_min_score {
+                    continue;
+                }
                 let note = cand.note;
-                let in_deg = self.filtered_inbound_degree(&note.rel_path, scope, &matches_filter, &mut seen_sources);
+                mark_gen = mark_gen.wrapping_add(1);
+                if mark_gen == 0 {
+                    seen_marks.fill(0);
+                    mark_gen = 1;
+                }
+                let in_deg = self.filtered_inbound_degree_slot(
+                    cand.doc_idx,
+                    &note.rel_path,
+                    scope,
+                    &matches_filter,
+                    &mut seen_marks,
+                    mark_gen,
+                );
                 if in_deg == 0 {
                     continue;
                 }
                 let inbound_term = PRIMARY_INBOUND_AUTH_WEIGHT * ((1.0 + in_deg as f64).ln() / log_sat).min(1.0);
-                let ppr_mass = graph_ppr.get(note.rel_path.as_str()).copied().unwrap_or(0.0);
+                let ppr_mass = graph_ppr.get(cand.doc_idx).copied().unwrap_or(0.0);
                 let ppr_term = if ppr_mass >= PPR_MIN_RESULT_SCORE {
                     PRIMARY_PPR_MASS_WEIGHT * (ppr_mass / (ppr_mass + PRIMARY_PPR_HALF_SAT))
                 } else {
@@ -3533,12 +3702,10 @@ impl LocalVaultIndex {
             .filter(|a| a.enabled && !a.hub_notes.is_empty())
             && !scored.is_empty()
         {
-            let boost_scale = if engine == "local_hybrid_bm25_vec" {
-                PRIMARY_RRF_LINK_BOOST_MAX / PRIMARY_LINK_BOOST_MAX
-            } else {
-                1.0
-            };
             for cand in &mut scored {
+                if cand.score < post_boost_min_score {
+                    continue;
+                }
                 let hub_boost = adaptation.hub_boost_for_path(&cand.note.rel_path) * boost_scale;
                 if hub_boost > 0.0 {
                     cand.score *= 1.0 + hub_boost;
@@ -5592,70 +5759,87 @@ impl LocalVaultIndex {
         })
     }
 
-    fn ppr_neighbors<'a, F>(&'a self, rel_path: &str, scope: &TunnelScope, matches_extra: &F) -> Vec<(&'a str, f64)>
+    fn ppr_neighbors_slots<F>(&self, slot: usize, scope: &TunnelScope, matches_extra: &F) -> Vec<(usize, f64)>
     where
         F: Fn(&IndexedNote) -> bool,
     {
-        let mut weights: HashMap<&'a str, f64> = HashMap::new();
+        let rel_path = self.note_at(slot).rel_path.as_str();
+        let mut raw_edges: Vec<(usize, f64)> = Vec::new();
 
         if let Some(outlinks) = self.outlinks_by_path.get(rel_path) {
             for link in outlinks {
-                let Some(ref dst_path) = link.dst_path else {
+                let Some(dst_slot_u32) = link.dst_note_slot else {
                     continue;
                 };
-                if dst_path == rel_path {
+                let dst_slot = dst_slot_u32 as usize;
+                if dst_slot == slot {
                     continue;
                 }
-                let Some(&FileRef::Note(dst_idx)) = self.path_to_ref.get(dst_path) else {
+                let Some(dst_note) = self.notes.get(dst_slot).and_then(Option::as_ref) else {
                     continue;
                 };
-                let dst_note = self.note_at(dst_idx);
-                if self.is_note_ignored(dst_note)
-                    || !Self::matches_scope(dst_note, scope, None, None)
-                    || !matches_extra(dst_note)
-                {
+                debug_assert!(!self.is_note_ignored(dst_note));
+                if !Self::matches_scope(dst_note, scope, None, None) || !matches_extra(dst_note) {
                     continue;
                 }
-                *weights.entry(dst_note.rel_path.as_str()).or_insert(0.0) += PPR_OUTLINK_WEIGHT;
+                raw_edges.push((dst_slot, PPR_OUTLINK_WEIGHT));
             }
         }
 
         if let Some(backlinks) = self.backlinks_by_path.get(rel_path) {
             for link in backlinks {
-                if link.src_path == rel_path {
+                let src_slot = link.src_note_slot as usize;
+                if src_slot == slot {
                     continue;
                 }
-                let Some(&FileRef::Note(src_idx)) = self.path_to_ref.get(&link.src_path) else {
+                let Some(src_note) = self.notes.get(src_slot).and_then(Option::as_ref) else {
                     continue;
                 };
-                let src_note = self.note_at(src_idx);
-                if self.is_note_ignored(src_note)
-                    || !Self::matches_scope(src_note, scope, None, None)
-                    || !matches_extra(src_note)
-                {
+                debug_assert!(!self.is_note_ignored(src_note));
+                if !Self::matches_scope(src_note, scope, None, None) || !matches_extra(src_note) {
                     continue;
                 }
-                *weights.entry(src_note.rel_path.as_str()).or_insert(0.0) += PPR_BACKLINK_WEIGHT;
+                raw_edges.push((src_slot, PPR_BACKLINK_WEIGHT));
             }
         }
 
-        let total_w: f64 = weights.values().sum();
+        if raw_edges.is_empty() {
+            return Vec::new();
+        }
+        // Coalesce parallel edges to the same neighbor slot without HashMap allocation.
+        raw_edges.sort_unstable_by_key(|&(s, _)| s);
+        let mut coalesced: Vec<(usize, f64)> = Vec::with_capacity(raw_edges.len());
+        let mut total_w = 0.0_f64;
+        for (s, w) in raw_edges {
+            total_w += w;
+            if let Some(last) = coalesced.last_mut()
+                && last.0 == s
+            {
+                last.1 += w;
+            } else {
+                coalesced.push((s, w));
+            }
+        }
         if total_w <= 0.0 {
             return Vec::new();
         }
-        let mut normalized: Vec<(&'a str, f64)> = weights.into_iter().map(|(p, w)| (p, w / total_w)).collect();
-        normalized.sort_by(|a, b| a.0.cmp(b.0));
-        normalized
+        for (_, w) in &mut coalesced {
+            *w /= total_w;
+        }
+        coalesced.sort_by(|a, b| self.note_at(a.0).rel_path.cmp(&self.note_at(b.0).rel_path));
+        coalesced
     }
 
-    /// Counts distinct in-filter notes that link into `rel_path` (excluding self-links, ignored
+    /// Counts distinct in-filter notes that link into `slot` (excluding self-links, ignored
     /// notes, out-of-scope notes, and notes excluded by `matches_filter` such as future `as_of` notes).
-    fn filtered_inbound_degree<'a, F>(
-        &'a self,
+    fn filtered_inbound_degree_slot<F>(
+        &self,
+        slot: usize,
         rel_path: &str,
         scope: &TunnelScope,
         matches_filter: &F,
-        seen_sources: &mut HashSet<&'a str>,
+        seen_marks: &mut [u32],
+        mark_gen: u32,
     ) -> usize
     where
         F: Fn(&IndexedNote) -> bool,
@@ -5663,35 +5847,34 @@ impl LocalVaultIndex {
         let Some(backlinks) = self.backlinks_by_path.get(rel_path) else {
             return 0;
         };
-        seen_sources.clear();
+        let mut count = 0usize;
         for link in backlinks {
-            if link.src_path == rel_path {
+            let src_slot = link.src_note_slot as usize;
+            if src_slot == slot || seen_marks.get(src_slot).copied() == Some(mark_gen) {
                 continue;
             }
-            let Some(&FileRef::Note(src_idx)) = self.path_to_ref.get(&link.src_path) else {
+            let Some(src_note) = self.notes.get(src_slot).and_then(Option::as_ref) else {
                 continue;
             };
-            let src_note = self.note_at(src_idx);
-            if self.is_note_ignored(src_note)
-                || !Self::matches_scope(src_note, scope, None, None)
-                || !matches_filter(src_note)
-            {
+            debug_assert!(!self.is_note_ignored(src_note));
+            if !Self::matches_scope(src_note, scope, None, None) || !matches_filter(src_note) {
                 continue;
             }
-            seen_sources.insert(src_note.rel_path.as_str());
+            seen_marks[src_slot] = mark_gen;
+            count += 1;
         }
-        seen_sources.len()
+        count
     }
 
     /// Runs the shared damped Personalized PageRank random walk over the filtered link graph.
     /// Every traversed node and edge strictly satisfies `scope` and `matches_extra` (including
     /// PIT `as_of` / `strict_as_of` and frontmatter predicates).
-    fn run_wikilink_ppr_walk<'a, F>(
-        &'a self,
-        seed_notes: &[(&'a IndexedNote, f64)],
+    fn run_wikilink_ppr_walk<F>(
+        &self,
+        seed_notes: &[(&IndexedNote, f64)],
         scope: &TunnelScope,
         matches_extra: &F,
-    ) -> Option<PprWalkResult<'a>>
+    ) -> Option<PprWalkResult>
     where
         F: Fn(&IndexedNote) -> bool,
     {
@@ -5704,152 +5887,206 @@ impl LocalVaultIndex {
             return None;
         }
 
-        let mut seed_dist: HashMap<&'a str, f64> = HashMap::with_capacity(seed_notes.len());
+        let num_slots = self.notes.len();
+        let mut seed_dist: Vec<(usize, f64)> = Vec::with_capacity(seed_notes.len());
         for &(note, score) in seed_notes {
             let w = score.max(0.0) / seed_sum;
-            if w > 0.0 {
-                *seed_dist.entry(note.rel_path.as_str()).or_insert(0.0) += w;
+            if w <= 0.0 {
+                continue;
+            }
+            let Some(&FileRef::Note(slot)) = self.path_to_ref.get(&note.rel_path) else {
+                continue;
+            };
+            if let Some(existing) = seed_dist.iter_mut().find(|(s, _)| *s == slot) {
+                existing.1 += w;
+            } else {
+                seed_dist.push((slot, w));
             }
         }
         if seed_dist.is_empty() {
             return None;
         }
 
-        let mut ranks: HashMap<&'a str, f64> = seed_dist.clone();
-        let mut neighbors_cache: HashMap<&'a str, Vec<(&'a str, f64)>> = HashMap::new();
-        let mut best_via: HashMap<&'a str, (&'a str, f64)> = HashMap::new();
+        let mut ranks: Vec<f64> = vec![0.0; num_slots];
+        let mut touched: Vec<usize> = Vec::with_capacity(PPR_MAX_FRONTIER);
+        for &(slot, w) in &seed_dist {
+            ranks[slot] = w;
+            touched.push(slot);
+        }
+
+        let mut next_ranks: Vec<f64> = vec![0.0; num_slots];
+        let mut next_touched: Vec<usize> = Vec::with_capacity(PPR_MAX_FRONTIER * 2);
+        let mut neighbors_cache: Vec<Option<Vec<(usize, f64)>>> = vec![None; num_slots];
+        let mut best_via: Vec<Option<(usize, f64)>> = vec![None; num_slots];
 
         for iter in 0..PPR_ITERATIONS {
-            let mut next_ranks: HashMap<&'a str, f64> = HashMap::with_capacity(ranks.len() * 2);
-            for (&seed_path, &seed_w) in &seed_dist {
-                *next_ranks.entry(seed_path).or_insert(0.0) += (1.0 - PPR_DAMPING) * seed_w;
+            for &(seed_slot, seed_w) in &seed_dist {
+                if next_ranks[seed_slot] == 0.0 {
+                    next_touched.push(seed_slot);
+                }
+                next_ranks[seed_slot] += (1.0 - PPR_DAMPING) * seed_w;
             }
 
             let is_final_iter = iter + 1 == PPR_ITERATIONS;
-            let mut active: Vec<(&'a str, f64)> = ranks
-                .into_iter()
-                .filter(|&(_, mass)| mass >= PPR_MIN_ACTIVE_MASS)
-                .collect();
+            let mut active: Vec<(usize, f64)> = Vec::with_capacity(touched.len());
+            for slot in touched.drain(..) {
+                let mass = ranks[slot];
+                ranks[slot] = 0.0;
+                if mass >= PPR_MIN_ACTIVE_MASS {
+                    active.push((slot, mass));
+                }
+            }
             if active.len() > PPR_MAX_FRONTIER || is_final_iter {
                 active.sort_by(|a, b| {
                     b.1.partial_cmp(&a.1)
                         .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.0.cmp(b.0))
+                        .then_with(|| self.note_at(a.0).rel_path.cmp(&self.note_at(b.0).rel_path))
                 });
                 if active.len() > PPR_MAX_FRONTIER {
                     active.truncate(PPR_MAX_FRONTIER);
                 }
             }
 
-            for (u_path, mass) in active {
-                let neighbors = neighbors_cache
-                    .entry(u_path)
-                    .or_insert_with(|| self.ppr_neighbors(u_path, scope, matches_extra));
+            for (u_slot, mass) in active {
+                let neighbors = neighbors_cache[u_slot]
+                    .get_or_insert_with(|| self.ppr_neighbors_slots(u_slot, scope, matches_extra));
                 if neighbors.is_empty() {
                     continue;
                 }
-                for &(v_path, prob) in neighbors.iter() {
+                let u_path = if is_final_iter {
+                    Some(self.note_at(u_slot).rel_path.as_str())
+                } else {
+                    None
+                };
+                for &(v_slot, prob) in neighbors.iter() {
                     let delta = PPR_DAMPING * mass * prob;
-                    *next_ranks.entry(v_path).or_insert(0.0) += delta;
-                    if is_final_iter && u_path != v_path {
-                        best_via
-                            .entry(v_path)
-                            .and_modify(|cur| {
-                                if delta > cur.1 + 1e-12 || ((delta - cur.1).abs() <= 1e-12 && u_path < cur.0) {
-                                    *cur = (u_path, delta);
+                    if next_ranks[v_slot] == 0.0 && delta > 0.0 {
+                        next_touched.push(v_slot);
+                    }
+                    next_ranks[v_slot] += delta;
+                    if let Some(u_p) = u_path
+                        && u_slot != v_slot
+                    {
+                        match best_via[v_slot] {
+                            Some((cur_slot, cur_delta)) => {
+                                if delta > cur_delta + 1e-12
+                                    || ((delta - cur_delta).abs() <= 1e-12
+                                        && u_p < self.note_at(cur_slot).rel_path.as_str())
+                                {
+                                    best_via[v_slot] = Some((u_slot, delta));
                                 }
-                            })
-                            .or_insert((u_path, delta));
+                            }
+                            None => {
+                                best_via[v_slot] = Some((u_slot, delta));
+                            }
+                        }
                     }
                 }
             }
 
-            ranks = next_ranks;
+            std::mem::swap(&mut ranks, &mut next_ranks);
+            std::mem::swap(&mut touched, &mut next_touched);
         }
 
-        Some(PprWalkResult { ranks, best_via })
+        let final_ranks: Vec<(usize, f64)> = touched.into_iter().map(|slot| (slot, ranks[slot])).collect();
+        Some(PprWalkResult {
+            ranks: final_ranks,
+            best_via,
+        })
     }
 
-    /// Returns the graph-propagated PPR mass arriving at each note from strictly *other*
+    /// Returns the graph-propagated PPR mass arriving at each note slot from strictly *other*
     /// query-matching seeds (`s != v`), tracking per-seed channels across a single walk so
     /// neither direct teleportation nor 2-hop/multi-hop self-bounce (`A -> X -> A`) can inflate
     /// a seed note's own link-authority score.
-    fn compute_primary_ppr_graph_mass<'a, F>(
-        &'a self,
-        seed_notes: &[(&'a IndexedNote, f64)],
+    fn compute_primary_ppr_graph_mass<F>(
+        &self,
+        seed_notes: &[(usize, f64)],
         scope: &TunnelScope,
         matches_filter: &F,
-    ) -> HashMap<&'a str, f64>
+    ) -> Vec<f64>
     where
         F: Fn(&IndexedNote) -> bool,
     {
-        if seed_notes.is_empty() || self.total_links == 0 {
-            return HashMap::new();
+        let num_slots = self.notes.len();
+        if seed_notes.is_empty() || self.total_links == 0 || num_slots == 0 {
+            return Vec::new();
         }
-        let mut seed_paths: Vec<&'a str> = Vec::with_capacity(seed_notes.len().min(PPR_MAX_SEEDS));
+        let mut seed_slots: Vec<usize> = Vec::with_capacity(seed_notes.len().min(PPR_MAX_SEEDS));
         let mut seed_weights: Vec<f64> = Vec::with_capacity(seed_notes.len().min(PPR_MAX_SEEDS));
-        for &(note, score) in seed_notes.iter().take(PPR_MAX_SEEDS) {
+        for &(slot, score) in seed_notes.iter().take(PPR_MAX_SEEDS) {
             let s = score.max(0.0);
             if s <= 0.0 {
                 continue;
             }
-            let path = note.rel_path.as_str();
-            if let Some(idx) = seed_paths.iter().position(|&p| p == path) {
+            if let Some(idx) = seed_slots.iter().position(|&p| p == slot) {
                 seed_weights[idx] += s;
             } else {
-                seed_paths.push(path);
+                seed_slots.push(slot);
                 seed_weights.push(s);
             }
         }
         let seed_sum: f64 = seed_weights.iter().sum();
-        if seed_paths.is_empty() || seed_sum <= 0.0 {
-            return HashMap::new();
+        if seed_slots.is_empty() || seed_sum <= 0.0 {
+            return Vec::new();
         }
-        let num_seeds = seed_paths.len();
+        let num_seeds = seed_slots.len();
         for w in &mut seed_weights {
             *w /= seed_sum;
         }
 
-        let mut ranks: HashMap<&'a str, [f64; PPR_MAX_SEEDS]> = HashMap::with_capacity(num_seeds);
-        for (idx, (&path, &w)) in seed_paths.iter().zip(&seed_weights).enumerate() {
-            let mut vec = [0.0_f64; PPR_MAX_SEEDS];
-            vec[idx] = w;
-            ranks.insert(path, vec);
+        let mut ranks: Vec<[f64; PPR_MAX_SEEDS]> = vec![[0.0; PPR_MAX_SEEDS]; num_slots];
+        let mut touched: Vec<usize> = Vec::with_capacity(PPR_MAX_FRONTIER);
+        for (idx, (&slot, &w)) in seed_slots.iter().zip(&seed_weights).enumerate() {
+            ranks[slot][idx] = w;
+            touched.push(slot);
         }
 
-        let mut neighbors_cache: HashMap<&'a str, Vec<(&'a str, f64)>> = HashMap::new();
+        let mut next_ranks: Vec<[f64; PPR_MAX_SEEDS]> = vec![[0.0; PPR_MAX_SEEDS]; num_slots];
+        let mut next_touched_marks: Vec<u32> = vec![0; num_slots];
+        let mut next_touched: Vec<usize> = Vec::with_capacity(PPR_MAX_FRONTIER * 2);
+        let mut neighbors_cache: Vec<Option<Vec<(usize, f64)>>> = vec![None; num_slots];
 
-        for _ in 0..PPR_ITERATIONS {
-            let mut next_ranks: HashMap<&'a str, [f64; PPR_MAX_SEEDS]> = HashMap::with_capacity(ranks.len() * 2);
-            for (idx, (&path, &w)) in seed_paths.iter().zip(&seed_weights).enumerate() {
-                next_ranks.entry(path).or_insert([0.0; PPR_MAX_SEEDS])[idx] += (1.0 - PPR_DAMPING) * w;
+        for iter in 0..PPR_ITERATIONS {
+            let gen_mark = (iter + 1) as u32;
+            for (idx, (&slot, &w)) in seed_slots.iter().zip(&seed_weights).enumerate() {
+                if next_touched_marks[slot] != gen_mark {
+                    next_touched_marks[slot] = gen_mark;
+                    next_touched.push(slot);
+                }
+                next_ranks[slot][idx] += (1.0 - PPR_DAMPING) * w;
             }
 
-            let mut active: Vec<(&'a str, f64, [f64; PPR_MAX_SEEDS])> = ranks
-                .into_iter()
-                .filter_map(|(path, channels)| {
-                    let total: f64 = channels[..num_seeds].iter().sum();
-                    (total >= PPR_MIN_ACTIVE_MASS).then_some((path, total, channels))
-                })
-                .collect();
+            let mut active: Vec<(usize, f64, [f64; PPR_MAX_SEEDS])> = Vec::with_capacity(touched.len());
+            for slot in touched.drain(..) {
+                let channels = ranks[slot];
+                ranks[slot] = [0.0; PPR_MAX_SEEDS];
+                let total: f64 = channels[..num_seeds].iter().sum();
+                if total >= PPR_MIN_ACTIVE_MASS {
+                    active.push((slot, total, channels));
+                }
+            }
             if active.len() > PPR_MAX_FRONTIER {
                 active.sort_by(|a, b| {
                     b.1.partial_cmp(&a.1)
                         .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.0.cmp(b.0))
+                        .then_with(|| self.note_at(a.0).rel_path.cmp(&self.note_at(b.0).rel_path))
                 });
                 active.truncate(PPR_MAX_FRONTIER);
             }
 
-            for (u_path, _total, channels) in active {
-                let neighbors = neighbors_cache
-                    .entry(u_path)
-                    .or_insert_with(|| self.ppr_neighbors(u_path, scope, matches_filter));
+            for (u_slot, _total, channels) in active {
+                let neighbors = neighbors_cache[u_slot]
+                    .get_or_insert_with(|| self.ppr_neighbors_slots(u_slot, scope, matches_filter));
                 if neighbors.is_empty() {
                     continue;
                 }
-                for &(v_path, prob) in neighbors.iter() {
-                    let dst = next_ranks.entry(v_path).or_insert([0.0; PPR_MAX_SEEDS]);
+                for &(v_slot, prob) in neighbors.iter() {
+                    if next_touched_marks[v_slot] != gen_mark {
+                        next_touched_marks[v_slot] = gen_mark;
+                        next_touched.push(v_slot);
+                    }
+                    let dst = &mut next_ranks[v_slot];
                     let factor = PPR_DAMPING * prob;
                     for (dst_c, &src_c) in dst[..num_seeds].iter_mut().zip(&channels[..num_seeds]) {
                         *dst_c += factor * src_c;
@@ -5857,20 +6094,21 @@ impl LocalVaultIndex {
                 }
             }
 
-            ranks = next_ranks;
+            std::mem::swap(&mut ranks, &mut next_ranks);
+            std::mem::swap(&mut touched, &mut next_touched);
         }
 
-        let mut graph_mass: HashMap<&'a str, f64> = HashMap::with_capacity(ranks.len());
-        for (path, channels) in ranks {
-            let self_seed_idx = seed_paths.iter().position(|&p| p == path);
-            let external: f64 = channels[..num_seeds]
+        let mut graph_mass: Vec<f64> = vec![0.0; num_slots];
+        for slot in touched {
+            let self_seed_idx = seed_slots.iter().position(|&s| s == slot);
+            let external: f64 = ranks[slot][..num_seeds]
                 .iter()
                 .enumerate()
                 .filter(|&(idx, _)| self_seed_idx != Some(idx))
                 .map(|(_, &m)| m)
                 .sum();
             if external >= PPR_MIN_RESULT_SCORE {
-                graph_mass.insert(path, external);
+                graph_mass[slot] = external;
             }
         }
         graph_mass
@@ -5898,18 +6136,18 @@ impl LocalVaultIndex {
         };
 
         let mut scored: Vec<(f64, &'a IndexedNote, Option<&'a str>)> = Vec::new();
-        for (path, raw_ppr) in walk.ranks {
-            if exclude_paths.contains(path) || raw_ppr < PPR_MIN_RESULT_SCORE {
+        for (slot, raw_ppr) in walk.ranks {
+            if raw_ppr < PPR_MIN_RESULT_SCORE {
                 continue;
             }
-            let Some(&FileRef::Note(slot)) = self.path_to_ref.get(path) else {
+            let Some(note) = self.notes.get(slot).and_then(Option::as_ref) else {
                 continue;
             };
-            let note = self.note_at(slot);
-            if self.is_note_ignored(note)
-                || !Self::matches_scope(note, scope, arg_prefix, arg_tag)
-                || !matches_extra(note)
-            {
+            if exclude_paths.contains(note.rel_path.as_str()) {
+                continue;
+            }
+            debug_assert!(!self.is_note_ignored(note));
+            if !Self::matches_scope(note, scope, arg_prefix, arg_tag) || !matches_extra(note) {
                 continue;
             }
             let adjusted = if asks_for_historical {
@@ -5920,7 +6158,7 @@ impl LocalVaultIndex {
             if adjusted < PPR_MIN_RESULT_SCORE {
                 continue;
             }
-            let via = walk.best_via.get(path).map(|&(u, _)| u);
+            let via = walk.best_via[slot].map(|(u_slot, _)| self.note_at(u_slot).rel_path.as_str());
             scored.push((adjusted, note, via));
         }
 
@@ -6483,9 +6721,9 @@ enum StemMatch {
     Phrase(f64),
 }
 
-struct PprWalkResult<'a> {
-    ranks: HashMap<&'a str, f64>,
-    best_via: HashMap<&'a str, (&'a str, f64)>,
+struct PprWalkResult {
+    ranks: Vec<(usize, f64)>,
+    best_via: Vec<Option<(usize, f64)>>,
 }
 
 struct ScoredRankedNote<'a> {
@@ -8047,17 +8285,180 @@ fn is_phrase_or_literal_query(literal_needle: &str, weighted_tokens: &[(String, 
         .any(|b| matches!(b, b'-' | b'_' | b'=' | b':' | b'/' | b'.'))
 }
 
-fn line_matches_literal(trimmed: &str, literal_needle: &str, scratch: &mut String) -> bool {
-    if literal_needle.is_ascii() && trimmed.is_ascii() {
-        if trimmed.len() < literal_needle.len() {
+struct QueryStemMatcher<'a> {
+    literal_needle: &'a str,
+    spaced_query: &'a str,
+    hyphen_underscore_tokens_spaced: Vec<String>,
+}
+
+impl<'a> QueryStemMatcher<'a> {
+    fn new(literal_needle: &'a str, spaced_query: &'a str) -> Self {
+        let hyphen_underscore_tokens_spaced: Vec<String> = literal_needle
+            .split_whitespace()
+            .filter_map(|tok| {
+                let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+                trimmed.contains(['-', '_']).then(|| normalize_stem_separators(trimmed))
+            })
+            .collect();
+        Self {
+            literal_needle,
+            spaced_query,
+            hyphen_underscore_tokens_spaced,
+        }
+    }
+}
+
+struct LiteralNeedleMatcher<'a> {
+    needle: &'a str,
+    is_ascii: bool,
+    ascii_anchor: Option<&'a str>,
+}
+
+impl<'a> LiteralNeedleMatcher<'a> {
+    fn new(needle: &'a str) -> Self {
+        let is_ascii = needle.is_ascii();
+        let bytes = needle.as_bytes();
+        let mut best_start = 0usize;
+        let mut best_len = 0usize;
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if bytes[idx].is_ascii_alphanumeric() {
+                let start = idx;
+                while idx < bytes.len() && bytes[idx].is_ascii_alphanumeric() {
+                    idx += 1;
+                }
+                let len = idx - start;
+                if len > best_len {
+                    best_start = start;
+                    best_len = len;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        let ascii_anchor = (best_len >= 2).then(|| &needle[best_start..best_start + best_len]);
+        Self {
+            needle,
+            is_ascii,
+            ascii_anchor,
+        }
+    }
+}
+
+#[inline]
+fn apply_exact_literal_score(
+    base_score: f64,
+    exact_literal: ExactLiteralMatch,
+    def_add: f64,
+    plain_add: f64,
+    fence_add: f64,
+) -> f64 {
+    match exact_literal {
+        ExactLiteralMatch::Definition => base_score * 1.65 + def_add,
+        ExactLiteralMatch::Plain => base_score * 1.5 + plain_add,
+        ExactLiteralMatch::CodeFence => base_score * 1.25 + fence_add,
+        ExactLiteralMatch::None => base_score,
+    }
+}
+
+#[inline]
+fn upsert_top_k_floor(top_k: &mut Vec<(f64, usize)>, cap: usize, cand_idx: usize, score: f64) {
+    if cap == 0 {
+        return;
+    }
+    if let Some(existing) = top_k.iter_mut().find(|(_, idx)| *idx == cand_idx) {
+        if score > existing.0 {
+            existing.0 = score;
+        }
+        return;
+    }
+    if top_k.len() < cap {
+        top_k.push((score, cand_idx));
+        return;
+    }
+    let mut min_pos = 0usize;
+    let mut min_score = top_k[0].0;
+    for (i, &(s, _)) in top_k.iter().enumerate().skip(1) {
+        if s < min_score {
+            min_score = s;
+            min_pos = i;
+        }
+    }
+    if score > min_score {
+        top_k[min_pos] = (score, cand_idx);
+    }
+}
+
+#[inline]
+fn top_k_min_score(top_k: &[(f64, usize)], cap: usize) -> f64 {
+    if cap == 0 || top_k.len() < cap {
+        return 0.0;
+    }
+    top_k.iter().map(|&(s, _)| s).fold(f64::INFINITY, f64::min)
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower_ascii: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let ned = needle_lower_ascii.as_bytes();
+    if ned.is_empty() {
+        return true;
+    }
+    if hay.len() < ned.len() {
+        return false;
+    }
+    let first = ned[0];
+    let last_start = hay.len() - ned.len();
+    for i in 0..=last_start {
+        if hay[i].eq_ignore_ascii_case(&first) && hay[i + 1..i + ned.len()].eq_ignore_ascii_case(&ned[1..]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `s` contains any non-ASCII character that [`normalize_t2s`] can map into an
+/// ASCII alphanumeric character (`\u{0130}` dotted `İ`, `\u{212A}` Kelvin `K`, or fullwidth
+/// ASCII digits/letters `\u{FF10}..=\u{FF19}`, `\u{FF21}..=\u{FF3A}`, `\u{FF41}..=\u{FF5A}`).
+#[inline]
+fn has_ascii_folding_non_ascii(s: &str) -> bool {
+    if s.is_ascii() {
+        return false;
+    }
+    s.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{0130}' | '\u{212A}' | '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}'
+        )
+    })
+}
+
+fn line_matches_literal_fast(
+    trimmed: &str,
+    matcher: &LiteralNeedleMatcher<'_>,
+    may_have_ascii_folding_non_ascii: bool,
+    scratch: &mut String,
+    t2s_scratch: &mut String,
+) -> bool {
+    if !matcher.is_ascii && trimmed.is_ascii() {
+        return false;
+    }
+    if let Some(anchor) = matcher.ascii_anchor
+        && !contains_ascii_ci(trimmed, anchor)
+        && (!may_have_ascii_folding_non_ascii || !has_ascii_folding_non_ascii(trimmed))
+    {
+        return false;
+    }
+    if matcher.is_ascii && trimmed.is_ascii() {
+        if trimmed.len() < matcher.needle.len() {
             return false;
         }
         collapse_ascii_ws_lowercase_into(trimmed, scratch);
-        contains_literal_with_boundaries(scratch, literal_needle)
+        contains_literal_with_boundaries(scratch, matcher.needle)
     } else {
-        let norm = normalize_t2s(trimmed);
-        collapse_ascii_whitespace_into(&norm, scratch);
-        contains_literal_with_boundaries(scratch, literal_needle)
+        normalize_t2s_into(trimmed, t2s_scratch);
+        collapse_ascii_whitespace_into(t2s_scratch, scratch);
+        contains_literal_with_boundaries(scratch, matcher.needle)
     }
 }
 
@@ -8161,11 +8562,11 @@ fn contains_compound_literal_with_boundaries(haystack: &str, needle: &str) -> bo
 /// `"Red-Team Referee blind audit checklist and closed routes governance"`).
 fn evaluate_filename_stem_match(
     note: &IndexedNote,
-    literal_needle: &str,
-    spaced_query: &str,
+    matcher: &QueryStemMatcher<'_>,
     bm25: &Bm25Index,
     total_query_idf: f64,
 ) -> StemMatch {
+    let literal_needle = matcher.literal_needle;
     if literal_needle.is_empty() {
         return StemMatch::None;
     }
@@ -8174,10 +8575,11 @@ fn evaluate_filename_stem_match(
         return StemMatch::None;
     }
     let spaced_stem = note.stem_spaced.as_str();
-    if raw_stem == literal_needle || (!spaced_stem.is_empty() && spaced_stem == spaced_query) {
+    if raw_stem == literal_needle || (!spaced_stem.is_empty() && spaced_stem == matcher.spaced_query) {
         return StemMatch::Exact;
     }
-    if is_compound_identifier(raw_stem)
+    if literal_needle.len() >= raw_stem.len()
+        && is_compound_identifier(raw_stem)
         && raw_stem.chars().count() >= 4
         && raw_stem.chars().any(|c| c.is_alphabetic() || !c.is_ascii())
         && contains_compound_literal_with_boundaries(literal_needle, raw_stem)
@@ -8187,18 +8589,18 @@ fn evaluate_filename_stem_match(
     if spaced_stem.is_empty() {
         return StemMatch::None;
     }
+    let matches_in_query = contains_compound_literal_with_boundaries(literal_needle, spaced_stem)
+        || matcher
+            .hyphen_underscore_tokens_spaced
+            .iter()
+            .any(|tok| tok.as_str() == spaced_stem);
+    if !matches_in_query {
+        return StemMatch::None;
+    }
     let word_count = spaced_stem.split_whitespace().count();
     let non_ascii_chars = spaced_stem.chars().filter(|c| !c.is_ascii()).count();
     let qualifies = (word_count >= 2 && spaced_stem.chars().count() >= 6) || non_ascii_chars >= 3;
     if !qualifies {
-        return StemMatch::None;
-    }
-    let matches_in_query = contains_compound_literal_with_boundaries(literal_needle, spaced_stem)
-        || literal_needle.split_whitespace().any(|tok| {
-            let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
-            trimmed.contains(['-', '_']) && normalize_stem_separators(trimmed) == spaced_stem
-        });
-    if !matches_in_query {
         return StemMatch::None;
     }
     let stem_tokens = tokenize_bilingual(spaced_stem);
@@ -8210,7 +8612,13 @@ fn evaluate_filename_stem_match(
     StemMatch::Phrase((1.5 * stem_idf).max(0.28 * total_query_idf).clamp(4.0, 12.0))
 }
 
-fn has_concise_bold_literal(text: &str, literal_needle: &str, scratch: &mut String) -> bool {
+fn has_concise_bold_literal(
+    text: &str,
+    matcher: &LiteralNeedleMatcher<'_>,
+    may_have_ascii_folding_non_ascii: bool,
+    scratch: &mut String,
+    t2s_scratch: &mut String,
+) -> bool {
     for delim in ["**", "__"] {
         let check_ident_edges = delim == "__";
         let bytes = text.as_bytes();
@@ -8237,7 +8645,7 @@ fn has_concise_bold_literal(text: &str, literal_needle: &str, scratch: &mut Stri
             if !inner.is_empty()
                 && inner.chars().count() <= MAX_DEFINITION_SPAN_CHARS
                 && inner.split_whitespace().count() <= MAX_DEFINITION_SPAN_WORDS
-                && line_matches_literal(inner, literal_needle, scratch)
+                && line_matches_literal_fast(inner, matcher, may_have_ascii_folding_non_ascii, scratch, t2s_scratch)
             {
                 return true;
             }
@@ -8268,20 +8676,33 @@ fn strip_list_item_prefix(trimmed: &str) -> &str {
     trimmed
 }
 
-/// Returns `true` when `visible` (an already-verified plain-body line matching `literal_needle`)
-/// presents `literal_needle` in a Markdown definition context:
+/// Returns `true` when `visible` (an already-verified plain-body line matching `matcher.needle`)
+/// presents `matcher.needle` in a Markdown definition context:
 /// - a Markdown heading (`# ...` through `###### ...`),
 /// - a concise Markdown table key cell (column 0 or exact/bold key in columns 0..2),
 /// - a concise bold span (`**...**` / `__...__`), or
 /// - a concise definition/list key prefix before `:`, `：`, ` — `, ` – `, or ` - `.
-fn line_is_definition_context(visible: &str, literal_needle: &str, scratch: &mut String) -> bool {
+fn line_is_definition_context(
+    visible: &str,
+    matcher: &LiteralNeedleMatcher<'_>,
+    may_have_ascii_folding_non_ascii: bool,
+    scratch: &mut String,
+    t2s_scratch: &mut String,
+) -> bool {
+    let literal_needle = matcher.needle;
     // 1. Markdown heading (`# ...` .. `###### ...`)
     let hash_count = visible.bytes().take_while(|&b| b == b'#').count();
     if (1..=6).contains(&hash_count) {
         let rest = &visible[hash_count..];
         if rest.is_empty() || rest.starts_with([' ', '\t']) {
             let heading_text = rest.trim().trim_end_matches('#').trim();
-            if line_matches_literal(heading_text, literal_needle, scratch) {
+            if line_matches_literal_fast(
+                heading_text,
+                matcher,
+                may_have_ascii_folding_non_ascii,
+                scratch,
+                t2s_scratch,
+            ) {
                 return true;
             }
         }
@@ -8302,11 +8723,11 @@ fn line_is_definition_context(visible: &str, literal_needle: &str, scratch: &mut
                     continue;
                 }
                 if stripped.chars().count() <= 64 {
-                    if literal_needle.is_ascii() && stripped.is_ascii() {
+                    if matcher.is_ascii && stripped.is_ascii() {
                         collapse_ascii_ws_lowercase_into(stripped, scratch);
                     } else {
-                        let norm = normalize_t2s(stripped);
-                        collapse_ascii_whitespace_into(&norm, scratch);
+                        normalize_t2s_into(stripped, t2s_scratch);
+                        collapse_ascii_whitespace_into(t2s_scratch, scratch);
                     }
                     if scratch == literal_needle {
                         return true;
@@ -8315,11 +8736,17 @@ fn line_is_definition_context(visible: &str, literal_needle: &str, scratch: &mut
                 if col_idx == 0
                     && stripped.chars().count() <= MAX_DEFINITION_SPAN_CHARS
                     && stripped.split_whitespace().count() <= MAX_DEFINITION_SPAN_WORDS
-                    && line_matches_literal(stripped, literal_needle, scratch)
+                    && line_matches_literal_fast(
+                        stripped,
+                        matcher,
+                        may_have_ascii_folding_non_ascii,
+                        scratch,
+                        t2s_scratch,
+                    )
                 {
                     return true;
                 }
-                if has_concise_bold_literal(cell, literal_needle, scratch) {
+                if has_concise_bold_literal(cell, matcher, may_have_ascii_folding_non_ascii, scratch, t2s_scratch) {
                     return true;
                 }
             }
@@ -8332,7 +8759,7 @@ fn line_is_definition_context(visible: &str, literal_needle: &str, scratch: &mut
     }
 
     // 3. Concise bold emphasis span (`**CR-008**`, `__CR-008__`)
-    if has_concise_bold_literal(visible, literal_needle, scratch) {
+    if has_concise_bold_literal(visible, matcher, may_have_ascii_folding_non_ascii, scratch, t2s_scratch) {
         return true;
     }
 
@@ -8367,7 +8794,7 @@ fn line_is_definition_context(visible: &str, literal_needle: &str, scratch: &mut
         if !key.is_empty()
             && key.chars().count() <= MAX_DEFINITION_SPAN_CHARS
             && key.split_whitespace().count() <= MAX_DEFINITION_SPAN_WORDS
-            && line_matches_literal(key, literal_needle, scratch)
+            && line_matches_literal_fast(key, matcher, may_have_ascii_folding_non_ascii, scratch, t2s_scratch)
         {
             return true;
         }
@@ -8376,11 +8803,18 @@ fn line_is_definition_context(visible: &str, literal_needle: &str, scratch: &mut
     false
 }
 
-/// Checks whether `note` contains `literal_needle` verbatim (case/T2S-normalized, ASCII-whitespace-collapsed,
+/// Checks whether `note` contains `matcher.needle` verbatim (case/T2S-normalized, ASCII-whitespace-collapsed,
 /// with ASCII identifier boundary checks) in its title, aliases, or searchable body (excluding YAML frontmatter,
 /// HTML comments — including mid-line comments and commented-out code fences — and non-factual ingest stubs),
 /// distinguishing canonical Markdown definition contexts (`Definition`) from plain prose (`Plain`) and fenced code (`CodeFence`).
-fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &mut String) -> ExactLiteralMatch {
+fn note_exact_literal_match_fast(
+    note: &IndexedNote,
+    matcher: &LiteralNeedleMatcher<'_>,
+    scratch: &mut String,
+    t2s_scratch: &mut String,
+    visible_buf: &mut String,
+) -> ExactLiteralMatch {
+    let literal_needle = matcher.needle;
     if literal_needle.is_empty() {
         return ExactLiteralMatch::None;
     }
@@ -8396,14 +8830,32 @@ fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &
         }
     }
 
+    let body = note.body_for_search();
+    if body.is_empty() {
+        return ExactLiteralMatch::None;
+    }
+    if !matcher.is_ascii && body.is_ascii() {
+        return ExactLiteralMatch::None;
+    }
+    let may_fold_ascii = note.has_ascii_folding_non_ascii;
+    if let Some(anchor) = matcher.ascii_anchor
+        && !may_fold_ascii
+        && !contains_ascii_ci(body, anchor)
+    {
+        return ExactLiteralMatch::None;
+    }
+
+    let check_ingest = note.has_non_factual_ingest_lines;
+    let may_have_comments = body.contains("<!--");
+    let may_have_fences = body.contains("```") || body.contains("~~~");
+
     let mut found_in_plain = false;
     let mut found_in_fence = false;
     let mut in_html_comment = false;
     let mut active_fence: Option<(u8, usize)> = None;
-    let mut visible_buf = String::new();
 
-    for line in note.body_for_search().lines() {
-        if is_non_factual_ingest_line(line) {
+    for line in body.lines() {
+        if check_ingest && is_non_factual_ingest_line(line) {
             continue;
         }
         let trimmed = line.trim();
@@ -8419,7 +8871,7 @@ fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &
             if !found_in_plain
                 && !found_in_fence
                 && !trimmed.is_empty()
-                && line_matches_literal(trimmed, literal_needle, scratch)
+                && line_matches_literal_fast(trimmed, matcher, may_fold_ascii, scratch, t2s_scratch)
             {
                 found_in_fence = true;
             }
@@ -8428,8 +8880,8 @@ fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &
 
         // Outside code fences, resolve HTML comments BEFORE checking for opening code fences so
         // commented-out fences (e.g. `<!--\n```python\n...\n-->`) never enter or stick fence state.
-        let visible = if in_html_comment || trimmed.contains("<!--") {
-            strip_html_comments_into(trimmed, &mut in_html_comment, &mut visible_buf);
+        let visible = if may_have_comments && (in_html_comment || trimmed.contains("<!--")) {
+            strip_html_comments_into(trimmed, &mut in_html_comment, visible_buf);
             visible_buf.trim()
         } else {
             trimmed
@@ -8438,12 +8890,12 @@ fn note_exact_literal_match(note: &IndexedNote, literal_needle: &str, scratch: &
         if visible.is_empty() {
             continue;
         }
-        if let Some((c, len, _)) = parse_fence_run(visible) {
+        if may_have_fences && let Some((c, len, _)) = parse_fence_run(visible) {
             active_fence = Some((c, len));
             continue;
         }
-        if line_matches_literal(visible, literal_needle, scratch) {
-            if line_is_definition_context(visible, literal_needle, scratch) {
+        if line_matches_literal_fast(visible, matcher, may_fold_ascii, scratch, t2s_scratch) {
+            if line_is_definition_context(visible, matcher, may_fold_ascii, scratch, t2s_scratch) {
                 return ExactLiteralMatch::Definition;
             }
             found_in_plain = true;
@@ -13031,6 +13483,10 @@ Actual visible finding on line 5.
     #[test]
     fn line_is_definition_context_distinguishes_definitions_from_passing_mentions() {
         let mut scratch = String::new();
+        let mut t2s_scratch = String::new();
+        let cr_008_matcher = LiteralNeedleMatcher::new("cr-008");
+        let cr_colon_matcher = LiteralNeedleMatcher::new("cr:008");
+        let err_timeout_matcher = LiteralNeedleMatcher::new("err:timeout");
         for def_line in [
             "## CR-008 Leverage Cap",
             "| **CR-008** | FX carry | Closed |",
@@ -13045,7 +13501,7 @@ Actual visible finding on line 5.
             "See foo__bar and __CR-008__ for the canonical rule.",
         ] {
             assert!(
-                line_is_definition_context(def_line, "cr-008", &mut scratch),
+                line_is_definition_context(def_line, &cr_008_matcher, true, &mut scratch, &mut t2s_scratch),
                 "expected definition context for: {def_line}"
             );
         }
@@ -13053,13 +13509,17 @@ Actual visible finding on line 5.
         // Colon-containing identifiers must not split prematurely on internal `:` without whitespace.
         assert!(line_is_definition_context(
             "- CR:008 — Closed leverage route",
-            "cr:008",
-            &mut scratch
+            &cr_colon_matcher,
+            true,
+            &mut scratch,
+            &mut t2s_scratch,
         ));
         assert!(line_is_definition_context(
             "- err:timeout: Connection timed out",
-            "err:timeout",
-            &mut scratch
+            &err_timeout_matcher,
+            true,
+            &mut scratch,
+            &mut t2s_scratch,
         ));
 
         for non_def_line in [
@@ -13073,9 +13533,27 @@ Actual visible finding on line 5.
             "**This entire long bolded sentence casually mentions CR-008 among many other unrelated words**",
         ] {
             assert!(
-                !line_is_definition_context(non_def_line, "cr-008", &mut scratch),
+                !line_is_definition_context(non_def_line, &cr_008_matcher, true, &mut scratch, &mut t2s_scratch),
                 "expected non-definition context for: {non_def_line}"
             );
+        }
+    }
+
+    #[test]
+    fn ascii_folding_prefilter_guard_is_exhaustive_across_unicode_scalar_values() {
+        let mut buf = String::new();
+        for ch in '\u{0080}'..=char::MAX {
+            buf.clear();
+            buf.push(ch);
+            let normalized = normalize_t2s(&buf);
+            let folds_to_ascii_alnum = normalized.chars().any(|c| c.is_ascii_alphanumeric());
+            if folds_to_ascii_alnum {
+                assert!(
+                    has_ascii_folding_non_ascii(&buf),
+                    "Unicode char U+{:04X} ({ch:?}) folds to {normalized:?} but was missed by has_ascii_folding_non_ascii",
+                    ch as u32
+                );
+            }
         }
     }
 
@@ -13177,10 +13655,11 @@ Actual visible finding on line 5.
             Some(FileRef::Note(slot)) => *slot,
             other => panic!("expected seed-a note slot, got {other:?}"),
         };
-        let seed_a = index.note_at(seed_a_slot);
-        let graph_mass = index.compute_primary_ppr_graph_mass(&[(seed_a, 10.0)], &TunnelScope::default(), &|_| true);
-        assert!(
-            !graph_mass.contains_key("research/seed-a.md"),
+        let graph_mass =
+            index.compute_primary_ppr_graph_mass(&[(seed_a_slot, 10.0)], &TunnelScope::default(), &|_| true);
+        assert_eq!(
+            graph_mass.get(seed_a_slot).copied().unwrap_or(0.0),
+            0.0,
             "single seed must never self-bounce PPR mass back onto itself: {graph_mass:?}"
         );
 
