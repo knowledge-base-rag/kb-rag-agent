@@ -36,6 +36,13 @@ pub const MAX_UPDATE_DECOMPRESSED_BYTES: u64 = 200 * 1024 * 1024;
 pub const RPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout for the pre-flight `staged --version` smoke check before swapping.
 pub const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum attempts to execute a freshly staged binary when Linux returns transient `ETXTBSY`
+/// (`ErrorKind::ExecutableFileBusy`) during a concurrent multi-threaded `fork()+exec()`.
+const ETXTBSY_MAX_ATTEMPTS: usize = 5;
+/// Base backoff between transient `ETXTBSY` retries (10ms, 15ms, 20ms, 25ms).
+const ETXTBSY_BASE_BACKOFF: Duration = Duration::from_millis(10);
+/// Linear step added per retry attempt for transient `ETXTBSY` backoff.
+const ETXTBSY_BACKOFF_STEP: Duration = Duration::from_millis(5);
 /// Delay after healthy startup before deleting `.old` so `<15s` crash rollback keeps the backup intact.
 pub const OLD_BINARY_CLEANUP_DELAY: Duration = Duration::from_secs(20);
 
@@ -594,29 +601,78 @@ pub fn gunzip_to_staging(gz_path: &Path, staged_path: &Path, max_decompressed_by
     Ok(total)
 }
 
+fn is_executable_file_busy(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::ExecutableFileBusy {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if err.raw_os_error() == Some(26) {
+        return true;
+    }
+    false
+}
+
+fn etxtbsy_backoff(retry_index: usize) -> Duration {
+    ETXTBSY_BASE_BACKOFF + ETXTBSY_BACKOFF_STEP.saturating_mul(retry_index as u32)
+}
+
+/// Retry spawning a freshly written executable when the OS reports transient `ETXTBSY`
+/// (`io::ErrorKind::ExecutableFileBusy`, Linux `os error 26`) caused by another thread's
+/// concurrent `fork()+exec()` briefly holding a duplicate of the writable fd.
+///
+/// Any non-`ETXTBSY` error is returned immediately on the first attempt without retrying.
+async fn retry_on_etxtbsy<T, F>(mut op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_executable_file_busy(&err) && attempt + 1 < ETXTBSY_MAX_ATTEMPTS => {
+                let delay = etxtbsy_backoff(attempt);
+                debug!(
+                    attempt = attempt + 1,
+                    max_attempts = ETXTBSY_MAX_ATTEMPTS,
+                    delay_ms = delay.as_millis() as u64,
+                    "transient ETXTBSY executing staged binary; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Execute `staged_path --version` with a bounded timeout and verify exit code 0 plus exact
 /// SemVer match against `expected_version`.
 pub async fn preflight_verify_version(staged_path: &Path, expected_version: &str) -> Result<String> {
     let expected = AgentSemVer::parse(expected_version)
         .with_context(|| format!("invalid expected version '{expected_version}'"))?;
 
-    let mut cmd = tokio::process::Command::new(staged_path);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let output = tokio::time::timeout(PREFLIGHT_TIMEOUT, cmd.output())
-        .await
-        .with_context(|| {
-            format!(
-                "pre-flight smoke check timed out after {}s for '{}'",
-                PREFLIGHT_TIMEOUT.as_secs(),
-                staged_path.display()
-            )
-        })?
-        .with_context(|| format!("failed to execute staged binary '{}'", staged_path.display()))?;
+    let output = tokio::time::timeout(PREFLIGHT_TIMEOUT, async {
+        let child = retry_on_etxtbsy(|| {
+            let mut cmd = tokio::process::Command::new(staged_path);
+            cmd.arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            cmd.spawn()
+        })
+        .await?;
+        child.wait_with_output().await
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "pre-flight smoke check timed out after {}s for '{}'",
+            PREFLIGHT_TIMEOUT.as_secs(),
+            staged_path.display()
+        )
+    })?
+    .with_context(|| format!("failed to execute staged binary '{}'", staged_path.display()))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -914,7 +970,23 @@ pub fn restart_after_update(target_exe: &Path, args: &[OsString]) -> Result<()> 
     {
         use std::os::unix::process::CommandExt;
         info!(exe = %target_exe.display(), "exec-restarting updated kb-rag-agent binary");
-        let err = std::process::Command::new(target_exe).args(args).exec();
+        let mut attempt = 0;
+        let err = loop {
+            let err = std::process::Command::new(target_exe).args(args).exec();
+            if is_executable_file_busy(&err) && attempt + 1 < ETXTBSY_MAX_ATTEMPTS {
+                let delay = etxtbsy_backoff(attempt);
+                debug!(
+                    attempt = attempt + 1,
+                    max_attempts = ETXTBSY_MAX_ATTEMPTS,
+                    delay_ms = delay.as_millis() as u64,
+                    "transient ETXTBSY exec-restarting updated binary; retrying"
+                );
+                std::thread::sleep(delay);
+                attempt += 1;
+                continue;
+            }
+            break err;
+        };
         Err(anyhow::anyhow!(
             "failed to exec updated binary '{}': {err}",
             target_exe.display()
@@ -1471,5 +1543,77 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retry_on_etxtbsy_retries_transient_busy_and_fails_fast_on_other_errors() {
+        // 1. Transient ExecutableFileBusy succeeds once the busy window clears.
+        let mut transient_attempts = 0usize;
+        let ok = retry_on_etxtbsy(|| {
+            transient_attempts += 1;
+            if transient_attempts < 3 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ExecutableFileBusy,
+                    "Text file busy",
+                ))
+            } else {
+                Ok("spawned")
+            }
+        })
+        .await
+        .expect("transient ETXTBSY should succeed after retries");
+        assert_eq!(ok, "spawned");
+        assert_eq!(transient_attempts, 3);
+
+        // 2. Persistent ExecutableFileBusy stops at ETXTBSY_MAX_ATTEMPTS and returns the error.
+        let mut persistent_attempts = 0usize;
+        let err = retry_on_etxtbsy(|| -> std::io::Result<()> {
+            persistent_attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ExecutableFileBusy,
+                "Text file busy",
+            ))
+        })
+        .await
+        .expect_err("persistent ETXTBSY must fail after bounded attempts");
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert_eq!(persistent_attempts, ETXTBSY_MAX_ATTEMPTS);
+
+        // 3. Non-ETXTBSY errors surface immediately on the first attempt without retries.
+        let mut other_attempts = 0usize;
+        let err = retry_on_etxtbsy(|| -> std::io::Result<()> {
+            other_attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied",
+            ))
+        })
+        .await
+        .expect_err("non-ETXTBSY error must fail immediately");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(other_attempts, 1);
+
+        // 4. Backoff schedule stays bounded (10ms, 15ms, 20ms, 25ms).
+        assert_eq!(etxtbsy_backoff(0), Duration::from_millis(10));
+        assert_eq!(etxtbsy_backoff(1), Duration::from_millis(15));
+        assert_eq!(etxtbsy_backoff(2), Duration::from_millis(20));
+        assert_eq!(etxtbsy_backoff(3), Duration::from_millis(25));
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut raw_attempts = 0usize;
+            let val = retry_on_etxtbsy(|| {
+                raw_attempts += 1;
+                if raw_attempts == 1 {
+                    Err(std::io::Error::from_raw_os_error(26))
+                } else {
+                    Ok("recovered")
+                }
+            })
+            .await
+            .expect("Linux raw os error 26 should be retried");
+            assert_eq!(val, "recovered");
+            assert_eq!(raw_attempts, 2);
+        }
     }
 }
