@@ -601,15 +601,14 @@ pub fn gunzip_to_staging(gz_path: &Path, staged_path: &Path, max_decompressed_by
     Ok(total)
 }
 
+#[cfg(target_os = "linux")]
 fn is_executable_file_busy(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::ExecutableFileBusy {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    if err.raw_os_error() == Some(26) {
-        return true;
-    }
-    false
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_executable_file_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy
 }
 
 fn etxtbsy_backoff(retry_index: usize) -> Duration {
