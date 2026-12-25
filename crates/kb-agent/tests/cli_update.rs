@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use kb_agent::config::{AgentConfig, save_config};
+#[cfg(unix)]
 use kb_agent::updater::{old_binary_path, staged_binary_path, temp_gz_path};
 use kb_sync::protocol::AgentPlatform;
 use sha2::{Digest, Sha256};
