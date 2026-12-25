@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.4] - 2026-12-25
+
+### Fixed
+
+- **Standalone unlinked self-updates from public GitHub Releases (`#57`):**
+  - Enabled `kb-rag-agent update` and `kb-rag-agent update --check` on standalone local MCP machines without a linked tunnel token or `config.json`, querying public GitHub Releases (`releases/latest` with fallback to `/releases?per_page=10`) and verifying `SHA256SUMS.txt` before applying updates.
+  - Preserved existing linked-install behavior whenever a persisted `config.json` tunnel token or explicit `--token` is present, and failed closed if `--server` is passed without a token or combined with `--repo`/`--github-api-base`.
+  - Enforced strict HTTPS-only fetches, allowlisted HTTPS redirect hosts, fail-closed `SHA256SUMS.txt` and `--sha256sums` cross-verification, bounded metadata/error/download streams with 429 rate-limit handling, gzip-bomb limits, pre-flight `--version` SemVer checks, downgrade protection, and atomic binary swap with `.old` backup.
+
 ## [0.12.3] - 2026-12-25
 
 ### Performance
@@ -152,7 +161,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Defense-in-depth filesystem security:** Non-overridable hardcoded credential file blocking, `.kb-rag-ignore` support, TOCTOU-resistant canonical symlink containment, per-mount isolation, and confined `_staging/` drafts.
 - **Cross-platform packaging & verified updates:** Zero-sudo background services (`launchd`, `systemd --user`, Windows Task Scheduler), Unix/Windows installers, multi-arch Docker image (`linux/amd64`, `linux/arm64`), and SHA-256 verified self-updater with rollback.
 
-[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.3...HEAD
+[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.4...HEAD
+[0.12.4]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.3...v0.12.4
 [0.12.3]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.0...v0.12.1
