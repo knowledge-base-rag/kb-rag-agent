@@ -32,6 +32,8 @@ pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 pub const DEFAULT_GITHUB_RELEASE_REPO: &str = "knowledge-base-rag/kb-rag-agent";
 /// Maximum GitHub release metadata JSON payload accepted by the updater (2 MiB).
 const MAX_GITHUB_RELEASE_JSON_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum non-2xx GitHub error body snippet buffered for diagnostic messages (2 KiB).
+const MAX_GITHUB_ERROR_BODY_BYTES: usize = 2048;
 /// Timeout for GitHub Releases metadata and `SHA256SUMS.txt` requests.
 const GITHUB_API_META_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connect timeout for GitHub Release `.gz` downloads.
@@ -1030,20 +1032,39 @@ async fn read_bounded_response_bytes(resp: reqwest::Response, max_bytes: u64, la
 
 async fn format_github_api_error(action: &str, resp: reqwest::Response) -> anyhow::Error {
     let status = resp.status();
-    let rate_limited = matches!(status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS)
-        && resp
-            .headers()
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim() == "0");
-    let body = resp.text().await.unwrap_or_default();
-    let snippet = body.trim();
+    let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && (resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "0")
+                || resp.headers().contains_key("retry-after")));
     if rate_limited {
-        anyhow::anyhow!(
+        return anyhow::anyhow!(
             "GitHub API rate limit exceeded during {action} ({status}); retry later or link to a KB-RAG server"
-        )
-    } else if snippet.is_empty() {
+        );
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = MAX_GITHUB_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    let body = String::from_utf8_lossy(&buf);
+    let snippet = body.trim();
+    if snippet.is_empty() {
         anyhow::anyhow!("GitHub {action} failed ({status})")
+    } else if truncated {
+        anyhow::anyhow!("GitHub {action} failed ({status}): {snippet}...")
     } else {
         anyhow::anyhow!("GitHub {action} failed ({status}): {snippet}")
     }
@@ -2667,5 +2688,58 @@ mod tests {
             .expect_err("release without SHA256SUMS.txt must fail closed");
         assert!(missing_sums_err.to_string().contains("missing SHA256SUMS.txt"));
         server2.abort();
+
+        // Case 3: HTTP 429 (even without x-ratelimit-remaining) reports rate-limit guidance, and oversized 500 error bodies are bounded.
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let base_url3 = format!("http://{addr3}");
+        let server3 = tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((mut stream, _)) = listener3.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                if idx == 0 {
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 10\r\nConnection: close\r\n\r\nrate limit";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let huge = "X".repeat(MAX_GITHUB_ERROR_BODY_BYTES * 4);
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        huge.len(),
+                        huge
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client3 =
+            GitHubReleaseClient::new_allowing_loopback_http(&base_url3, DEFAULT_GITHUB_RELEASE_REPO).expect("client3");
+        let rate_err = client3
+            .check_update(platform)
+            .await
+            .expect_err("429 must fail with rate limit error");
+        assert!(
+            rate_err.to_string().contains("rate limit exceeded"),
+            "unexpected 429 error: {rate_err}"
+        );
+
+        let bounded_err = client3
+            .check_update(platform)
+            .await
+            .expect_err("500 must fail with bounded body");
+        let bounded_msg = bounded_err.to_string();
+        assert!(
+            bounded_msg.ends_with("..."),
+            "expected truncated snippet: {bounded_msg}"
+        );
+        assert!(
+            bounded_msg.len() <= MAX_GITHUB_ERROR_BODY_BYTES + 128,
+            "error body must remain bounded, got {} bytes",
+            bounded_msg.len()
+        );
+        server3.abort();
     }
 }

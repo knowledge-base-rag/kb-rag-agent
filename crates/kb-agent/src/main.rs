@@ -2018,139 +2018,123 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 None => None,
             };
 
-            match source {
+            enum ResolvedUpdateTarget {
+                Server {
+                    client: AgentClient,
+                    meta: AgentUpdateCheckResponse,
+                },
+                GitHub {
+                    client: GitHubReleaseClient,
+                    update: kb_agent::updater::GitHubReleaseUpdate,
+                },
+            }
+
+            let target = match source {
                 UpdateSource::Server { server_url, token } => {
                     let client = AgentClient::new(server_url, token)?;
                     let meta = client.check_update(platform).await?;
-
-                    if !meta.available {
-                        println!(
-                            "No verified update release is available on the server for {} (current: v{}).",
-                            platform.as_str(),
-                            AGENT_VERSION
-                        );
-                        return Ok(());
-                    }
-
-                    let latest = meta
-                        .latest_version
-                        .as_deref()
-                        .context("server update metadata missing latest_version")?;
-                    let newer = is_newer_version(AGENT_VERSION, latest);
-
-                    if check {
-                        if let Some(manifest) = sha256sums_manifest.as_deref() {
-                            let _ =
-                                resolve_expected_sha256(&meta, Some(platform.updater_asset_name()), Some(manifest))?;
-                        }
-                        if newer {
-                            println!(
-                                "Update available: v{} -> v{} (asset: {}, sha256: {})",
-                                AGENT_VERSION,
-                                latest,
-                                meta.asset_name.as_deref().unwrap_or("unknown"),
-                                meta.sha256.as_deref().unwrap_or("unknown")
-                            );
-                        } else {
-                            println!("kb-rag-agent v{AGENT_VERSION} is up to date (latest: v{latest}).");
-                        }
-                        return Ok(());
-                    }
-
-                    if !force && !newer {
-                        println!("kb-rag-agent v{AGENT_VERSION} is already up to date (latest: v{latest}).");
-                        return Ok(());
-                    }
-
-                    let current_exe = std::env::current_exe().context("failed to locate current executable path")?;
-                    let staged = prepare_staged_update_with_sha256sums(
-                        &client,
-                        &meta,
-                        AGENT_VERSION,
-                        &current_exe,
-                        force,
-                        Some(platform.updater_asset_name()),
-                        sha256sums_manifest.as_deref(),
-                    )
-                    .await?;
-                    atomic_swap_binary(&staged.target_exe, &staged.staged_path)?;
-                    println!(
-                        "Updated kb-rag-agent from v{} to v{} at {}. Restart any running agent service to apply.",
-                        AGENT_VERSION,
-                        staged.target_version,
-                        staged.target_exe.display()
-                    );
-                    Ok(())
+                    ResolvedUpdateTarget::Server { client, meta }
                 }
                 UpdateSource::GitHubReleases { api_base, repo } => {
-                    let gh_client = if api_base == DEFAULT_GITHUB_API_BASE {
-                        GitHubReleaseClient::new(&api_base, &repo)?
-                    } else {
-                        GitHubReleaseClient::new_allowing_loopback_http(&api_base, &repo)?
-                    };
-                    let update = gh_client.check_update(platform).await?;
-                    let meta = &update.check;
+                    let client = GitHubReleaseClient::new_allowing_loopback_http(&api_base, &repo)?;
+                    let update = client.check_update(platform).await?;
+                    ResolvedUpdateTarget::GitHub { client, update }
+                }
+            };
 
-                    if !meta.available {
-                        println!(
-                            "No verified update release is available on GitHub Releases ({}) for {} (current: v{}).",
-                            gh_client.repo(),
-                            platform.as_str(),
-                            AGENT_VERSION
-                        );
-                        return Ok(());
-                    }
+            let (meta, unavailable_msg, source_label, restart_hint) = match &target {
+                ResolvedUpdateTarget::Server { meta, .. } => (
+                    meta,
+                    format!(
+                        "No verified update release is available on the server for {} (current: v{}).",
+                        platform.as_str(),
+                        AGENT_VERSION
+                    ),
+                    "server update metadata",
+                    "Restart any running agent service to apply.",
+                ),
+                ResolvedUpdateTarget::GitHub { client, update } => (
+                    &update.check,
+                    format!(
+                        "No verified update release is available on GitHub Releases ({}) for {} (current: v{}).",
+                        client.repo(),
+                        platform.as_str(),
+                        AGENT_VERSION
+                    ),
+                    "GitHub release metadata",
+                    "Restart any running MCP client or agent service to apply.",
+                ),
+            };
 
-                    let latest = meta
-                        .latest_version
-                        .as_deref()
-                        .context("GitHub release metadata missing latest_version")?;
-                    let newer = is_newer_version(AGENT_VERSION, latest);
+            if !meta.available {
+                println!("{unavailable_msg}");
+                return Ok(());
+            }
 
-                    if check {
-                        if let Some(manifest) = sha256sums_manifest.as_deref() {
-                            let _ = resolve_expected_sha256(meta, Some(platform.updater_asset_name()), Some(manifest))?;
-                        }
-                        if newer {
-                            println!(
-                                "Update available: v{} -> v{} (asset: {}, sha256: {})",
-                                AGENT_VERSION,
-                                latest,
-                                meta.asset_name.as_deref().unwrap_or("unknown"),
-                                meta.sha256.as_deref().unwrap_or("unknown")
-                            );
-                        } else {
-                            println!("kb-rag-agent v{AGENT_VERSION} is up to date (latest: v{latest}).");
-                        }
-                        return Ok(());
-                    }
+            let latest = meta
+                .latest_version
+                .as_deref()
+                .with_context(|| format!("{source_label} missing latest_version"))?;
+            let newer = is_newer_version(AGENT_VERSION, latest);
 
-                    if !force && !newer {
-                        println!("kb-rag-agent v{AGENT_VERSION} is already up to date (latest: v{latest}).");
-                        return Ok(());
-                    }
+            if check {
+                if let Some(manifest) = sha256sums_manifest.as_deref() {
+                    let _ = resolve_expected_sha256(meta, Some(platform.updater_asset_name()), Some(manifest))?;
+                }
+                if newer {
+                    println!(
+                        "Update available: v{} -> v{} (asset: {}, sha256: {})",
+                        AGENT_VERSION,
+                        latest,
+                        meta.asset_name.as_deref().unwrap_or("unknown"),
+                        meta.sha256.as_deref().unwrap_or("unknown")
+                    );
+                } else {
+                    println!("kb-rag-agent v{AGENT_VERSION} is up to date (latest: v{latest}).");
+                }
+                return Ok(());
+            }
 
-                    let current_exe = std::env::current_exe().context("failed to locate current executable path")?;
-                    let staged = prepare_staged_update_from_github(
-                        &gh_client,
-                        &update,
+            if !force && !newer {
+                println!("kb-rag-agent v{AGENT_VERSION} is already up to date (latest: v{latest}).");
+                return Ok(());
+            }
+
+            let current_exe = std::env::current_exe().context("failed to locate current executable path")?;
+            let staged = match &target {
+                ResolvedUpdateTarget::Server { client, meta } => {
+                    prepare_staged_update_with_sha256sums(
+                        client,
+                        meta,
                         AGENT_VERSION,
                         &current_exe,
                         force,
                         Some(platform.updater_asset_name()),
                         sha256sums_manifest.as_deref(),
                     )
-                    .await?;
-                    atomic_swap_binary(&staged.target_exe, &staged.staged_path)?;
-                    println!(
-                        "Updated kb-rag-agent from v{} to v{} at {}. Restart any running MCP client or agent service to apply.",
-                        AGENT_VERSION,
-                        staged.target_version,
-                        staged.target_exe.display()
-                    );
-                    Ok(())
+                    .await?
                 }
-            }
+                ResolvedUpdateTarget::GitHub { client, update } => {
+                    prepare_staged_update_from_github(
+                        client,
+                        update,
+                        AGENT_VERSION,
+                        &current_exe,
+                        force,
+                        Some(platform.updater_asset_name()),
+                        sha256sums_manifest.as_deref(),
+                    )
+                    .await?
+                }
+            };
+            atomic_swap_binary(&staged.target_exe, &staged.staged_path)?;
+            println!(
+                "Updated kb-rag-agent from v{} to v{} at {}. {restart_hint}",
+                AGENT_VERSION,
+                staged.target_version,
+                staged.target_exe.display()
+            );
+            Ok(())
         }
 
         Commands::InitStaging { vault, force } => {
@@ -4557,6 +4541,22 @@ fn resolve_update_source(
 
     let explicit_server = server.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let explicit_token = token.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let explicit_github_api_base = github_api_base.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let explicit_repo = repo.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let has_explicit_server_args = explicit_server.is_some() || explicit_token.is_some();
+    let has_explicit_github_args = explicit_github_api_base.is_some() || explicit_repo.is_some();
+
+    if has_explicit_server_args && has_explicit_github_args {
+        bail!("cannot combine --server/--token with --repo/--github-api-base");
+    }
+
+    if has_explicit_github_args {
+        return Ok(UpdateSource::GitHubReleases {
+            api_base: explicit_github_api_base.unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_owned()),
+            repo: explicit_repo.unwrap_or_else(|| DEFAULT_GITHUB_RELEASE_REPO.to_owned()),
+        });
+    }
+
     let persisted_token = persisted
         .as_ref()
         .map(|c| c.token.trim().to_owned())
@@ -4584,18 +4584,9 @@ fn resolve_update_source(
         );
     }
 
-    let api_base = github_api_base
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_owned());
-    let repo_val = repo
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_GITHUB_RELEASE_REPO.to_owned());
-
     Ok(UpdateSource::GitHubReleases {
-        api_base,
-        repo: repo_val,
+        api_base: DEFAULT_GITHUB_API_BASE.to_owned(),
+        repo: DEFAULT_GITHUB_RELEASE_REPO.to_owned(),
     })
 }
 
@@ -5811,6 +5802,33 @@ mod tests {
                 token: "kbr_live_saved".to_owned(),
             }
         );
+
+        // 7. Explicit --repo or --github-api-base selects GitHub Releases even when linked config.json exists.
+        assert_eq!(
+            resolve_update_source(
+                &linked_cfg,
+                None,
+                None,
+                Some("https://ghe.example.com/api/v3".to_owned()),
+                Some("my-org/kb-rag-agent".to_owned()),
+            )
+            .expect("explicit github override"),
+            UpdateSource::GitHubReleases {
+                api_base: "https://ghe.example.com/api/v3".to_owned(),
+                repo: "my-org/kb-rag-agent".to_owned(),
+            }
+        );
+
+        // 8. Combining explicit --server/--token with --repo/--github-api-base fails closed.
+        let conflict_err = resolve_update_source(
+            &linked_cfg,
+            Some("https://kb.selfhosted.example".to_owned()),
+            None,
+            None,
+            Some("my-org/kb-rag-agent".to_owned()),
+        )
+        .expect_err("conflicting server and github flags must fail");
+        assert!(conflict_err.to_string().contains("cannot combine"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
