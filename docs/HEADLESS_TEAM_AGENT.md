@@ -12,16 +12,16 @@ When a team shares a KB-RAG vault, running `kb-rag-agent` on a founder's or anal
 
 ## 1. Linux VM / Server Deployment (`systemd`)
 
-Use this path for any Ubuntu, Debian, Rocky, AlmaLinux, or Arch server/VM. Every command and environment variable below is verified against **`kb-rag-agent v0.12.3`**.
+Use this path for any Ubuntu, Debian, Rocky, AlmaLinux, or Arch server/VM. Every command and environment variable below is verified against **`kb-rag-agent v0.12.4`**.
 
-### Step 1: Install and verify the pinned `v0.12.3` binary
+### Step 1: Install and verify the pinned `v0.12.4` binary
 
 Pin a release tag on team servers instead of tracking `latest` blindly:
 
 ```bash
 # Option A: Official zero-quarantine installer (verifies SHA256SUMS.txt automatically)
 curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh \
-  | sudo bash -s -- --version v0.12.3 --install-dir /usr/local/bin --no-setup
+  | sudo bash -s -- --version v0.12.4 --install-dir /usr/local/bin --no-setup
 
 # Verify installed version
 /usr/local/bin/kb-rag-agent --version
@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/mai
 If your security policy requires manual archive + **SLSA v1 build provenance** verification before installation:
 
 ```bash
-TAG="v0.12.3"
+TAG="v0.12.4"
 ARCH="linux-x86_64"   # use linux-aarch64 on ARM64 VMs
 ARCHIVE="kb-rag-agent-${ARCH}.tar.gz"
 BASE="https://github.com/knowledge-base-rag/kb-rag-agent/releases/download/${TAG}"
@@ -143,9 +143,9 @@ sudo -u kb-rag-agent /usr/local/bin/kb-rag-agent status --vault /srv/vault --jso
 In `kb-rag-agent v0.12.2+`, **idle background auto-update is OFF by default** (`--auto-update` is opt-in only). The reference systemd unit additionally passes `--no-auto-update` because `/usr/local/bin` is mounted read-only under `ProtectSystem=strict`. To upgrade on your own maintenance window:
 
 ```bash
-# Replace v0.12.3 with the new release tag, verify checksum/provenance, and restart
+# Replace v0.12.4 with the new release tag, verify checksum/provenance, and restart
 curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh \
-  | sudo bash -s -- --version v0.12.3 --install-dir /usr/local/bin --no-setup
+  | sudo bash -s -- --version v0.12.4 --install-dir /usr/local/bin --no-setup
 sudo systemctl restart kb-rag-agent.service
 ```
 
@@ -153,12 +153,12 @@ sudo systemctl restart kb-rag-agent.service
 
 ## 2. NAS (Synology / TrueNAS / Unraid) & Docker Compose (`:ro`)
 
-Multi-architecture images (`linux/amd64` and `linux/arm64`) are published to GHCR at **`ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.3`**. The container runs as non-root UID/GID `10001` (`kbrag`), sets `KB_RAG_IN_DOCKER=1` (disabling in-place self-update), and includes a built-in `HEALTHCHECK`.
+Multi-architecture images (`linux/amd64` and `linux/arm64`) are published to GHCR at **`ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.4`**. The container runs as non-root UID/GID `10001` (`kbrag`), sets `KB_RAG_IN_DOCKER=1` (disabling in-place self-update), and includes a built-in `HEALTHCHECK`.
 
 ### Step 1: Verify the container image provenance (optional, recommended)
 
 ```bash
-gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.3 \
+gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.4 \
   --repo knowledge-base-rag/kb-rag-agent
 ```
 
@@ -186,7 +186,7 @@ This expands on [`packaging/docker/docker-compose.agent.yml`](../packaging/docke
 ```yaml
 services:
   kb-rag-agent:
-    image: ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.3
+    image: ghcr.io/knowledge-base-rag/kb-rag-agent:v0.12.4
     container_name: kb-rag-agent
     restart: unless-stopped
     # Uncomment if your NAS share requires a specific read-only UID:GID
