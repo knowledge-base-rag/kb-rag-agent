@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -14,12 +15,31 @@ use futures_util::StreamExt;
 use kb_sync::protocol::{AgentPlatform, AgentUpdateCheckResponse};
 use kb_sync::semver::{AgentSemVer, is_newer_version};
 use kb_sync::tunnel::TunnelUpdateStatusResult;
+use reqwest::redirect::Policy;
+use reqwest::{Client, StatusCode, Url};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, oneshot};
 use tracing::{debug, info, warn};
 
-use crate::client::AgentClient;
+use crate::client::{AGENT_VERSION, AgentClient};
+use crate::config::is_loopback_endpoint_url;
+
+/// Default public GitHub REST API base URL for standalone unlinked self-updates.
+pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+/// Default public GitHub repository hosting `kb-rag-agent` releases and `SHA256SUMS.txt`.
+pub const DEFAULT_GITHUB_RELEASE_REPO: &str = "knowledge-base-rag/kb-rag-agent";
+/// Maximum GitHub release metadata JSON payload accepted by the updater (2 MiB).
+const MAX_GITHUB_RELEASE_JSON_BYTES: u64 = 2 * 1024 * 1024;
+/// Timeout for GitHub Releases metadata and `SHA256SUMS.txt` requests.
+const GITHUB_API_META_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connect timeout for GitHub Release `.gz` downloads.
+const GITHUB_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Total timeout for GitHub Release `.gz` downloads.
+const GITHUB_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+/// Maximum validated HTTP redirect hops followed when downloading a GitHub Release asset.
+const GITHUB_MAX_REDIRECTS: usize = 3;
 
 /// Process exit code signalling the Windows `run-agent-hidden.ps1` supervisor to relaunch immediately.
 pub const UPDATE_RESTART_EXIT_CODE: i32 = 42;
@@ -469,6 +489,566 @@ pub fn resolve_expected_sha256(
     Ok(server_sha)
 }
 
+/// Validate a GitHub `owner/repo` slug strictly (rejecting path traversal, extra slashes, or control chars).
+pub fn validate_github_repo(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        bail!("invalid GitHub release repository '{raw}': expected 'owner/repo'");
+    };
+    if repo.contains('/') {
+        bail!("invalid GitHub release repository '{raw}': expected exactly one '/'");
+    }
+    for (label, seg) in [("owner", owner), ("repo", repo)] {
+        if seg.is_empty() || seg.len() > 100 || seg == "." || seg == ".." || seg.contains("..") {
+            bail!("invalid GitHub release repository {label} segment '{seg}'");
+        }
+        if !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            bail!("invalid GitHub release repository {label} segment '{seg}': unsupported characters");
+        }
+    }
+    Ok(format!("{owner}/{repo}"))
+}
+
+fn normalize_url_host(raw: &str) -> String {
+    raw.trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw.trim())
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn is_blocked_release_host_or_ip(host: &str) -> bool {
+    if host.is_empty()
+        || matches!(
+            host,
+            "metadata" | "instance-data" | "metadata.google.internal" | "metadata.goog" | "metadata.azure.internal"
+        )
+        || host.ends_with(".metadata.google.internal")
+        || host.ends_with(".metadata.goog")
+        || host.ends_with(".metadata.azure.internal")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_blocked_release_ip(ip);
+    }
+    false
+}
+
+fn is_blocked_release_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0 || v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() || o[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_blocked_release_ip(IpAddr::V4(mapped_v4));
+            }
+            let s = v6.segments();
+            if s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
+                let mapped = std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+                return is_blocked_release_ip(IpAddr::V4(mapped));
+            }
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+fn is_allowed_github_release_host(host: &str) -> bool {
+    matches!(
+        host,
+        "api.github.com"
+            | "github.com"
+            | "uploads.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "codeload.githubusercontent.com"
+    ) || host
+        .strip_prefix("github-production-release-asset-")
+        .and_then(|s| s.strip_suffix(".s3.amazonaws.com"))
+        .is_some_and(|bucket| !bucket.is_empty() && bucket.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// Validate a GitHub Releases API base URL.
+///
+/// Enforces `https://` strictly for all remote hosts, rejects embedded credentials, queries,
+/// fragments, and cloud metadata / link-local destinations, and only permits `http://` on
+/// loopback when `allow_http_loopback` is explicitly enabled.
+pub fn validate_github_api_base(raw: &str, allow_http_loopback: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("GitHub API base URL cannot be empty");
+    }
+    if trimmed.len() > 512 {
+        bail!("GitHub API base URL exceeds 512 characters");
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        bail!("GitHub API base URL must not contain control or whitespace characters");
+    }
+    let parsed = Url::parse(trimmed).context("GitHub API base URL is not a valid URL")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("GitHub API base URL must not include embedded credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("GitHub API base URL must not include query parameters or fragments");
+    }
+    let host = normalize_url_host(
+        parsed
+            .host_str()
+            .context("GitHub API base URL must include a valid host")?,
+    );
+    if is_blocked_release_host_or_ip(&host) {
+        bail!("GitHub API base URL targets a blocked host or IP address");
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" if allow_http_loopback && is_loopback_endpoint_url(trimmed) => {}
+        "http" => {
+            bail!("GitHub release API base URL '{trimmed}' must use https:// to protect release fetches in transit");
+        }
+        other => {
+            bail!("GitHub release API base URL scheme '{other}' is not allowed; expected https://");
+        }
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Validate a GitHub Release download or redirect target strictly against an HTTPS-only allowlist
+/// of GitHub release storage hosts (or the exact same host+port as a custom/loopback `api_base`).
+#[must_use]
+pub fn resolve_safe_github_redirect_url(api_base: &str, base_url: &str, location: &str) -> Option<Url> {
+    let trimmed_location = location.trim();
+    if trimmed_location.is_empty() {
+        return None;
+    }
+    let api_parsed = Url::parse(api_base).ok()?;
+    let base = Url::parse(base_url).ok()?;
+    let target = base.join(trimmed_location).ok()?;
+
+    if !target.username().is_empty() || target.password().is_some() {
+        return None;
+    }
+
+    let allow_http = api_parsed.scheme() == "http" && is_loopback_endpoint_url(api_base);
+    let scheme_ok = match target.scheme() {
+        "https" => true,
+        "http" => allow_http,
+        _ => false,
+    };
+    if !scheme_ok {
+        return None;
+    }
+
+    let target_host = normalize_url_host(target.host_str()?);
+    if is_blocked_release_host_or_ip(&target_host) {
+        return None;
+    }
+
+    if target.scheme() == "https" && is_allowed_github_release_host(&target_host) {
+        return Some(target);
+    }
+
+    // For custom/test API bases (e.g. local mock loopback server or GitHub Enterprise),
+    // permit redirects strictly to the exact same host and port.
+    let api_host = normalize_url_host(api_parsed.host_str()?);
+    if api_host != "api.github.com"
+        && target_host == api_host
+        && target.port_or_known_default() == api_parsed.port_or_known_default()
+    {
+        return Some(target);
+    }
+
+    None
+}
+
+/// Resolved public GitHub Release update check payload plus its validated HTTPS download URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubReleaseUpdate {
+    pub check: AgentUpdateCheckResponse,
+    pub download_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleaseDto {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAssetDto>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAssetDto {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    browser_download_url: Option<String>,
+}
+
+fn has_agent_release_asset(release: &GithubReleaseDto) -> bool {
+    release.assets.iter().any(|a| a.name.starts_with("kb-rag-agent-"))
+}
+
+fn unavailable_update_check_response() -> AgentUpdateCheckResponse {
+    AgentUpdateCheckResponse {
+        available: false,
+        latest_version: None,
+        tag: None,
+        published_at: None,
+        asset_name: None,
+        sha256: None,
+        size_bytes: None,
+        download_path: None,
+    }
+}
+
+/// Unauthenticated public GitHub Releases client for standalone `kb-rag-agent update`.
+///
+/// Enforces HTTPS-only release fetches (unless explicitly constructed with loopback HTTP for tests),
+/// allowlisted redirect validation, strict `SHA256SUMS.txt` verification, and zero tunnel token usage.
+#[derive(Clone)]
+pub struct GitHubReleaseClient {
+    http: Client,
+    download_http: Client,
+    api_base: String,
+    repo: String,
+}
+
+impl GitHubReleaseClient {
+    /// Construct a production HTTPS-only GitHub Releases updater client.
+    pub fn new(api_base: &str, repo: &str) -> Result<Self> {
+        Self::build(api_base, repo, false)
+    }
+
+    /// Construct a GitHub Releases updater client that additionally permits `http://` strictly on
+    /// loopback hosts (`127.0.0.1`, `[::1]`, `localhost`) for local mock testing while still
+    /// rejecting all non-loopback `http://` URLs.
+    pub fn new_allowing_loopback_http(api_base: &str, repo: &str) -> Result<Self> {
+        Self::build(api_base, repo, true)
+    }
+
+    fn build(api_base: &str, repo: &str, allow_http_loopback: bool) -> Result<Self> {
+        let api_base = validate_github_api_base(api_base, allow_http_loopback)?;
+        let repo = validate_github_repo(repo)?;
+        let user_agent = format!("kb-rag-agent/{AGENT_VERSION}");
+
+        let http = Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(GITHUB_DOWNLOAD_CONNECT_TIMEOUT)
+            .timeout(GITHUB_API_META_TIMEOUT)
+            .user_agent(&user_agent)
+            .build()
+            .context("failed to build GitHub Releases HTTP client")?;
+
+        let download_http = Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(GITHUB_DOWNLOAD_CONNECT_TIMEOUT)
+            .timeout(GITHUB_DOWNLOAD_TIMEOUT)
+            .user_agent(&user_agent)
+            .build()
+            .context("failed to build GitHub Releases download HTTP client")?;
+
+        Ok(Self {
+            http,
+            download_http,
+            api_base,
+            repo,
+        })
+    }
+
+    #[must_use]
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    /// Query public GitHub Releases for the latest published non-draft `kb-rag-agent` release,
+    /// fetch and strictly parse its `SHA256SUMS.txt` manifest, and return verified metadata for `platform`.
+    pub async fn check_update(&self, platform: AgentPlatform) -> Result<GitHubReleaseUpdate> {
+        let (ver, release, release_api_url) = match self.fetch_latest_release().await? {
+            Some(found) => found,
+            None => {
+                return Ok(GitHubReleaseUpdate {
+                    check: unavailable_update_check_response(),
+                    download_url: None,
+                });
+            }
+        };
+
+        let expected_asset_name = platform.updater_asset_name();
+        let Some(asset) = release.assets.iter().find(|a| a.name == expected_asset_name) else {
+            return Ok(GitHubReleaseUpdate {
+                check: unavailable_update_check_response(),
+                download_url: None,
+            });
+        };
+
+        if let Some(size) = asset.size {
+            if size == 0 {
+                bail!("refusing update: GitHub release asset '{expected_asset_name}' is empty");
+            }
+            if size > MAX_UPDATE_COMPRESSED_BYTES {
+                bail!(
+                    "refusing update: GitHub release asset '{expected_asset_name}' exceeds maximum size limit ({MAX_UPDATE_COMPRESSED_BYTES} bytes)"
+                );
+            }
+        }
+
+        let sums_asset = release
+            .assets
+            .iter()
+            .find(|a| a.name == "SHA256SUMS.txt")
+            .with_context(|| {
+                format!(
+                    "GitHub release '{}' is missing SHA256SUMS.txt; refusing unverified update",
+                    release.tag_name
+                )
+            })?;
+        if sums_asset.size.is_some_and(|sz| sz > MAX_SHA256SUMS_BYTES) {
+            bail!(
+                "refusing update: GitHub release SHA256SUMS.txt exceeds maximum size limit ({MAX_SHA256SUMS_BYTES} bytes)"
+            );
+        }
+
+        let sums_url = self.resolve_asset_url(&release_api_url, sums_asset)?;
+        let sums_text = self
+            .fetch_bounded_text(&sums_url, MAX_SHA256SUMS_BYTES, "SHA256SUMS.txt")
+            .await?;
+        let expected_sha256 = lookup_sha256sums_entry(&sums_text, expected_asset_name)?;
+        let download_url = self.resolve_asset_url(&release_api_url, asset)?;
+
+        Ok(GitHubReleaseUpdate {
+            check: AgentUpdateCheckResponse {
+                available: true,
+                latest_version: Some(ver.canonical()),
+                tag: Some(release.tag_name),
+                published_at: release.published_at,
+                asset_name: Some(asset.name.clone()),
+                sha256: Some(expected_sha256),
+                size_bytes: asset.size,
+                download_path: None,
+            },
+            download_url: Some(download_url),
+        })
+    }
+
+    /// Open a validated, redirect-checked HTTPS stream for a previously resolved GitHub Release asset URL.
+    pub async fn download_update_stream(&self, download_url: &str) -> Result<reqwest::Response> {
+        let validated = resolve_safe_github_redirect_url(&self.api_base, &self.api_base, download_url)
+            .with_context(|| format!("refusing untrusted GitHub release download URL '{download_url}'"))?;
+        self.open_asset_stream(validated.as_str(), &self.download_http).await
+    }
+
+    async fn fetch_latest_release(&self) -> Result<Option<(AgentSemVer, GithubReleaseDto, String)>> {
+        let latest_url = format!("{}/repos/{}/releases/latest", self.api_base, self.repo);
+        let latest_resp = self
+            .http
+            .get(&latest_url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .with_context(|| format!("GitHub release check request to {latest_url} failed"))?;
+
+        if latest_resp.status().is_success() {
+            let bytes =
+                read_bounded_response_bytes(latest_resp, MAX_GITHUB_RELEASE_JSON_BYTES, "GitHub release metadata")
+                    .await?;
+            let release: GithubReleaseDto =
+                serde_json::from_slice(&bytes).context("failed to decode GitHub latest release JSON response")?;
+            if !release.draft
+                && has_agent_release_asset(&release)
+                && let Some(ver) = AgentSemVer::parse(&release.tag_name)
+            {
+                return Ok(Some((ver, release, latest_url)));
+            }
+        } else if latest_resp.status() != StatusCode::NOT_FOUND {
+            return Err(format_github_api_error("latest release check", latest_resp).await);
+        }
+
+        // Fall back to recent published non-draft releases (handles prerelease-only repos or
+        // non-agent releases marked latest) and select the highest SemVer tag.
+        let list_url = format!("{}/repos/{}/releases?per_page=10", self.api_base, self.repo);
+        let list_resp = self
+            .http
+            .get(&list_url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await
+            .with_context(|| format!("GitHub releases list request to {list_url} failed"))?;
+
+        if list_resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !list_resp.status().is_success() {
+            return Err(format_github_api_error("releases list", list_resp).await);
+        }
+
+        let bytes =
+            read_bounded_response_bytes(list_resp, MAX_GITHUB_RELEASE_JSON_BYTES, "GitHub releases list").await?;
+        let releases: Vec<GithubReleaseDto> =
+            serde_json::from_slice(&bytes).context("failed to decode GitHub releases list JSON response")?;
+
+        let mut chosen: Option<(AgentSemVer, GithubReleaseDto)> = None;
+        for release in releases {
+            if release.draft || !has_agent_release_asset(&release) {
+                continue;
+            }
+            let Some(ver) = AgentSemVer::parse(&release.tag_name) else {
+                continue;
+            };
+            if chosen.as_ref().is_none_or(|(best, _)| ver > *best) {
+                chosen = Some((ver, release));
+            }
+        }
+
+        Ok(chosen.map(|(ver, rel)| (ver, rel, list_url)))
+    }
+
+    fn resolve_asset_url(&self, release_api_url: &str, asset: &GithubAssetDto) -> Result<String> {
+        if let Some(raw_browser_url) = asset
+            .browser_download_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let validated = resolve_safe_github_redirect_url(&self.api_base, release_api_url, raw_browser_url)
+                .with_context(|| format!("refusing untrusted GitHub release asset URL for '{}'", asset.name))?;
+            if validated.host_str().map(normalize_url_host).as_deref() == Some("github.com") {
+                let expected_prefix = format!("/{}/releases/download/", self.repo.to_ascii_lowercase());
+                if !validated.path().to_ascii_lowercase().starts_with(&expected_prefix) {
+                    bail!(
+                        "refusing GitHub release asset URL outside expected repository '{}' for '{}'",
+                        self.repo,
+                        asset.name
+                    );
+                }
+            }
+            return Ok(validated.to_string());
+        }
+
+        if asset.id == 0 {
+            bail!(
+                "GitHub release asset '{}' is missing both browser_download_url and asset id",
+                asset.name
+            );
+        }
+        Ok(format!(
+            "{}/repos/{}/releases/assets/{}",
+            self.api_base, self.repo, asset.id
+        ))
+    }
+
+    async fn fetch_bounded_text(&self, url: &str, max_bytes: u64, label: &str) -> Result<String> {
+        let resp = self.open_asset_stream(url, &self.http).await?;
+        let bytes = read_bounded_response_bytes(resp, max_bytes, label).await?;
+        if bytes.is_empty() {
+            bail!("{label} is empty");
+        }
+        String::from_utf8(bytes).with_context(|| format!("{label} is not valid UTF-8"))
+    }
+
+    async fn open_asset_stream(&self, initial_url: &str, client: &Client) -> Result<reqwest::Response> {
+        let mut current_url = resolve_safe_github_redirect_url(&self.api_base, &self.api_base, initial_url)
+            .with_context(|| format!("refusing untrusted GitHub release URL '{initial_url}'"))?;
+
+        for hop in 0..=GITHUB_MAX_REDIRECTS {
+            let mut req = client.get(current_url.clone());
+            // GitHub REST API asset endpoints require `Accept: application/octet-stream` to return
+            // the binary stream instead of asset JSON metadata. Do not forward API headers to
+            // redirected CDN/S3 blob URLs.
+            if hop == 0 && current_url.path().contains("/releases/assets/") {
+                req = req
+                    .header("Accept", "application/octet-stream")
+                    .header("X-GitHub-Api-Version", "2022-11-28");
+            }
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("GitHub release asset request to {} failed", current_url))?;
+
+            if resp.status().is_redirection() {
+                if hop == GITHUB_MAX_REDIRECTS {
+                    bail!("GitHub release asset download exceeded maximum redirect limit ({GITHUB_MAX_REDIRECTS})");
+                }
+                let raw_location = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .context("GitHub release asset redirect missing Location header")?;
+                current_url = resolve_safe_github_redirect_url(&self.api_base, current_url.as_str(), raw_location)
+                    .context("refusing disallowed GitHub release asset redirect destination")?;
+                continue;
+            }
+
+            if !resp.status().is_success() {
+                return Err(format_github_api_error("release asset download", resp).await);
+            }
+
+            return Ok(resp);
+        }
+
+        bail!("GitHub release asset download exceeded maximum redirect limit ({GITHUB_MAX_REDIRECTS})")
+    }
+}
+
+async fn read_bounded_response_bytes(resp: reqwest::Response, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    if resp.content_length().is_some_and(|len| len > max_bytes) {
+        bail!("{label} exceeds maximum size limit ({max_bytes} bytes)");
+    }
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.with_context(|| format!("error reading {label} stream"))?;
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            bail!("{label} exceeds maximum size limit ({max_bytes} bytes)");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn format_github_api_error(action: &str, resp: reqwest::Response) -> anyhow::Error {
+    let status = resp.status();
+    let rate_limited = matches!(status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS)
+        && resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "0");
+    let body = resp.text().await.unwrap_or_default();
+    let snippet = body.trim();
+    if rate_limited {
+        anyhow::anyhow!(
+            "GitHub API rate limit exceeded during {action} ({status}); retry later or link to a KB-RAG server"
+        )
+    } else if snippet.is_empty() {
+        anyhow::anyhow!("GitHub {action} failed ({status})")
+    } else {
+        anyhow::anyhow!("GitHub {action} failed ({status}): {snippet}")
+    }
+}
+
 /// Download a `.gz` update stream via `reqwest` (never writes Windows Zone.Identifier MOTW),
 /// compute its SHA-256 digest incrementally, enforce `MAX_UPDATE_COMPRESSED_BYTES`, and fail closed
 /// on any checksum mismatch.
@@ -482,6 +1062,25 @@ pub async fn download_and_verify_gz(
         .with_context(|| format!("refusing update: server returned invalid SHA-256 digest '{expected_sha256}'"))?;
 
     let resp = client.download_update_stream(download_path).await?;
+    verify_and_write_gz_response(resp, &expected, dest_gz).await
+}
+
+/// Download a `.gz` update stream directly from public GitHub Releases, enforcing
+/// `MAX_UPDATE_COMPRESSED_BYTES` and failing closed on any SHA-256 mismatch.
+pub async fn download_and_verify_github_gz(
+    client: &GitHubReleaseClient,
+    download_url: &str,
+    expected_sha256: &str,
+    dest_gz: &Path,
+) -> Result<u64> {
+    let expected = normalize_sha256_hex(expected_sha256)
+        .with_context(|| format!("refusing update: invalid SHA-256 digest '{expected_sha256}'"))?;
+
+    let resp = client.download_update_stream(download_url).await?;
+    verify_and_write_gz_response(resp, &expected, dest_gz).await
+}
+
+async fn verify_and_write_gz_response(resp: reqwest::Response, expected_sha256: &str, dest_gz: &Path) -> Result<u64> {
     if resp
         .content_length()
         .is_some_and(|len| len > MAX_UPDATE_COMPRESSED_BYTES)
@@ -534,9 +1133,9 @@ pub async fn download_and_verify_gz(
     }
 
     let actual = hex::encode(hasher.finalize());
-    if actual != expected {
+    if actual != expected_sha256 {
         let _ = std::fs::remove_file(dest_gz);
-        bail!("SHA-256 mismatch for update download: expected {expected}, got {actual}");
+        bail!("SHA-256 mismatch for update download: expected {expected_sha256}, got {actual}");
     }
 
     Ok(total_bytes)
@@ -879,20 +1478,83 @@ pub async fn prepare_staged_update_with_sha256sums(
     // `sha256` is already cross-verified against `sha256sums` (when supplied) above, and
     // `download_and_verify_gz` computes SHA-256 incrementally while streaming and fails closed.
     download_and_verify_gz(client, download_path, &sha256, &gz_path).await?;
+    stage_downloaded_gz(&gz_path, &staged_path, target_exe, latest_version).await
+}
 
-    let gz_for_unpack = gz_path.clone();
-    let staged_for_unpack = staged_path.clone();
+/// Full pre-swap pipeline for standalone public GitHub Releases updates:
+/// validate metadata -> fail-closed SHA-256 (and optional local `SHA256SUMS.txt`) verification ->
+/// HTTPS-validated download -> gunzip with gzip-bomb cap -> pre-flight `staged --version` smoke check.
+pub async fn prepare_staged_update_from_github(
+    client: &GitHubReleaseClient,
+    update: &GitHubReleaseUpdate,
+    current_version: &str,
+    target_exe: &Path,
+    force: bool,
+    expected_asset_name: Option<&str>,
+    sha256sums: Option<&str>,
+) -> Result<StagedUpdate> {
+    let meta = &update.check;
+    if !meta.available {
+        bail!("no verified update asset is available on GitHub Releases");
+    }
+    let latest_version = meta
+        .latest_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("GitHub release metadata missing latest_version")?;
+    let sha256 = resolve_expected_sha256(meta, expected_asset_name, sha256sums)?;
+    let download_url = update
+        .download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("GitHub release metadata missing download_url")?;
+
+    if !force && !is_newer_version(current_version, latest_version) {
+        bail!(
+            "already up to date (current {}, latest {})",
+            current_version,
+            latest_version
+        );
+    }
+
+    let gz_path = temp_gz_path(target_exe);
+    let staged_path = staged_binary_path(target_exe);
+    let _ = std::fs::remove_file(&gz_path);
+    let _ = std::fs::remove_file(&staged_path);
+
+    info!(
+        current_version,
+        target_version = latest_version,
+        repo = client.repo(),
+        asset = meta.asset_name.as_deref().unwrap_or("unknown"),
+        "downloading verified kb-rag-agent update from GitHub Releases"
+    );
+
+    download_and_verify_github_gz(client, download_url, &sha256, &gz_path).await?;
+    stage_downloaded_gz(&gz_path, &staged_path, target_exe, latest_version).await
+}
+
+async fn stage_downloaded_gz(
+    gz_path: &Path,
+    staged_path: &Path,
+    target_exe: &Path,
+    latest_version: &str,
+) -> Result<StagedUpdate> {
+    let gz_for_unpack = gz_path.to_path_buf();
+    let staged_for_unpack = staged_path.to_path_buf();
     let unpack_res = tokio::task::spawn_blocking(move || {
         gunzip_to_staging(&gz_for_unpack, &staged_for_unpack, MAX_UPDATE_DECOMPRESSED_BYTES)
     })
     .await
     .context("gunzip task panicked")?;
-    let _ = std::fs::remove_file(&gz_path);
+    let _ = std::fs::remove_file(gz_path);
 
     let unpacked_bytes = match unpack_res {
         Ok(bytes) => bytes,
         Err(err) => {
-            let _ = std::fs::remove_file(&staged_path);
+            let _ = std::fs::remove_file(staged_path);
             return Err(err);
         }
     };
@@ -903,14 +1565,14 @@ pub async fn prepare_staged_update_with_sha256sums(
         "running pre-flight --version smoke check on staged binary"
     );
 
-    if let Err(err) = preflight_verify_version(&staged_path, latest_version).await {
-        let _ = std::fs::remove_file(&staged_path);
+    if let Err(err) = preflight_verify_version(staged_path, latest_version).await {
+        let _ = std::fs::remove_file(staged_path);
         return Err(err);
     }
 
     Ok(StagedUpdate {
         target_version: latest_version.to_owned(),
-        staged_path,
+        staged_path: staged_path.to_path_buf(),
         target_exe: target_exe.to_path_buf(),
     })
 }
@@ -1614,5 +2276,396 @@ mod tests {
             assert_eq!(val, "recovered");
             assert_eq!(raw_attempts, 2);
         }
+    }
+
+    #[test]
+    fn github_release_url_repo_and_redirect_validators_enforce_https_and_block_traversal_and_ssrf() {
+        // 1. Repo validation accepts standard owner/repo and rejects traversal or malformed slugs.
+        assert_eq!(
+            validate_github_repo("knowledge-base-rag/kb-rag-agent").expect("valid repo"),
+            "knowledge-base-rag/kb-rag-agent"
+        );
+        for bad_repo in [
+            "",
+            "noslash",
+            "a/b/c",
+            "../evil",
+            "owner/..",
+            "owner/repo..x",
+            "owner/repo?foo=bar",
+            "owner/repo with space",
+        ] {
+            assert!(
+                validate_github_repo(bad_repo).is_err(),
+                "expected invalid repo to be rejected: {bad_repo}"
+            );
+        }
+
+        // 2. API base validation enforces HTTPS-only for all remote hosts and guards loopback HTTP.
+        assert_eq!(
+            validate_github_api_base("https://api.github.com/", false).expect("https api.github.com"),
+            "https://api.github.com"
+        );
+        for blocked_base in [
+            "",
+            "http://api.github.com",
+            "http://evil.example.com",
+            "http://169.254.169.254",
+            "https://169.254.169.254",
+            "https://metadata.google.internal",
+            "https://user:pass@api.github.com",
+            "https://api.github.com?foo=1",
+            "https://api.github.com#frag",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_github_api_base(blocked_base, false).is_err(),
+                "expected blocked API base (strict): {blocked_base}"
+            );
+            assert!(
+                validate_github_api_base(blocked_base, true).is_err(),
+                "expected blocked API base (even with loopback HTTP): {blocked_base}"
+            );
+        }
+        assert!(validate_github_api_base("http://127.0.0.1:8080", false).is_err());
+        assert_eq!(
+            validate_github_api_base("http://127.0.0.1:8080/", true).expect("loopback http allowed for tests"),
+            "http://127.0.0.1:8080"
+        );
+
+        // 3. Redirect allowlist accepts HTTPS GitHub release hosts and rejects HTTP/SSRF/spoofed S3 buckets.
+        let api = "https://api.github.com";
+        let asset = "https://api.github.com/repos/knowledge-base-rag/kb-rag-agent/releases/assets/42";
+        for allowed in [
+            "https://github.com/knowledge-base-rag/kb-rag-agent/releases/download/v0.12.3/kb-rag-agent-macos-aarch64.gz",
+            "https://objects.githubusercontent.com/github-production-release-asset/foo?sig=1",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/foo",
+            "https://github-production-release-asset-2e65be.s3.amazonaws.com/12345",
+        ] {
+            assert!(
+                resolve_safe_github_redirect_url(api, asset, allowed).is_some(),
+                "expected allowed redirect: {allowed}"
+            );
+        }
+        for blocked in [
+            "",
+            "   ",
+            "http://objects.githubusercontent.com/insecure",
+            "http://127.0.0.1:8080/local",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://evil.example.com/agent.gz",
+            "https://raw.githubusercontent.com/attacker/repo/main/bin",
+            "https://user:pass@objects.githubusercontent.com/foo",
+            "https://github-production-release-asset-foo.evil.s3.amazonaws.com/123",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                resolve_safe_github_redirect_url(api, asset, blocked).is_none(),
+                "expected blocked redirect: {blocked}"
+            );
+        }
+
+        // Loopback test mock permits exact same host+port only.
+        let mock_api = "http://127.0.0.1:18443";
+        let mock_asset = "http://127.0.0.1:18443/repos/o/r/releases/assets/1";
+        assert!(resolve_safe_github_redirect_url(mock_api, mock_asset, "http://127.0.0.1:18443/blob/a").is_some());
+        assert!(resolve_safe_github_redirect_url(mock_api, mock_asset, "/blob/a").is_some());
+        assert!(resolve_safe_github_redirect_url(mock_api, mock_asset, "http://127.0.0.1:9999/other").is_none());
+        assert!(resolve_safe_github_redirect_url(mock_api, mock_asset, "http://169.254.169.254/latest").is_none());
+        assert!(resolve_safe_github_redirect_url(mock_api, mock_asset, "http://evil.example.com/a").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn github_release_client_verifies_sha256sums_follows_safe_redirect_and_stages_without_auth_header() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        let script = b"#!/bin/sh\necho 'kb-rag-agent 0.14.0'\n";
+        let gz = gzip_bytes(script);
+        let valid_sha = sha256_hex(&gz);
+        let platform = AgentPlatform::LinuxX86_64;
+        let asset_name = platform.updater_asset_name();
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let seen_auth_header = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_auth_srv = Arc::clone(&seen_auth_header);
+        let gz_srv = gz.clone();
+        let sums_srv = sums_body.clone();
+        let base_srv = base_url.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    break;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                for line in req.lines() {
+                    if line.to_ascii_lowercase().starts_with("authorization:") {
+                        seen_auth_srv.lock().unwrap().push(line.to_owned());
+                    }
+                }
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if path == "/repos/knowledge-base-rag/kb-rag-agent/releases/latest" {
+                    let body = serde_json::json!({
+                        "tag_name": "v0.14.0",
+                        "draft": false,
+                        "published_at": "2026-04-01T00:00:00Z",
+                        "assets": [
+                            {
+                                "id": 101,
+                                "name": "SHA256SUMS.txt",
+                                "size": sums_srv.len(),
+                                "browser_download_url": format!("{base_srv}/download/v0.14.0/SHA256SUMS.txt")
+                            },
+                            {
+                                "id": 102,
+                                "name": asset_name,
+                                "size": gz_srv.len(),
+                                "browser_download_url": format!("{base_srv}/download/v0.14.0/{asset_name}")
+                            }
+                        ]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if path == "/download/v0.14.0/SHA256SUMS.txt" {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {base_srv}/blob/SHA256SUMS.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if path == "/blob/SHA256SUMS.txt" {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sums_srv.len(),
+                        sums_srv
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if path == format!("/download/v0.14.0/{asset_name}") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {base_srv}/blob/{asset_name}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if path == format!("/blob/{asset_name}") {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        gz_srv.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&gz_srv).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+
+        let client = GitHubReleaseClient::new_allowing_loopback_http(&base_url, DEFAULT_GITHUB_RELEASE_REPO)
+            .expect("build loopback GitHubReleaseClient");
+        let update = client.check_update(platform).await.expect("check_update succeeds");
+        assert!(update.check.available);
+        assert_eq!(update.check.latest_version.as_deref(), Some("0.14.0"));
+        assert_eq!(update.check.asset_name.as_deref(), Some(asset_name));
+        assert_eq!(update.check.sha256.as_deref(), Some(valid_sha.as_str()));
+
+        let dir = make_temp_dir("github_release_stage");
+        let current_exe = dir.join("kb-rag-agent");
+        std::fs::write(&current_exe, b"#!/bin/sh\necho 'kb-rag-agent 0.12.3'\n").unwrap();
+        std::fs::set_permissions(&current_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Downgrade/same-version refused when force=false.
+        let downgrade_err =
+            prepare_staged_update_from_github(&client, &update, "0.14.0", &current_exe, false, Some(asset_name), None)
+                .await
+                .expect_err("same version without force must fail");
+        assert!(downgrade_err.to_string().contains("already up to date"));
+
+        // Mismatched local --sha256sums fails closed before download.
+        let bad_local_sums = format!("{}  {asset_name}\n", "c".repeat(64));
+        let mismatch_err = prepare_staged_update_from_github(
+            &client,
+            &update,
+            "0.12.3",
+            &current_exe,
+            false,
+            Some(asset_name),
+            Some(&bad_local_sums),
+        )
+        .await
+        .expect_err("mismatched local SHA256SUMS.txt must fail closed");
+        assert!(mismatch_err.to_string().contains("SHA256SUMS.txt mismatch"));
+
+        // Happy path stages, pre-flight verifies --version, and atomically swaps binary.
+        let staged = prepare_staged_update_from_github(
+            &client,
+            &update,
+            "0.12.3",
+            &current_exe,
+            false,
+            Some(asset_name),
+            Some(&sums_body),
+        )
+        .await
+        .expect("GitHub release update stages cleanly");
+        assert_eq!(staged.target_version, "0.14.0");
+        atomic_swap_binary(&staged.target_exe, &staged.staged_path).expect("atomic swap succeeds");
+        assert_eq!(std::fs::read(&current_exe).unwrap(), script);
+        assert!(old_binary_path(&current_exe).exists());
+        assert!(
+            seen_auth_header.lock().unwrap().is_empty(),
+            "public GitHub Releases requests must never send Authorization headers"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn github_release_client_fails_closed_on_missing_sha256sums_untrusted_redirect_and_falls_back_on_404() {
+        let gz = gzip_bytes(b"mock-binary-v0.15.0-rc.1");
+        let valid_sha = sha256_hex(&gz);
+        let platform = AgentPlatform::MacosAarch64;
+        let asset_name = platform.updater_asset_name();
+        let sums_body = format!("{valid_sha}  {asset_name}\n");
+
+        // Case 1: /releases/latest returns 404 -> falls back to /releases?per_page=10 picking highest non-draft SemVer.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let sums_srv = sums_body.clone();
+        let base_srv = base_url.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    break;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if path == "/repos/knowledge-base-rag/kb-rag-agent/releases/latest" {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else if path == "/repos/knowledge-base-rag/kb-rag-agent/releases?per_page=10" {
+                    let body = serde_json::json!([
+                        {
+                            "tag_name": "v0.16.0",
+                            "draft": true,
+                            "assets": [{ "id": 1, "name": asset_name, "size": 100 }]
+                        },
+                        {
+                            "tag_name": "v0.15.0-rc.1",
+                            "draft": false,
+                            "assets": [
+                                { "id": 2, "name": "SHA256SUMS.txt", "size": sums_srv.len() },
+                                { "id": 3, "name": asset_name, "size": 100 }
+                            ]
+                        },
+                        {
+                            "tag_name": "v0.14.0",
+                            "draft": false,
+                            "assets": [{ "id": 4, "name": asset_name, "size": 100 }]
+                        }
+                    ])
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if path == "/repos/knowledge-base-rag/kb-rag-agent/releases/assets/2" {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sums_srv.len(),
+                        sums_srv
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if path == "/repos/knowledge-base-rag/kb-rag-agent/releases/assets/3" {
+                    // Malicious redirect to untrusted external host must be blocked!
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/malicious.gz\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = stream
+                        .write_all(format!("HTTP/1.1 404 Not Found\r\nX-Base: {base_srv}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+                        .await;
+                }
+            }
+        });
+
+        let client =
+            GitHubReleaseClient::new_allowing_loopback_http(&base_url, DEFAULT_GITHUB_RELEASE_REPO).expect("client");
+        let update = client.check_update(platform).await.expect("fallback check succeeds");
+        assert_eq!(update.check.latest_version.as_deref(), Some("0.15.0-rc.1"));
+        assert_eq!(update.check.sha256.as_deref(), Some(valid_sha.as_str()));
+
+        // Untrusted redirect during asset download must fail closed.
+        let redirect_err = client
+            .download_update_stream(update.download_url.as_deref().unwrap())
+            .await
+            .expect_err("redirect to evil.example.com must fail closed");
+        assert!(
+            redirect_err
+                .to_string()
+                .contains("disallowed GitHub release asset redirect")
+        );
+        server.abort();
+
+        // Case 2: Release missing SHA256SUMS.txt fails closed.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let base_url2 = format!("http://{addr2}");
+        let server2 = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener2.accept().await {
+                let mut buf = vec![0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "tag_name": "v0.15.0",
+                    "draft": false,
+                    "assets": [{ "id": 10, "name": asset_name, "size": 100 }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client2 =
+            GitHubReleaseClient::new_allowing_loopback_http(&base_url2, DEFAULT_GITHUB_RELEASE_REPO).expect("client2");
+        let missing_sums_err = client2
+            .check_update(platform)
+            .await
+            .expect_err("release without SHA256SUMS.txt must fail closed");
+        assert!(missing_sums_err.to_string().contains("missing SHA256SUMS.txt"));
+        server2.abort();
     }
 }
