@@ -55,10 +55,11 @@ use kb_agent::setup::{SetupOptions, SystemStdin, run_setup_wizard};
 use kb_agent::staging::init_staging;
 use kb_agent::tunnel_client::TunnelClient;
 use kb_agent::updater::{
-    InflightRpcTracker, OLD_BINARY_CLEANUP_DELAY, RPC_DRAIN_TIMEOUT, StagedUpdate, UpdateTriggerRequest,
-    atomic_swap_binary, check_and_stage_update, cleanup_old_binary, is_running_in_docker, load_failed_versions,
-    prepare_staged_update, prepare_staged_update_with_sha256sums, read_sha256sums_file, record_pending_update_target,
-    resolve_expected_sha256, restart_after_update,
+    DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RELEASE_REPO, GitHubReleaseClient, InflightRpcTracker,
+    OLD_BINARY_CLEANUP_DELAY, RPC_DRAIN_TIMEOUT, StagedUpdate, UpdateTriggerRequest, atomic_swap_binary,
+    check_and_stage_update, cleanup_old_binary, is_running_in_docker, load_failed_versions, prepare_staged_update,
+    prepare_staged_update_from_github, prepare_staged_update_with_sha256sums, read_sha256sums_file,
+    record_pending_update_target, resolve_expected_sha256, restart_after_update,
 };
 use kb_sync::mcp_contract::McpVaultScope;
 use kb_sync::protocol::{AgentPlatform, AgentUpdateCheckResponse, HeartbeatRequest, HeartbeatResponse};
@@ -513,7 +514,7 @@ enum Commands {
     /// Run continuously: maintain a fast local pure-Rust index, watch filesystem changes, and serve live tunnel RPCs.
     Run(Box<RunArgs>),
 
-    /// Check for and apply a SHA-256-verified self-update from the connected KB-RAG server.
+    /// Check for and apply a SHA-256-verified self-update from public GitHub Releases (or the linked KB-RAG server when configured).
     Update {
         /// Only check if a newer release is available without downloading or replacing the binary.
         #[arg(long, default_value_t = false)]
@@ -528,6 +529,12 @@ enum Commands {
         server: Option<String>,
         #[arg(long, env = "KB_RAG_TOKEN")]
         token: Option<String>,
+        /// Optional GitHub repository (`owner/repo`) for standalone public release updates (defaults to `knowledge-base-rag/kb-rag-agent`).
+        #[arg(long, env = "KB_RAG_AGENT_REPO", hide = true)]
+        repo: Option<String>,
+        /// Optional GitHub REST API base URL override for standalone release updates (HTTPS-only; loopback HTTP permitted for local testing).
+        #[arg(long, env = "KB_RAG_GITHUB_API_BASE", hide = true)]
+        github_api_base: Option<String>,
     },
 
     /// Idempotently initialize `_inbox/`, `_staging/`, and `_staging/CONVERSION_PROMPT.md` for local human review.
@@ -1993,8 +2000,10 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
             sha256sums,
             server,
             token,
+            repo,
+            github_api_base,
         } => {
-            let (server_url, token_val) = resolve_server_and_token(&config_path, server, token)?;
+            let source = resolve_update_source(&config_path, server, token, github_api_base, repo)?;
             let platform = AgentPlatform::current().context(
                 "self-update is only available for prebuilt macOS (aarch64/x86_64), Linux (x86_64/aarch64), and Windows (x86_64) binaries",
             )?;
@@ -2009,27 +2018,68 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                 None => None,
             };
 
-            let client = AgentClient::new(server_url, token_val)?;
-            let meta = client.check_update(platform).await?;
+            enum ResolvedUpdateTarget {
+                Server {
+                    client: AgentClient,
+                    meta: AgentUpdateCheckResponse,
+                },
+                GitHub {
+                    client: GitHubReleaseClient,
+                    update: kb_agent::updater::GitHubReleaseUpdate,
+                },
+            }
+
+            let target = match source {
+                UpdateSource::Server { server_url, token } => {
+                    let client = AgentClient::new(server_url, token)?;
+                    let meta = client.check_update(platform).await?;
+                    ResolvedUpdateTarget::Server { client, meta }
+                }
+                UpdateSource::GitHubReleases { api_base, repo } => {
+                    let client = GitHubReleaseClient::new_allowing_loopback_http(&api_base, &repo)?;
+                    let update = client.check_update(platform).await?;
+                    ResolvedUpdateTarget::GitHub { client, update }
+                }
+            };
+
+            let (meta, unavailable_msg, source_label, restart_hint) = match &target {
+                ResolvedUpdateTarget::Server { meta, .. } => (
+                    meta,
+                    format!(
+                        "No verified update release is available on the server for {} (current: v{}).",
+                        platform.as_str(),
+                        AGENT_VERSION
+                    ),
+                    "server update metadata",
+                    "Restart any running agent service to apply.",
+                ),
+                ResolvedUpdateTarget::GitHub { client, update } => (
+                    &update.check,
+                    format!(
+                        "No verified update release is available on GitHub Releases ({}) for {} (current: v{}).",
+                        client.repo(),
+                        platform.as_str(),
+                        AGENT_VERSION
+                    ),
+                    "GitHub release metadata",
+                    "Restart any running MCP client or agent service to apply.",
+                ),
+            };
 
             if !meta.available {
-                println!(
-                    "No verified update release is available on the server for {} (current: v{}).",
-                    platform.as_str(),
-                    AGENT_VERSION
-                );
+                println!("{unavailable_msg}");
                 return Ok(());
             }
 
             let latest = meta
                 .latest_version
                 .as_deref()
-                .context("server update metadata missing latest_version")?;
+                .with_context(|| format!("{source_label} missing latest_version"))?;
             let newer = is_newer_version(AGENT_VERSION, latest);
 
             if check {
                 if let Some(manifest) = sha256sums_manifest.as_deref() {
-                    let _ = resolve_expected_sha256(&meta, Some(platform.updater_asset_name()), Some(manifest))?;
+                    let _ = resolve_expected_sha256(meta, Some(platform.updater_asset_name()), Some(manifest))?;
                 }
                 if newer {
                     println!(
@@ -2051,19 +2101,35 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
             }
 
             let current_exe = std::env::current_exe().context("failed to locate current executable path")?;
-            let staged = prepare_staged_update_with_sha256sums(
-                &client,
-                &meta,
-                AGENT_VERSION,
-                &current_exe,
-                force,
-                Some(platform.updater_asset_name()),
-                sha256sums_manifest.as_deref(),
-            )
-            .await?;
+            let staged = match &target {
+                ResolvedUpdateTarget::Server { client, meta } => {
+                    prepare_staged_update_with_sha256sums(
+                        client,
+                        meta,
+                        AGENT_VERSION,
+                        &current_exe,
+                        force,
+                        Some(platform.updater_asset_name()),
+                        sha256sums_manifest.as_deref(),
+                    )
+                    .await?
+                }
+                ResolvedUpdateTarget::GitHub { client, update } => {
+                    prepare_staged_update_from_github(
+                        client,
+                        update,
+                        AGENT_VERSION,
+                        &current_exe,
+                        force,
+                        Some(platform.updater_asset_name()),
+                        sha256sums_manifest.as_deref(),
+                    )
+                    .await?
+                }
+            };
             atomic_swap_binary(&staged.target_exe, &staged.staged_path)?;
             println!(
-                "Updated kb-rag-agent from v{} to v{} at {}. Restart any running agent service to apply.",
+                "Updated kb-rag-agent from v{} to v{} at {}. {restart_hint}",
                 AGENT_VERSION,
                 staged.target_version,
                 staged.target_exe.display()
@@ -4452,34 +4518,76 @@ fn resolve_config(
     })
 }
 
-fn resolve_server_and_token(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateSource {
+    /// Linked KB-RAG server (`/api/agent/v1/updates/*`) authenticated with a vault bearer token.
+    Server { server_url: String, token: String },
+    /// Public GitHub Releases (`https://api.github.com`) requiring zero tunnel config or token.
+    GitHubReleases { api_base: String, repo: String },
+}
+
+fn resolve_update_source(
     config_path: &std::path::Path,
     server: Option<String>,
     token: Option<String>,
-) -> Result<(String, String)> {
+    github_api_base: Option<String>,
+    repo: Option<String>,
+) -> Result<UpdateSource> {
     let persisted = if config_path.exists() {
         Some(load_config(config_path)?)
     } else {
         None
     };
 
-    let server_url = server
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            persisted
-                .as_ref()
-                .map(|c| c.server.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        })
-        .map(|s| normalize_server_url(&s))
-        .unwrap_or_else(|| DEFAULT_SERVER_URL.to_owned());
+    let explicit_server = server.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let explicit_token = token.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let explicit_github_api_base = github_api_base.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let explicit_repo = repo.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let has_explicit_server_args = explicit_server.is_some() || explicit_token.is_some();
+    let has_explicit_github_args = explicit_github_api_base.is_some() || explicit_repo.is_some();
 
-    let token_val = token
-        .or_else(|| persisted.as_ref().map(|c| c.token.clone()))
-        .context("missing --token (or run `kb-rag-agent link` first)")?;
+    if has_explicit_server_args && has_explicit_github_args {
+        bail!("cannot combine --server/--token with --repo/--github-api-base");
+    }
 
-    Ok((server_url, token_val))
+    if has_explicit_github_args {
+        return Ok(UpdateSource::GitHubReleases {
+            api_base: explicit_github_api_base.unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_owned()),
+            repo: explicit_repo.unwrap_or_else(|| DEFAULT_GITHUB_RELEASE_REPO.to_owned()),
+        });
+    }
+
+    let persisted_token = persisted
+        .as_ref()
+        .map(|c| c.token.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if let Some(token_val) = explicit_token.or(persisted_token) {
+        let server_url = explicit_server
+            .or_else(|| {
+                persisted
+                    .as_ref()
+                    .map(|c| c.server.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .map(|s| normalize_server_url(&s))
+            .unwrap_or_else(|| DEFAULT_SERVER_URL.to_owned());
+        return Ok(UpdateSource::Server {
+            server_url,
+            token: token_val,
+        });
+    }
+
+    if explicit_server.is_some() {
+        bail!(
+            "missing --token for explicit --server (run `kb-rag-agent link` first, or omit --server to update from public GitHub Releases)"
+        );
+    }
+
+    Ok(UpdateSource::GitHubReleases {
+        api_base: DEFAULT_GITHUB_API_BASE.to_owned(),
+        repo: DEFAULT_GITHUB_RELEASE_REPO.to_owned(),
+    })
 }
 
 /// Resolve whether idle background self-update is enabled for `kb-rag-agent run`.
@@ -5583,6 +5691,146 @@ mod tests {
         assert!(!codex_meta_json.contains("rt_secret_888"));
         assert!(!codex_meta_json.contains("acct_secret_777"));
         assert!(!codex_meta_json.contains("chatgpt.com"));
+    }
+
+    #[test]
+    fn resolve_update_source_supports_standalone_github_and_preserves_linked_server() {
+        use super::{
+            DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RELEASE_REPO, DEFAULT_SERVER_URL, UpdateSource,
+            resolve_update_source,
+        };
+
+        let dir = make_temp_dir("resolve_update_source");
+        let missing_cfg = dir.join("config.json");
+
+        // 1. Fresh unlinked standalone install (no config.json, no --server, no --token) -> GitHub Releases.
+        assert_eq!(
+            resolve_update_source(&missing_cfg, None, None, None, None).expect("standalone github source"),
+            UpdateSource::GitHubReleases {
+                api_base: DEFAULT_GITHUB_API_BASE.to_owned(),
+                repo: DEFAULT_GITHUB_RELEASE_REPO.to_owned(),
+            }
+        );
+
+        // 2. Explicit --server without any token fails closed instead of silently calling public GitHub.
+        let err = resolve_update_source(
+            &missing_cfg,
+            Some("https://kb.corp.internal".to_owned()),
+            None,
+            None,
+            None,
+        )
+        .expect_err("explicit --server without token must fail closed");
+        assert!(err.to_string().contains("missing --token"));
+
+        // 3. Explicit --token without config.json uses default KB-RAG server.
+        assert_eq!(
+            resolve_update_source(&missing_cfg, None, Some("kbr_live_cli".to_owned()), None, None)
+                .expect("explicit token source"),
+            UpdateSource::Server {
+                server_url: DEFAULT_SERVER_URL.to_owned(),
+                token: "kbr_live_cli".to_owned(),
+            }
+        );
+
+        // 4. Config.json with empty token still resolves to public GitHub Releases.
+        let unlinked_cfg = dir.join("unlinked.json");
+        save_config(
+            &unlinked_cfg,
+            &AgentConfig {
+                server: String::new(),
+                token: "   ".to_owned(),
+                vault_path: dir.clone(),
+                mounts: Vec::new(),
+                previously_synced: false,
+                llm: None,
+                embeddings: None,
+                auto_update: Some(false),
+                ingest_mode: None,
+                as_of_no_mtime_fallback: None,
+                adaptation: None,
+            },
+        )
+        .expect("save unlinked config");
+        assert_eq!(
+            resolve_update_source(&unlinked_cfg, None, None, None, None).expect("unlinked config uses github"),
+            UpdateSource::GitHubReleases {
+                api_base: DEFAULT_GITHUB_API_BASE.to_owned(),
+                repo: DEFAULT_GITHUB_RELEASE_REPO.to_owned(),
+            }
+        );
+
+        // 5. Linked config.json preserves custom server URL and stored bearer token.
+        let linked_cfg = dir.join("linked.json");
+        save_config(
+            &linked_cfg,
+            &AgentConfig {
+                server: "https://kb.selfhosted.example/".to_owned(),
+                token: "kbr_live_saved".to_owned(),
+                vault_path: dir.clone(),
+                mounts: Vec::new(),
+                previously_synced: false,
+                llm: None,
+                embeddings: None,
+                auto_update: Some(false),
+                ingest_mode: None,
+                as_of_no_mtime_fallback: None,
+                adaptation: None,
+            },
+        )
+        .expect("save linked config");
+        assert_eq!(
+            resolve_update_source(&linked_cfg, None, None, None, None).expect("linked config uses server"),
+            UpdateSource::Server {
+                server_url: "https://kb.selfhosted.example".to_owned(),
+                token: "kbr_live_saved".to_owned(),
+            }
+        );
+
+        // 6. Explicit --server overrides linked config.json server while reusing its token.
+        assert_eq!(
+            resolve_update_source(
+                &linked_cfg,
+                Some("https://staging.example.com/".to_owned()),
+                None,
+                None,
+                None,
+            )
+            .expect("explicit server override"),
+            UpdateSource::Server {
+                server_url: "https://staging.example.com".to_owned(),
+                token: "kbr_live_saved".to_owned(),
+            }
+        );
+
+        // 7. Explicit --repo or --github-api-base selects GitHub Releases even when linked config.json exists.
+        assert_eq!(
+            resolve_update_source(
+                &linked_cfg,
+                None,
+                None,
+                Some("https://ghe.example.com/api/v3".to_owned()),
+                Some("my-org/kb-rag-agent".to_owned()),
+            )
+            .expect("explicit github override"),
+            UpdateSource::GitHubReleases {
+                api_base: "https://ghe.example.com/api/v3".to_owned(),
+                repo: "my-org/kb-rag-agent".to_owned(),
+            }
+        );
+
+        // 8. Combining explicit --server/--token with --repo/--github-api-base fails closed.
+        let conflict_err = resolve_update_source(
+            &linked_cfg,
+            Some("https://kb.selfhosted.example".to_owned()),
+            None,
+            None,
+            Some("my-org/kb-rag-agent".to_owned()),
+        )
+        .expect_err("conflicting server and github flags must fail");
+        assert!(conflict_err.to_string().contains("cannot combine"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
