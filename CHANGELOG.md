@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.5] - 2026-12-28
+
+### Fixed
+
+- **Returning-device relink & Windows installer / Codex OAuth ergonomics (`#60`):**
+  - Preserved saved single-root and multi-root `mounts` in `kb-rag-agent link --token ...` and `kb-rag-agent setup --non-interactive --token ...` when `--path`/`--vault` are omitted.
+  - Updated `install-windows.ps1` to detect existing `%APPDATA%\kb-rag-agent\config.json` up front (preserving saved folder/multi-root mounts and saved LLM Relay), bring `FolderBrowserDialog` to the foreground and restore keyboard focus back to the console via Win32 `SetForegroundWindow`, copy helper scripts into `%LOCALAPPDATA%\kb-rag-agent` and manage per-user `PATH` cleanly alongside `uninstall-windows.ps1`, add `-DeviceOAuth`, and warn-and-continue on interactive LLM setup failures so the background agent still starts.
+  - Hardened Step 3/3 LLM provider selection in `setup` and `install-windows.ps1` with explicit `1-12` instructions, bracket/punctuation normalization (`[12]`, `12.`), loop-on-invalid retry, and `codex-login` / `login-openai` / `codex-oauth` / `openai-oauth` aliases.
+
 ## [0.12.4] - 2026-12-25
 
 ### Fixed
@@ -161,7 +170,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Defense-in-depth filesystem security:** Non-overridable hardcoded credential file blocking, `.kb-rag-ignore` support, TOCTOU-resistant canonical symlink containment, per-mount isolation, and confined `_staging/` drafts.
 - **Cross-platform packaging & verified updates:** Zero-sudo background services (`launchd`, `systemd --user`, Windows Task Scheduler), Unix/Windows installers, multi-arch Docker image (`linux/amd64`, `linux/arm64`), and SHA-256 verified self-updater with rollback.
 
-[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.4...HEAD
+[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.5...HEAD
+[0.12.5]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.4...v0.12.5
 [0.12.4]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.3...v0.12.4
 [0.12.3]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.2...v0.12.3
 [0.12.2]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.1...v0.12.2
