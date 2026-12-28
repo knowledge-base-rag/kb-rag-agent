@@ -288,6 +288,13 @@ pub async fn run_setup_wizard<R: SetupInput, W: Write>(
             }
             None => {
                 if options.non_interactive {
+                    if let Some(ref prev) = existing_cfg {
+                        let valid = prev
+                            .resolved_mounts()
+                            .and_then(|m| canonicalize_and_validate_mounts(&m))
+                            .context("saved folder configuration is no longer valid; pass --path or --vault")?;
+                        break valid;
+                    }
                     bail!("missing --path or --vault (local notes folder) in --non-interactive mode");
                 }
                 let default_hint = existing_cfg
@@ -411,14 +418,26 @@ pub async fn run_setup_wizard<R: SetupInput, W: Write>(
             writer,
             "  [{codex_option_num:>2}] ChatGPT (Codex OAuth — optional browser/device login under OpenAI Terms of Use)"
         )?;
-        let choice = prompt_line(
-            reader,
-            writer,
-            "  Choose provider [number or id, Enter to skip / keep current]: ",
-        )?;
-        if !choice.is_empty()
-            && let Some(new_llm) = prompt_optional_llm(
-                &choice,
+        loop {
+            let choice = prompt_line(
+                reader,
+                writer,
+                &format!(
+                    "  Type a number (1-{codex_option_num}, e.g. {codex_option_num} for ChatGPT Codex login) and press Enter [Enter to skip / keep current]: "
+                ),
+            )?;
+            if choice.is_empty() {
+                break;
+            }
+            let Some(provider_id) = resolve_setup_llm_choice(&choice) else {
+                writeln!(
+                    writer,
+                    "  Unrecognized selection '{choice}'. Type a number 1-{codex_option_num} (e.g. {codex_option_num} for ChatGPT Codex login) and press Enter, or press Enter to skip."
+                )?;
+                continue;
+            };
+            match prompt_optional_llm(
+                provider_id,
                 &server,
                 options.device_oauth,
                 options.manual_oauth,
@@ -426,18 +445,29 @@ pub async fn run_setup_wizard<R: SetupInput, W: Write>(
                 reader,
                 writer,
             )
-            .await?
-        {
-            let valid = new_llm.normalized_and_validated()?;
-            llm_summary = Some(format!("{} ({})", provider_display_label(&valid.provider), valid.model));
-            cfg.llm = Some(valid);
-            save_config(&layout.config_path, &cfg)?;
-            llm_configured = true;
-            writeln!(
-                writer,
-                "  Saved local LLM relay settings to {}",
-                layout.config_path.display()
-            )?;
+            .await
+            {
+                Ok(Some(new_llm)) => {
+                    let valid = new_llm.normalized_and_validated()?;
+                    llm_summary = Some(format!("{} ({})", provider_display_label(&valid.provider), valid.model));
+                    cfg.llm = Some(valid);
+                    save_config(&layout.config_path, &cfg)?;
+                    llm_configured = true;
+                    writeln!(
+                        writer,
+                        "  Saved local LLM relay settings to {}",
+                        layout.config_path.display()
+                    )?;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    writeln!(
+                        writer,
+                        "  LLM setup did not complete ({err}). Continuing vault setup — you can run `kb-rag-agent login-openai` (or `--device`) or `kb-rag-agent configure-llm` anytime later."
+                    )?;
+                }
+            }
+            break;
         }
     }
 
@@ -518,8 +548,30 @@ pub async fn run_setup_wizard<R: SetupInput, W: Write>(
     })
 }
 
+fn resolve_setup_llm_choice(choice: &str) -> Option<&'static str> {
+    let cleaned = choice
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches([']', '.', ')', ':'])
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let codex_option_num = SETUP_STANDARD_PROVIDER_IDS.len() + 1;
+    if let Ok(num) = cleaned.parse::<usize>() {
+        if num >= 1 && num <= SETUP_STANDARD_PROVIDER_IDS.len() {
+            return Some(SETUP_STANDARD_PROVIDER_IDS[num - 1]);
+        }
+        if num == codex_option_num {
+            return Some(OPENAI_CODEX_PROVIDER_ID);
+        }
+        return None;
+    }
+    find_llm_provider_preset(cleaned).map(|preset| preset.id)
+}
+
 async fn prompt_optional_llm<R: SetupInput, W: Write>(
-    choice: &str,
+    provider_id: &str,
     server: &str,
     device_oauth: bool,
     manual_oauth: bool,
@@ -527,24 +579,6 @@ async fn prompt_optional_llm<R: SetupInput, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<Option<AgentLlmConfig>> {
-    let trimmed_choice = choice.trim();
-    let codex_option_num = SETUP_STANDARD_PROVIDER_IDS.len() + 1;
-    let provider_id = if let Ok(num) = trimmed_choice.parse::<usize>() {
-        if num >= 1 && num <= SETUP_STANDARD_PROVIDER_IDS.len() {
-            SETUP_STANDARD_PROVIDER_IDS[num - 1]
-        } else if num == codex_option_num {
-            OPENAI_CODEX_PROVIDER_ID
-        } else {
-            writeln!(writer, "  Unrecognized selection '{choice}' — skipping LLM setup.")?;
-            return Ok(None);
-        }
-    } else if let Some(preset) = find_llm_provider_preset(trimmed_choice) {
-        preset.id
-    } else {
-        writeln!(writer, "  Unrecognized selection '{choice}' — skipping LLM setup.")?;
-        return Ok(None);
-    };
-
     if provider_id == OPENAI_CODEX_PROVIDER_ID {
         let model_in = prompt_line(
             reader,
@@ -920,6 +954,31 @@ mod tests {
         assert_eq!(saved_multi.mounts[1].name, "papers");
         assert_eq!(saved_multi.vault_path, saved_multi.mounts[0].path);
 
+        // Token-only non-interactive re-link reuses saved mounts without re-specifying --path/--vault.
+        let relink_report = run_setup_wizard(
+            SetupOptions {
+                server: "https://kb.example.com".to_owned(),
+                token: Some("kbr_live_rotated_token_999999".to_owned()),
+                skip_llm: true,
+                install_service: Some(false),
+                non_interactive: true,
+                ..SetupOptions::default()
+            },
+            &layout,
+            Some(&dir),
+            &runner,
+            &mut reader,
+            &mut out,
+        )
+        .await
+        .expect("token-only non-interactive relink reuses existing mounts");
+        assert_eq!(relink_report.mounts.len(), 2);
+        let saved_relink = load_config(&cfg_path).expect("load relinked config");
+        assert_eq!(saved_relink.token, "kbr_live_rotated_token_999999");
+        assert_eq!(saved_relink.mounts.len(), 2);
+        assert_eq!(saved_relink.mounts[0].name, "notes");
+        assert_eq!(saved_relink.mounts[1].name, "papers");
+
         // Interactive setup with a typo in --vault retries interactively instead of aborting.
         let retry_input = format!("{}\n", vault.display());
         let mut retry_reader = BufReadInput(Cursor::new(retry_input.as_bytes()));
@@ -1020,6 +1079,15 @@ mod tests {
             "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
         );
         assert_eq!(llm_qwen.model, "qwen-flash");
+
+        // 3. Bracketed/punctuated menu numbers & codex-login aliases resolve cleanly to openai-codex.
+        assert_eq!(resolve_setup_llm_choice("12"), Some(OPENAI_CODEX_PROVIDER_ID));
+        assert_eq!(resolve_setup_llm_choice("[12]"), Some(OPENAI_CODEX_PROVIDER_ID));
+        assert_eq!(resolve_setup_llm_choice("12."), Some(OPENAI_CODEX_PROVIDER_ID));
+        assert_eq!(resolve_setup_llm_choice("codex-login"), Some(OPENAI_CODEX_PROVIDER_ID));
+        assert_eq!(resolve_setup_llm_choice("login-openai"), Some(OPENAI_CODEX_PROVIDER_ID));
+        assert_eq!(resolve_setup_llm_choice("codex"), Some(OPENAI_CODEX_PROVIDER_ID));
+        assert_eq!(resolve_setup_llm_choice("99"), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

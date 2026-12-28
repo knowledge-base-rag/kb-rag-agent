@@ -166,7 +166,10 @@ pub fn canonical_llm_provider_id(provider: &str) -> String {
         "tencent-tokenhub" | "tencent_tokenhub" | "tokenhub" | "lkeap" => "tencent-tokenhub".to_owned(),
         "volcano-ark" | "volcano_ark" | "volcengine" | "ark" => "volcano-ark".to_owned(),
         "fireworks" | "fireworks-ai" => "fireworks".to_owned(),
-        "openai-codex" | "codex" | "chatgpt" | "chatgpt-codex" => OPENAI_CODEX_PROVIDER_ID.to_owned(),
+        "openai-codex" | "codex" | "chatgpt" | "chatgpt-codex" | "codex-login" | "codex_login" | "login-openai"
+        | "login_openai" | "codex-oauth" | "codex_oauth" | "openai-oauth" | "openai_oauth" => {
+            OPENAI_CODEX_PROVIDER_ID.to_owned()
+        }
         other => other.to_owned(),
     }
 }

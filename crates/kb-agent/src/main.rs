@@ -943,7 +943,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
             path,
             vault,
         } => {
-            let resolved_mounts = resolve_cli_mounts(path, vault)?;
+            let resolved_mounts = resolve_link_mounts(&config_path, path, vault)?;
             let normalized_server = normalize_server_url(&server);
             let (
                 existing_llm,
@@ -4350,23 +4350,11 @@ fn format_mounts_summary(mounts: &[VaultMount]) -> String {
         .join(", ")
 }
 
-fn resolve_cli_mounts(path: Option<PathBuf>, vault_specs: Vec<String>) -> Result<Vec<VaultMount>> {
-    if !vault_specs.is_empty() {
-        return resolve_vault_mount_specs(&vault_specs);
-    }
-    if let Some(p) = path.or_else(env_vault_path) {
-        return canonicalize_and_validate_mounts(&[VaultMount {
-            name: String::new(),
-            path: p,
-        }]);
-    }
-    bail!("missing --vault or --path (or set KB_RAG_VAULT_PATH)")
-}
-
-fn resolve_mcp_mounts(
+fn resolve_mounts_with_config_fallback(
     config_path: &std::path::Path,
     path: Option<PathBuf>,
     vault_specs: Vec<String>,
+    missing_message: &str,
 ) -> Result<Vec<VaultMount>> {
     if !vault_specs.is_empty() {
         return resolve_vault_mount_specs(&vault_specs);
@@ -4382,7 +4370,33 @@ fn resolve_mcp_mounts(
         let mounts = cfg.resolved_mounts()?;
         return canonicalize_and_validate_mounts(&mounts);
     }
-    bail!("missing --vault (or run `kb-rag-agent link` first)")
+    bail!("{missing_message}")
+}
+
+fn resolve_link_mounts(
+    config_path: &std::path::Path,
+    path: Option<PathBuf>,
+    vault_specs: Vec<String>,
+) -> Result<Vec<VaultMount>> {
+    resolve_mounts_with_config_fallback(
+        config_path,
+        path,
+        vault_specs,
+        "missing --vault or --path (or set KB_RAG_VAULT_PATH)",
+    )
+}
+
+fn resolve_mcp_mounts(
+    config_path: &std::path::Path,
+    path: Option<PathBuf>,
+    vault_specs: Vec<String>,
+) -> Result<Vec<VaultMount>> {
+    resolve_mounts_with_config_fallback(
+        config_path,
+        path,
+        vault_specs,
+        "missing --vault (or run `kb-rag-agent link` first)",
+    )
 }
 
 fn resolve_staging_vault_path(config_path: &std::path::Path, vault: Option<&str>) -> Result<PathBuf> {
@@ -6350,6 +6364,45 @@ mod tests {
             resolve_staging_vault_path(&cfg_path, Some(papers.to_str().unwrap())).unwrap(),
             papers
         );
+
+        // 6. `resolve_link_mounts` reuses existing saved multi-root mounts when rotating token without --path/--vault.
+        let mut relink_cfg = AgentConfig {
+            server: "https://kb.example.com".to_owned(),
+            token: "kbr_live_old_token_123456".to_owned(),
+            vault_path: canon_notes.clone(),
+            mounts: Vec::new(),
+            previously_synced: false,
+            llm: None,
+            embeddings: None,
+            auto_update: None,
+            ingest_mode: None,
+            as_of_no_mtime_fallback: None,
+            adaptation: None,
+        };
+        relink_cfg
+            .apply_mounts(vec![
+                VaultMount {
+                    name: "notes".to_owned(),
+                    path: canon_notes.clone(),
+                },
+                VaultMount {
+                    name: "papers".to_owned(),
+                    path: canon_papers.clone(),
+                },
+            ])
+            .unwrap();
+        save_config(&cfg_path, &relink_cfg).unwrap();
+
+        let reused =
+            super::resolve_link_mounts(&cfg_path, None, Vec::new()).expect("reuses saved mounts on token rotation");
+        assert_eq!(reused.len(), 2);
+        assert_eq!(reused[0].name, "notes");
+        assert_eq!(reused[0].path, canon_notes);
+        assert_eq!(reused[1].name, "papers");
+        assert_eq!(reused[1].path, canon_papers);
+
+        let missing_cfg = dir.join("missing_config.json");
+        assert!(super::resolve_link_mounts(&missing_cfg, None, Vec::new()).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -42,6 +42,9 @@ param(
     [string]$LlmApiKey = '',
 
     [Parameter()]
+    [switch]$DeviceOAuth,
+
+    [Parameter()]
     [switch]$ManualOAuth,
 
     [Parameter()]
@@ -71,7 +74,33 @@ $InstalledExe = Join-Path $InstallDir 'kb-rag-agent.exe'
 $RunnerScript = Join-Path $InstallDir 'run-agent-hidden.ps1'
 $LogDir = Join-Path $InstallDir 'logs'
 $LogFile = Join-Path $LogDir 'agent.log'
-$IsInteractive = $AskServer.IsPresent -or [string]::IsNullOrWhiteSpace($Token) -or [string]::IsNullOrWhiteSpace($VaultPath)
+
+# Detect existing config.json up front so non-interactive relink calls omitting -VaultPath can reuse saved mounts
+$ExistingVaultPath = ''
+$ExistingHasMultiMounts = $false
+$ExistingLlmSummary = ''
+if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+    try {
+        $existingJson = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -ne $existingJson.PSObject.Properties['vault_path'] -and (-not [string]::IsNullOrWhiteSpace([string]$existingJson.vault_path))) {
+            $candidateVault = ([string]$existingJson.vault_path).Trim()
+            if (Test-Path -LiteralPath $candidateVault -PathType Container) {
+                $ExistingVaultPath = $candidateVault
+            }
+        }
+        if ($null -ne $existingJson.PSObject.Properties['mounts'] -and @($existingJson.mounts).Count -gt 0) {
+            $ExistingHasMultiMounts = $true
+        }
+        if ($null -ne $existingJson.PSObject.Properties['llm'] -and $null -ne $existingJson.llm -and (-not [string]::IsNullOrWhiteSpace([string]$existingJson.llm.provider))) {
+            $ExistingLlmSummary = "$($existingJson.llm.provider) ($($existingJson.llm.model))"
+        }
+    } catch {
+        # Ignore malformed existing config; user will re-enter values cleanly below.
+    }
+}
+
+$ReuseExistingMounts = $false
+$IsInteractive = $AskServer.IsPresent -or [string]::IsNullOrWhiteSpace($Token) -or ([string]::IsNullOrWhiteSpace($VaultPath) -and [string]::IsNullOrWhiteSpace($ExistingVaultPath))
 
 function Write-Header {
     Write-Host ''
@@ -100,18 +129,85 @@ function Test-ValidAgentToken {
 }
 
 function Select-VaultFolderDialog {
+    $owner = $null
+    $dialog = $null
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $owner = New-Object System.Windows.Forms.Form
+        $owner.TopMost = $true
+        $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+        $owner.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+        $owner.ShowInTaskbar = $false
         $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-        $dialog.Description = 'Select your Obsidian Vault folder (local drive or mapped NAS share)'
+        $dialog.Description = 'Select your Obsidian Vault or Markdown folder (local drive or mapped share)'
         $dialog.ShowNewFolderButton = $false
-        if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
             return $dialog.SelectedPath
         }
     } catch {
         # Headless or non-interactive session: fall back cleanly to console prompt.
+    } finally {
+        if ($null -ne $dialog) { $dialog.Dispose() }
+        if ($null -ne $owner) { $owner.Dispose() }
+        try {
+            if (-not ('KbRagWin32Focus' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class KbRagWin32Focus {
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+'@ -ErrorAction SilentlyContinue
+            }
+            $hwnd = [KbRagWin32Focus]::GetConsoleWindow()
+            if ($hwnd -ne [IntPtr]::Zero) {
+                [void][KbRagWin32Focus]::SetForegroundWindow($hwnd)
+            }
+        } catch {
+            # Best-effort focus restoration back to the setup console window.
+        }
     }
     return ''
+}
+
+function Add-DirToUserPath {
+    param([string]$DirPath)
+    try {
+        $normalized = $DirPath.TrimEnd('\')
+        $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $entries = @()
+        if (-not [string]::IsNullOrWhiteSpace($currentUserPath)) {
+            $entries = @($currentUserPath.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        }
+        $alreadyPresent = $false
+        foreach ($entry in $entries) {
+            if ($entry.Trim().TrimEnd('\').Equals($normalized, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $alreadyPresent = $true
+                break
+            }
+        }
+        if (-not $alreadyPresent) {
+            $nextPath = if ($entries.Count -gt 0) { ($entries -join ';') + ';' + $normalized } else { $normalized }
+            [Environment]::SetEnvironmentVariable('Path', $nextPath, 'User')
+        }
+        $sessionEntries = @()
+        if (-not [string]::IsNullOrWhiteSpace($env:Path)) {
+            $sessionEntries = @($env:Path.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        }
+        $inSession = $false
+        foreach ($entry in $sessionEntries) {
+            if ($entry.Trim().TrimEnd('\').Equals($normalized, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $inSession = $true
+                break
+            }
+        }
+        if (-not $inSession) {
+            $env:Path = if ($sessionEntries.Count -eq 0) { $normalized } else { "$env:Path;$normalized" }
+        }
+    } catch {
+        Write-Warning "Could not add '$DirPath' to user PATH: $($_.Exception.Message)"
+    }
 }
 
 function Protect-ConfigDirAcl {
@@ -329,7 +425,22 @@ while (-not (Test-ValidAgentToken $Token)) {
 }
 $Token = $Token.Trim()
 
-# 4. Collect & validate Vault Folder (folder picker dialog + console input for mapped/UNC NAS paths)
+# 4. Collect & validate Vault Folder (reuse existing config.json when re-linking, or show foreground folder picker)
+if ([string]::IsNullOrWhiteSpace($VaultPath) -and (-not [string]::IsNullOrWhiteSpace($ExistingVaultPath))) {
+    if ($IsInteractive) {
+        Write-Host "Step 2/3 - Existing notes folder found: $ExistingVaultPath" -ForegroundColor Green
+        $keepReply = (Read-Host '  Press Enter to keep this folder, or type a new path / "c" to browse').Trim().Trim('"')
+        if ([string]::IsNullOrWhiteSpace($keepReply)) {
+            $VaultPath = $ExistingVaultPath
+            $ReuseExistingMounts = $true
+        } elseif ($keepReply -notin @('c', 'C', 'choose', 'browse')) {
+            $VaultPath = $keepReply
+        }
+    } else {
+        $VaultPath = $ExistingVaultPath
+        $ReuseExistingMounts = $true
+    }
+}
 while ([string]::IsNullOrWhiteSpace($VaultPath) -or -not (Test-Path -LiteralPath $VaultPath -PathType Container)) {
     if (-not [string]::IsNullOrWhiteSpace($VaultPath)) {
         Write-Host "Folder not found: '$VaultPath'. Check drive letter or UNC share (e.g. Z:\ObsidianVault or \\nas\obsidian)." -ForegroundColor Yellow
@@ -337,7 +448,7 @@ while ([string]::IsNullOrWhiteSpace($VaultPath) -or -not (Test-Path -LiteralPath
     if (-not $IsInteractive) {
         throw "Invalid -VaultPath '$VaultPath'. Directory does not exist or is not accessible."
     }
-    Write-Host 'Step 2/3 - Choose your Obsidian Vault folder...' -ForegroundColor White
+    Write-Host 'Step 2/3 - Choose your Obsidian Vault or Markdown folder...' -ForegroundColor White
     $picked = Select-VaultFolderDialog
     if (-not [string]::IsNullOrWhiteSpace($picked)) {
         $VaultPath = $picked.Trim()
@@ -379,6 +490,14 @@ $LlmProviderAliases = @{
     'codex'            = 'openai-codex'
     'chatgpt'          = 'openai-codex'
     'chatgpt-codex'    = 'openai-codex'
+    'codex-login'      = 'openai-codex'
+    'codex_login'      = 'openai-codex'
+    'login-openai'     = 'openai-codex'
+    'login_openai'     = 'openai-codex'
+    'codex-oauth'      = 'openai-codex'
+    'codex_oauth'      = 'openai-codex'
+    'openai-oauth'     = 'openai-codex'
+    'openai_oauth'     = 'openai-codex'
 }
 $UseCodexOAuth = $false
 $LlmSummaryLabel = ''
@@ -410,6 +529,9 @@ $ConfigureLlm = (-not $SkipLlm) -and (
 if ($IsInteractive -and (-not $SkipLlm) -and (-not $ConfigureLlm)) {
     Write-Host ''
     Write-Host 'Step 3/3 (Optional) - Cross-Device Zero-Knowledge LLM Relay:' -ForegroundColor White
+    if (-not [string]::IsNullOrWhiteSpace($ExistingLlmSummary)) {
+        Write-Host "  Current saved LLM Relay: $ExistingLlmSummary (press Enter to keep it)." -ForegroundColor Green
+    }
     Write-Host '  Enter an LLM API key once here (or configure local Ollama / optional ChatGPT Codex OAuth)' -ForegroundColor DarkGray
     Write-Host '  so your phone, iPad & all browsers chat automatically. Credentials stay strictly on this PC.' -ForegroundColor DarkGray
     Write-Host '  Standard BYOK API keys & local models (recommended):' -ForegroundColor White
@@ -419,26 +541,38 @@ if ($IsInteractive -and (-not $SkipLlm) -and (-not $ConfigureLlm)) {
     }
     Write-Host '  Optional third-party subscription login:' -ForegroundColor White
     Write-Host '  [12] ChatGPT (Codex OAuth)      - Optional browser/device login under OpenAI Terms of Use' -ForegroundColor Green
-    $llmChoice = (Read-Host '  Choose LLM provider [number or id, Enter to skip for browser-only BYOK]').Trim()
-    if (-not [string]::IsNullOrWhiteSpace($llmChoice)) {
-        $chosenPreset = $null
-        $choiceLower = $llmChoice.ToLowerInvariant()
+    $llmPrompt = if (-not [string]::IsNullOrWhiteSpace($ExistingLlmSummary)) {
+        "  Type a number (1-12, e.g. 12 for ChatGPT Codex login) and press Enter [Enter to keep $ExistingLlmSummary]"
+    } else {
+        '  Type a number (1-12, e.g. 12 for ChatGPT Codex login) and press Enter [Enter to skip]'
+    }
+    $chosenPreset = $null
+    while ($true) {
+        $llmChoice = (Read-Host $llmPrompt).Trim()
+        if ([string]::IsNullOrWhiteSpace($llmChoice)) {
+            break
+        }
+        $normalizedChoice = $llmChoice.Trim().TrimStart('[').TrimEnd(']', '.', ')', ':').Trim()
+        $choiceLower = $normalizedChoice.ToLowerInvariant()
         if ($LlmProviderAliases.ContainsKey($choiceLower)) {
             $choiceLower = $LlmProviderAliases[$choiceLower]
         }
-        if ($LlmPresets.ContainsKey($llmChoice)) {
-            $chosenPreset = $LlmPresets[$llmChoice]
-        } else {
-            foreach ($entry in $LlmPresets.Values) {
-                if ($entry.id -eq $choiceLower) {
-                    $chosenPreset = $entry
-                    break
-                }
+        if ($LlmPresets.ContainsKey($normalizedChoice)) {
+            $chosenPreset = $LlmPresets[$normalizedChoice]
+            break
+        }
+        foreach ($entry in $LlmPresets.Values) {
+            if ($entry.id -eq $choiceLower) {
+                $chosenPreset = $entry
+                break
             }
         }
-        if ($null -eq $chosenPreset) {
-            $chosenPreset = $LlmPresets['11']
+        if ($null -ne $chosenPreset) {
+            break
         }
+        Write-Host "  Unrecognized selection '$llmChoice'. Type a number 1-12 (for example: 12) and press Enter, or press Enter to skip." -ForegroundColor Yellow
+    }
+    if ($null -ne $chosenPreset) {
 
         $LlmProvider = $chosenPreset.id
         $LlmSummaryLabel = $chosenPreset.label
@@ -521,10 +655,13 @@ New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 if ((Resolve-Path -LiteralPath $SourceExe).Path -ne (Join-Path (Resolve-Path -LiteralPath $InstallDir).Path 'kb-rag-agent.exe')) {
     Copy-Item -LiteralPath $SourceExe -Destination $InstalledExe -Force
 }
-$uninstallSrc = Join-Path $ScriptDir 'uninstall-windows.ps1'
-if ((Test-Path -LiteralPath $uninstallSrc -PathType Leaf) -and ((Split-Path -Parent $uninstallSrc) -ne $InstallDir)) {
-    Copy-Item -LiteralPath $uninstallSrc -Destination (Join-Path $InstallDir 'uninstall-windows.ps1') -Force
+foreach ($helperName in @('install-windows.ps1', 'Start-KB-RAG-Agent.cmd', 'uninstall-windows.ps1')) {
+    $helperSrc = Join-Path $ScriptDir $helperName
+    if ((Test-Path -LiteralPath $helperSrc -PathType Leaf) -and ((Split-Path -Parent $helperSrc) -ne $InstallDir)) {
+        Copy-Item -LiteralPath $helperSrc -Destination (Join-Path $InstallDir $helperName) -Force
+    }
 }
+Add-DirToUserPath -DirPath $InstallDir
 
 # 8. Link vault via kb-rag-agent.exe using environment variable so token never appears in CLI args/logs
 Write-Host ''
@@ -532,7 +669,11 @@ Write-Host 'Linking vault configuration...' -ForegroundColor White
 $prevEnvToken = $env:KB_RAG_TOKEN
 try {
     $env:KB_RAG_TOKEN = $Token
-    & $InstalledExe --config $ConfigPath link --server $Server --path $VaultPath
+    $linkArgs = @('--config', $ConfigPath, 'link', '--server', $Server)
+    if (-not ($ReuseExistingMounts -and $ExistingHasMultiMounts)) {
+        $linkArgs += @('--path', $VaultPath)
+    }
+    & $InstalledExe @linkArgs
     if ($LASTEXITCODE -ne 0) {
         throw "kb-rag-agent link failed with exit code $LASTEXITCODE."
     }
@@ -563,12 +704,19 @@ if ($ConfigureLlm) {
         if (-not [string]::IsNullOrWhiteSpace($LlmBaseUrl)) {
             $oauthArgs += @('--base-url', $LlmBaseUrl.Trim())
         }
+        if ($DeviceOAuth) {
+            $oauthArgs += '--device'
+        }
         if ($ManualOAuth) {
             $oauthArgs += '--manual'
         }
         & $InstalledExe @oauthArgs
         if ($LASTEXITCODE -ne 0) {
-            throw "kb-rag-agent login-openai failed with exit code $LASTEXITCODE. If port 1455 is busy, re-run with -ManualOAuth or run 'kb-rag-agent.exe login-openai --manual' later."
+            if (-not $IsInteractive) {
+                throw "kb-rag-agent login-openai failed with exit code $LASTEXITCODE."
+            }
+            Write-Warning "ChatGPT (Codex OAuth) sign-in did not finish (exit code $LASTEXITCODE). Continuing to start kb-rag-agent so your vault comes online — run '`"$InstalledExe`" login-openai --device' anytime later (hot-reloads automatically)."
+            $ConfigureLlm = $false
         }
     } else {
         Write-Host 'Saving local Agent LLM Relay configuration (key stays strictly on this PC)...' -ForegroundColor White
@@ -591,7 +739,11 @@ if ($ConfigureLlm) {
             }
             & $InstalledExe @llmArgs
             if ($LASTEXITCODE -ne 0) {
-                throw "kb-rag-agent configure-llm failed with exit code $LASTEXITCODE."
+                if (-not $IsInteractive) {
+                    throw "kb-rag-agent configure-llm failed with exit code $LASTEXITCODE."
+                }
+                Write-Warning "Local Agent LLM Relay configuration did not finish (exit code $LASTEXITCODE). Continuing to start kb-rag-agent — run '`"$InstalledExe`" configure-llm' anytime later."
+                $ConfigureLlm = $false
             }
         } finally {
             if ($null -eq $prevEnvLlmKey) {
@@ -684,6 +836,8 @@ if ($ConfigureLlm) {
     $displayLlm = if ([string]::IsNullOrWhiteSpace($LlmSummaryLabel)) { $LlmProvider } else { $LlmSummaryLabel }
     $effortNote = if ($UseCodexOAuth -and (-not [string]::IsNullOrWhiteSpace($LlmReasoningEffort))) { ", reasoning: $($LlmReasoningEffort.Trim())" } else { '' }
     Write-Host "  LLM Relay: $displayLlm ($LlmModel$effortNote) — active across phone, iPad & all browsers" -ForegroundColor Green
+} elseif (-not [string]::IsNullOrWhiteSpace($ExistingLlmSummary)) {
+    Write-Host "  LLM Relay: $ExistingLlmSummary (preserved from existing config)" -ForegroundColor Green
 } else {
     Write-Host '  LLM Relay: Not configured (use browser Model Settings or run configure-llm later)' -ForegroundColor DarkGray
 }

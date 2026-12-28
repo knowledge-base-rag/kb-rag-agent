@@ -98,8 +98,10 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
     $targetMarkerPath = Join-Path $InstallDir 'kb-rag-agent.exe.last-update-target'
     $failedVersionsPath = Join-Path $InstallDir 'kb-rag-agent.exe.failed-versions'
     $runnerPath = Join-Path $InstallDir 'run-agent-hidden.ps1'
+    $installScriptPath = Join-Path $InstallDir 'install-windows.ps1'
+    $startCmdPath = Join-Path $InstallDir 'Start-KB-RAG-Agent.cmd'
     $logsPath = Join-Path $InstallDir 'logs'
-    foreach ($item in @($exePath, $oldExePath, $newExePath, $failedExePath, $targetMarkerPath, $failedVersionsPath, $runnerPath, $logsPath)) {
+    foreach ($item in @($exePath, $oldExePath, $newExePath, $failedExePath, $targetMarkerPath, $failedVersionsPath, $runnerPath, $installScriptPath, $startCmdPath, $logsPath)) {
         if (Test-Path -LiteralPath $item) {
             Remove-Item -LiteralPath $item -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -112,6 +114,22 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
     } else {
         Write-Host "  Cleaned kb-rag-agent files from: $InstallDir" -ForegroundColor Green
     }
+}
+
+# 5. Remove $InstallDir from per-user PATH if present
+try {
+    $normalizedInstallDir = $InstallDir.TrimEnd('\')
+    $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (-not [string]::IsNullOrWhiteSpace($currentUserPath)) {
+        $entries = @($currentUserPath.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $filtered = @($entries | Where-Object { -not $_.Trim().TrimEnd('\').Equals($normalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase) })
+        if ($filtered.Count -ne $entries.Count) {
+            [Environment]::SetEnvironmentVariable('Path', ($filtered -join ';'), 'User')
+            Write-Host "  Removed '$InstallDir' from user PATH." -ForegroundColor Green
+        }
+    }
+} catch {
+    Write-Warning "Could not remove '$InstallDir' from user PATH: $($_.Exception.Message)"
 }
 
 Write-Host ''
