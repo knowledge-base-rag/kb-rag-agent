@@ -74,7 +74,33 @@ $InstalledExe = Join-Path $InstallDir 'kb-rag-agent.exe'
 $RunnerScript = Join-Path $InstallDir 'run-agent-hidden.ps1'
 $LogDir = Join-Path $InstallDir 'logs'
 $LogFile = Join-Path $LogDir 'agent.log'
-$IsInteractive = $AskServer.IsPresent -or [string]::IsNullOrWhiteSpace($Token) -or [string]::IsNullOrWhiteSpace($VaultPath)
+
+# Detect existing config.json up front so non-interactive relink calls omitting -VaultPath can reuse saved mounts
+$ExistingVaultPath = ''
+$ExistingHasMultiMounts = $false
+$ExistingLlmSummary = ''
+if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+    try {
+        $existingJson = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -ne $existingJson.PSObject.Properties['vault_path'] -and (-not [string]::IsNullOrWhiteSpace([string]$existingJson.vault_path))) {
+            $candidateVault = ([string]$existingJson.vault_path).Trim()
+            if (Test-Path -LiteralPath $candidateVault -PathType Container) {
+                $ExistingVaultPath = $candidateVault
+            }
+        }
+        if ($null -ne $existingJson.PSObject.Properties['mounts'] -and @($existingJson.mounts).Count -gt 0) {
+            $ExistingHasMultiMounts = $true
+        }
+        if ($null -ne $existingJson.PSObject.Properties['llm'] -and $null -ne $existingJson.llm -and (-not [string]::IsNullOrWhiteSpace([string]$existingJson.llm.provider))) {
+            $ExistingLlmSummary = "$($existingJson.llm.provider) ($($existingJson.llm.model))"
+        }
+    } catch {
+        # Ignore malformed existing config; user will re-enter values cleanly below.
+    }
+}
+
+$ReuseExistingMounts = $false
+$IsInteractive = $AskServer.IsPresent -or [string]::IsNullOrWhiteSpace($Token) -or ([string]::IsNullOrWhiteSpace($VaultPath) -and [string]::IsNullOrWhiteSpace($ExistingVaultPath))
 
 function Write-Header {
     Write-Host ''
@@ -152,7 +178,7 @@ function Add-DirToUserPath {
         $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         $entries = @()
         if (-not [string]::IsNullOrWhiteSpace($currentUserPath)) {
-            $entries = $currentUserPath.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+            $entries = @($currentUserPath.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         }
         $alreadyPresent = $false
         foreach ($entry in $entries) {
@@ -165,8 +191,19 @@ function Add-DirToUserPath {
             $nextPath = if ($entries.Count -gt 0) { ($entries -join ';') + ';' + $normalized } else { $normalized }
             [Environment]::SetEnvironmentVariable('Path', $nextPath, 'User')
         }
-        if (-not ($env:Path -and $env:Path.Split(';') | Where-Object { $_.Trim().TrimEnd('\').Equals($normalized, [System.StringComparison]::OrdinalIgnoreCase) })) {
-            $env:Path = if ([string]::IsNullOrWhiteSpace($env:Path)) { $normalized } else { "$env:Path;$normalized" }
+        $sessionEntries = @()
+        if (-not [string]::IsNullOrWhiteSpace($env:Path)) {
+            $sessionEntries = @($env:Path.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        }
+        $inSession = $false
+        foreach ($entry in $sessionEntries) {
+            if ($entry.Trim().TrimEnd('\').Equals($normalized, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $inSession = $true
+                break
+            }
+        }
+        if (-not $inSession) {
+            $env:Path = if ($sessionEntries.Count -eq 0) { $normalized } else { "$env:Path;$normalized" }
         }
     } catch {
         Write-Warning "Could not add '$DirPath' to user PATH: $($_.Exception.Message)"
@@ -388,26 +425,6 @@ while (-not (Test-ValidAgentToken $Token)) {
 }
 $Token = $Token.Trim()
 
-# 3b. Detect existing config.json so re-linking / rotating a key keeps the saved folder and AI config effortlessly
-$ExistingVaultPath = ''
-$ExistingLlmSummary = ''
-if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
-    try {
-        $existingJson = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($null -ne $existingJson.vault_path -and (-not [string]::IsNullOrWhiteSpace([string]$existingJson.vault_path))) {
-            $candidateVault = ([string]$existingJson.vault_path).Trim()
-            if (Test-Path -LiteralPath $candidateVault -PathType Container) {
-                $ExistingVaultPath = $candidateVault
-            }
-        }
-        if ($null -ne $existingJson.llm -and (-not [string]::IsNullOrWhiteSpace([string]$existingJson.llm.provider))) {
-            $ExistingLlmSummary = "$($existingJson.llm.provider) ($($existingJson.llm.model))"
-        }
-    } catch {
-        # Ignore malformed existing config; user will re-enter values cleanly below.
-    }
-}
-
 # 4. Collect & validate Vault Folder (reuse existing config.json when re-linking, or show foreground folder picker)
 if ([string]::IsNullOrWhiteSpace($VaultPath) -and (-not [string]::IsNullOrWhiteSpace($ExistingVaultPath))) {
     if ($IsInteractive) {
@@ -415,11 +432,13 @@ if ([string]::IsNullOrWhiteSpace($VaultPath) -and (-not [string]::IsNullOrWhiteS
         $keepReply = (Read-Host '  Press Enter to keep this folder, or type a new path / "c" to browse').Trim().Trim('"')
         if ([string]::IsNullOrWhiteSpace($keepReply)) {
             $VaultPath = $ExistingVaultPath
+            $ReuseExistingMounts = $true
         } elseif ($keepReply -notin @('c', 'C', 'choose', 'browse')) {
             $VaultPath = $keepReply
         }
     } else {
         $VaultPath = $ExistingVaultPath
+        $ReuseExistingMounts = $true
     }
 }
 while ([string]::IsNullOrWhiteSpace($VaultPath) -or -not (Test-Path -LiteralPath $VaultPath -PathType Container)) {
@@ -650,7 +669,11 @@ Write-Host 'Linking vault configuration...' -ForegroundColor White
 $prevEnvToken = $env:KB_RAG_TOKEN
 try {
     $env:KB_RAG_TOKEN = $Token
-    & $InstalledExe --config $ConfigPath link --server $Server --path $VaultPath
+    $linkArgs = @('--config', $ConfigPath, 'link', '--server', $Server)
+    if (-not ($ReuseExistingMounts -and $ExistingHasMultiMounts)) {
+        $linkArgs += @('--path', $VaultPath)
+    }
+    & $InstalledExe @linkArgs
     if ($LASTEXITCODE -ne 0) {
         throw "kb-rag-agent link failed with exit code $LASTEXITCODE."
     }
@@ -689,6 +712,9 @@ if ($ConfigureLlm) {
         }
         & $InstalledExe @oauthArgs
         if ($LASTEXITCODE -ne 0) {
+            if (-not $IsInteractive) {
+                throw "kb-rag-agent login-openai failed with exit code $LASTEXITCODE."
+            }
             Write-Warning "ChatGPT (Codex OAuth) sign-in did not finish (exit code $LASTEXITCODE). Continuing to start kb-rag-agent so your vault comes online — run '`"$InstalledExe`" login-openai --device' anytime later (hot-reloads automatically)."
             $ConfigureLlm = $false
         }
@@ -713,6 +739,9 @@ if ($ConfigureLlm) {
             }
             & $InstalledExe @llmArgs
             if ($LASTEXITCODE -ne 0) {
+                if (-not $IsInteractive) {
+                    throw "kb-rag-agent configure-llm failed with exit code $LASTEXITCODE."
+                }
                 Write-Warning "Local Agent LLM Relay configuration did not finish (exit code $LASTEXITCODE). Continuing to start kb-rag-agent — run '`"$InstalledExe`" configure-llm' anytime later."
                 $ConfigureLlm = $false
             }
@@ -807,6 +836,8 @@ if ($ConfigureLlm) {
     $displayLlm = if ([string]::IsNullOrWhiteSpace($LlmSummaryLabel)) { $LlmProvider } else { $LlmSummaryLabel }
     $effortNote = if ($UseCodexOAuth -and (-not [string]::IsNullOrWhiteSpace($LlmReasoningEffort))) { ", reasoning: $($LlmReasoningEffort.Trim())" } else { '' }
     Write-Host "  LLM Relay: $displayLlm ($LlmModel$effortNote) — active across phone, iPad & all browsers" -ForegroundColor Green
+} elseif (-not [string]::IsNullOrWhiteSpace($ExistingLlmSummary)) {
+    Write-Host "  LLM Relay: $ExistingLlmSummary (preserved from existing config)" -ForegroundColor Green
 } else {
     Write-Host '  LLM Relay: Not configured (use browser Model Settings or run configure-llm later)' -ForegroundColor DarkGray
 }

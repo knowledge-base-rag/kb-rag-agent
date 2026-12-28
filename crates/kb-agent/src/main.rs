@@ -4350,10 +4350,11 @@ fn format_mounts_summary(mounts: &[VaultMount]) -> String {
         .join(", ")
 }
 
-fn resolve_link_mounts(
+fn resolve_mounts_with_config_fallback(
     config_path: &std::path::Path,
     path: Option<PathBuf>,
     vault_specs: Vec<String>,
+    missing_message: &str,
 ) -> Result<Vec<VaultMount>> {
     if !vault_specs.is_empty() {
         return resolve_vault_mount_specs(&vault_specs);
@@ -4369,7 +4370,20 @@ fn resolve_link_mounts(
         let mounts = cfg.resolved_mounts()?;
         return canonicalize_and_validate_mounts(&mounts);
     }
-    bail!("missing --vault or --path (or set KB_RAG_VAULT_PATH)")
+    bail!("{missing_message}")
+}
+
+fn resolve_link_mounts(
+    config_path: &std::path::Path,
+    path: Option<PathBuf>,
+    vault_specs: Vec<String>,
+) -> Result<Vec<VaultMount>> {
+    resolve_mounts_with_config_fallback(
+        config_path,
+        path,
+        vault_specs,
+        "missing --vault or --path (or set KB_RAG_VAULT_PATH)",
+    )
 }
 
 fn resolve_mcp_mounts(
@@ -4377,21 +4391,12 @@ fn resolve_mcp_mounts(
     path: Option<PathBuf>,
     vault_specs: Vec<String>,
 ) -> Result<Vec<VaultMount>> {
-    if !vault_specs.is_empty() {
-        return resolve_vault_mount_specs(&vault_specs);
-    }
-    if let Some(p) = path.or_else(env_vault_path) {
-        return canonicalize_and_validate_mounts(&[VaultMount {
-            name: String::new(),
-            path: p,
-        }]);
-    }
-    if config_path.exists() {
-        let cfg = load_config(config_path)?;
-        let mounts = cfg.resolved_mounts()?;
-        return canonicalize_and_validate_mounts(&mounts);
-    }
-    bail!("missing --vault (or run `kb-rag-agent link` first)")
+    resolve_mounts_with_config_fallback(
+        config_path,
+        path,
+        vault_specs,
+        "missing --vault (or run `kb-rag-agent link` first)",
+    )
 }
 
 fn resolve_staging_vault_path(config_path: &std::path::Path, vault: Option<&str>) -> Result<PathBuf> {
