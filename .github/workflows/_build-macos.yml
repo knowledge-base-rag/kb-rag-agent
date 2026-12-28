@@ -1,0 +1,280 @@
+name: Build macOS release binaries (reusable)
+
+on:
+    workflow_call:
+        inputs:
+            runner:
+                description: 'GitHub-hosted macOS runner label (e.g. macos-15, macos-15-intel, macos-latest, macos-26)'
+                required: true
+                type: string
+            docker_version:
+                description: 'Normalized release version (without leading v or agent-v)'
+                required: true
+                type: string
+            timeout_minutes:
+                description: 'Job timeout in minutes'
+                required: false
+                default: 60
+                type: number
+        secrets:
+            MACOS_SIGNING_CERT_P12:
+                required: false
+            MACOS_SIGNING_CERT_PASSWORD:
+                required: false
+            MACOS_SIGNING_IDENTITY:
+                required: false
+            APPLE_ID:
+                required: false
+            APPLE_APP_PASSWORD:
+                required: false
+            APPLE_TEAM_ID:
+                required: false
+
+permissions:
+    contents: read
+
+env:
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: 0
+
+jobs:
+    build:
+        name: Build macOS (aarch64 + x86_64) on ${{ inputs.runner }}
+        runs-on: ${{ inputs.runner }}
+        timeout-minutes: ${{ inputs.timeout_minutes }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+              with:
+                  toolchain: stable
+                  targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  prefix-key: v2-rust
+                  shared-key: release-${{ inputs.runner }}
+                  cache-on-failure: true
+
+            - name: Validate Unix installer script
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  bash -n packaging/unix/install.sh
+
+            - name: Run native macOS unit tests
+              env:
+                  CARGO_PROFILE_DEV_DEBUG: '0'
+                  CARGO_PROFILE_TEST_DEBUG: '0'
+                  CARGO_PROFILE_DEV_STRIP: 'symbols'
+                  CARGO_PROFILE_TEST_STRIP: 'symbols'
+              run: cargo test --locked -p kb-sync -p kb-vault -p kb-agent
+
+            - name: Build release binary (aarch64-apple-darwin)
+              env:
+                  KB_RAG_AGENT_RELEASE_VERSION: ${{ inputs.docker_version }}
+              run: cargo build --release --locked --target aarch64-apple-darwin -p kb-agent --bin kb-rag-agent
+
+            - name: Build release binary (x86_64-apple-darwin)
+              env:
+                  KB_RAG_AGENT_RELEASE_VERSION: ${{ inputs.docker_version }}
+              run: cargo build --release --locked --target x86_64-apple-darwin -p kb-agent --bin kb-rag-agent
+
+            - name: Strip and verify macOS release binaries before optional signing
+              shell: bash
+              env:
+                  EXPECTED_VERSION: ${{ inputs.docker_version }}
+              run: |
+                  set -euo pipefail
+
+                  HOST_ARCH="$(uname -m)"
+                  VERIFIED_NATIVE=0
+
+                  for ENTRY in \
+                      "aarch64-apple-darwin:arm64" \
+                      "x86_64-apple-darwin:x86_64"; do
+                      IFS=':' read -r TARGET EXPECTED_ARCH <<< "$ENTRY"
+                      BIN_PATH="target/${TARGET}/release/kb-rag-agent"
+
+                      strip -x "$BIN_PATH"
+                      file "$BIN_PATH"
+                      lipo -info "$BIN_PATH"
+
+                      ACTUAL_ARCH="$(lipo -archs "$BIN_PATH")"
+                      if [ "$ACTUAL_ARCH" != "$EXPECTED_ARCH" ]; then
+                          echo "::error::Expected architecture '${EXPECTED_ARCH}' for ${BIN_PATH}, got '${ACTUAL_ARCH}'"
+                          exit 1
+                      fi
+
+                      if [ "$EXPECTED_ARCH" = "$HOST_ARCH" ]; then
+                          VERSION_OUT="$("$BIN_PATH" --version)"
+                          echo "Built binary version (${TARGET} on ${HOST_ARCH}): $VERSION_OUT"
+                          if ! grep -Fq "$EXPECTED_VERSION" <<< "$VERSION_OUT"; then
+                              echo "::error::Expected binary version '$EXPECTED_VERSION', got '$VERSION_OUT'"
+                              exit 1
+                          fi
+                          VERIFIED_NATIVE=1
+                      fi
+                  done
+
+                  if [ "$VERIFIED_NATIVE" -ne 1 ]; then
+                      echo "::error::Did not verify --version for native host architecture '${HOST_ARCH}'"
+                      exit 1
+                  fi
+
+            # Conditional macOS Developer ID signing & notarization (stays green when secrets are unset).
+            # Provision MACOS_SIGNING_CERT_P12 (+ MACOS_SIGNING_CERT_PASSWORD, optional MACOS_SIGNING_IDENTITY)
+            # and APPLE_ID / APPLE_APP_PASSWORD / APPLE_TEAM_ID repository secrets to enable signed/notarized releases.
+            - name: Sign and notarize macOS binaries (conditional on secrets)
+              shell: bash
+              env:
+                  MACOS_SIGNING_CERT_P12: ${{ secrets.MACOS_SIGNING_CERT_P12 }}
+                  MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+                  MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+                  APPLE_ID: ${{ secrets.APPLE_ID }}
+                  APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+                  APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+              run: |
+                  set -euo pipefail
+                  if [ -z "${MACOS_SIGNING_CERT_P12:-}" ]; then
+                      echo "Skipping macOS Developer ID signing: MACOS_SIGNING_CERT_P12 secret is not configured."
+                      exit 0
+                  fi
+
+                  WORK_DIR="$(mktemp -d)"
+                  KEYCHAIN_PATH="${WORK_DIR}/kb-rag-signing.keychain-db"
+                  KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+                  P12_PATH="${WORK_DIR}/cert.p12"
+
+                  cleanup() {
+                      security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+                      rm -rf "$WORK_DIR"
+                  }
+                  trap cleanup EXIT
+
+                  printf '%s' "$MACOS_SIGNING_CERT_P12" | base64 --decode > "$P12_PATH"
+                  security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+                  security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+                  security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+                  security import "$P12_PATH" \
+                      -k "$KEYCHAIN_PATH" \
+                      -P "${MACOS_SIGNING_CERT_PASSWORD:-}" \
+                      -T /usr/bin/codesign \
+                      -T /usr/bin/security
+                  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+                  security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+                  SIGN_IDENTITY="${MACOS_SIGNING_IDENTITY:-}"
+                  if [ -z "$SIGN_IDENTITY" ]; then
+                      SIGN_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
+                  fi
+                  if [ -z "$SIGN_IDENTITY" ]; then
+                      echo "::error::Could not find a 'Developer ID Application' identity in MACOS_SIGNING_CERT_P12."
+                      exit 1
+                  fi
+
+                  for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+                      BIN_PATH="target/${TARGET}/release/kb-rag-agent"
+                      codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" "$BIN_PATH"
+                      codesign --verify --strict --verbose=2 "$BIN_PATH"
+
+                      if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+                          NOTARY_ZIP="${WORK_DIR}/kb-rag-agent-${TARGET}-notary.zip"
+                          NOTARY_JSON="${WORK_DIR}/notary-result-${TARGET}.json"
+                          rm -f "$NOTARY_ZIP" "$NOTARY_JSON"
+                          ditto -c -k --keepParent "$BIN_PATH" "$NOTARY_ZIP"
+                          xcrun notarytool submit "$NOTARY_ZIP" \
+                              --apple-id "$APPLE_ID" \
+                              --password "$APPLE_APP_PASSWORD" \
+                              --team-id "$APPLE_TEAM_ID" \
+                              --output-format json \
+                              --wait > "$NOTARY_JSON"
+                          NOTARY_STATUS="$(jq -r '.status // empty' "$NOTARY_JSON")"
+                          NOTARY_ID="$(jq -r '.id // empty' "$NOTARY_JSON")"
+                          echo "Apple notarization result (${TARGET}): id=${NOTARY_ID:-unknown}, status=${NOTARY_STATUS:-unknown}"
+                          if [ "$NOTARY_STATUS" != "Accepted" ]; then
+                              echo "::error::Apple notarization failed for ${TARGET} with status '${NOTARY_STATUS:-unknown}' (submission id: ${NOTARY_ID:-unknown})."
+                              cat "$NOTARY_JSON"
+                              exit 1
+                          fi
+                          rm -f "$NOTARY_ZIP" "$NOTARY_JSON"
+                          echo "macOS binary (${TARGET}) notarized cleanly via Apple notarytool (ticket published online for Gatekeeper)."
+                      else
+                          echo "Signed ${TARGET} with Developer ID; skipping Apple notarization because APPLE_ID/APPLE_APP_PASSWORD/APPLE_TEAM_ID are not all configured."
+                      fi
+                  done
+
+            - name: Package macOS archives
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  rm -rf dist/stage dist/release
+
+                  VERIFY_ROOT="$(mktemp -d)"
+                  trap 'rm -rf "$VERIFY_ROOT" dist/stage' EXIT
+
+                  for ENTRY in \
+                      "aarch64-apple-darwin:macos-aarch64:arm64" \
+                      "x86_64-apple-darwin:macos-x86_64:x86_64"; do
+                      IFS=':' read -r TARGET LABEL EXPECTED_ARCH <<< "$ENTRY"
+                      BIN_PATH="target/${TARGET}/release/kb-rag-agent"
+                      STAGE_DIR="dist/stage"
+                      RELEASE_DIR="dist/release/${LABEL}"
+                      ARCHIVE_PATH="${RELEASE_DIR}/kb-rag-agent-${LABEL}.tar.gz"
+                      RAW_GZ_PATH="${RELEASE_DIR}/kb-rag-agent-${LABEL}.gz"
+
+                      rm -rf "$STAGE_DIR"
+                      mkdir -p "$STAGE_DIR" "$RELEASE_DIR"
+                      cp "$BIN_PATH" "${STAGE_DIR}/kb-rag-agent"
+                      chmod 0755 "${STAGE_DIR}/kb-rag-agent"
+                      cp packaging/unix/install.sh "${STAGE_DIR}/install.sh"
+                      chmod 0755 "${STAGE_DIR}/install.sh"
+                      cp packaging/unix/README-Unix.txt "${STAGE_DIR}/README-Unix.txt"
+
+                      STAGED_ARCH="$(lipo -archs "${STAGE_DIR}/kb-rag-agent")"
+                      if [ "$STAGED_ARCH" != "$EXPECTED_ARCH" ]; then
+                          echo "::error::Staged binary arch mismatch for ${LABEL}: expected '${EXPECTED_ARCH}', got '${STAGED_ARCH}'"
+                          exit 1
+                      fi
+
+                      COPYFILE_DISABLE=1 tar -C "$STAGE_DIR" -czf "$ARCHIVE_PATH" kb-rag-agent install.sh README-Unix.txt
+                      gzip -n -9 -c "${STAGE_DIR}/kb-rag-agent" > "$RAW_GZ_PATH"
+                      rm -rf "$STAGE_DIR"
+
+                      VERIFY_DIR="${VERIFY_ROOT}/${LABEL}"
+                      mkdir -p "$VERIFY_DIR"
+                      tar -C "$VERIFY_DIR" -xzf "$ARCHIVE_PATH" kb-rag-agent
+                      TAR_ARCH="$(lipo -archs "${VERIFY_DIR}/kb-rag-agent")"
+                      gzip -dc "$RAW_GZ_PATH" > "${VERIFY_DIR}/kb-rag-agent-raw"
+                      RAW_ARCH="$(lipo -archs "${VERIFY_DIR}/kb-rag-agent-raw")"
+
+                      if [ "$TAR_ARCH" != "$EXPECTED_ARCH" ] || [ "$RAW_ARCH" != "$EXPECTED_ARCH" ]; then
+                          echo "::error::Packaged archive arch mismatch for ${LABEL}: expected '${EXPECTED_ARCH}', tar='${TAR_ARCH}', raw_gz='${RAW_ARCH}'"
+                          exit 1
+                      fi
+                  done
+
+            - name: Upload macOS aarch64 release archive artifact
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: archive-macos-aarch64
+                  path: dist/release/macos-aarch64/*
+                  if-no-files-found: error
+                  overwrite: true
+
+            - name: Upload macOS x86_64 release archive artifact
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: archive-macos-x86_64
+                  path: dist/release/macos-x86_64/*
+                  if-no-files-found: error
+                  overwrite: true
+
+            - name: Slim unused dependency C-ABI libraries before cache save
+              if: always() && !cancelled()
+              continue-on-error: true
+              shell: bash
+              run: |
+                  if [ -f scripts/ci-stub-unused-dep-libs.sh ]; then
+                      ./scripts/ci-stub-unused-dep-libs.sh
+                  fi
