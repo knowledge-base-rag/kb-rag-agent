@@ -1101,15 +1101,36 @@ fn effective_char_width(ch: &TextChar, row_font_size: f32) -> f32 {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RowSpanFragment<'a> {
+    text: &'a str,
+    x: f32,
+    width: f32,
+}
+
 /// Join baseline-aligned `TextSpan`s left-to-right while inserting an inter-word space ONLY when
 /// separated by an explicit whitespace boundary or a horizontal gap >= `word_space_threshold`.
 fn join_row_spans_with_spacing(sorted_spans: &[&TextSpan], word_space_threshold: f32) -> String {
+    join_row_span_fragments_with_spacing(
+        sorted_spans.iter().map(|span| RowSpanFragment {
+            text: span.text.as_str(),
+            x: span.bbox.x,
+            width: span.bbox.width,
+        }),
+        word_space_threshold,
+    )
+}
+
+fn join_row_span_fragments_with_spacing<'a>(
+    sorted_spans: impl IntoIterator<Item = RowSpanFragment<'a>>,
+    word_space_threshold: f32,
+) -> String {
     let mut out = String::new();
     let mut prev_end_x: Option<f32> = None;
     let mut prev_ended_ws = false;
 
-    for &span in sorted_spans {
-        let raw = span.text.as_str();
+    for span in sorted_spans {
+        let raw = span.text;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -1118,13 +1139,13 @@ fn join_row_spans_with_spacing(sorted_spans: &[&TextSpan], word_space_threshold:
         let ends_ws = raw.chars().last().is_some_and(char::is_whitespace);
 
         if let Some(prev_x) = prev_end_x {
-            let gap = span.bbox.x - prev_x;
+            let gap = span.x - prev_x;
             if prev_ended_ws || starts_ws || gap >= word_space_threshold {
                 out.push(' ');
             }
         }
         out.push_str(trimmed);
-        let span_end = span.bbox.x + span.bbox.width.max(0.0);
+        let span_end = span.x + span.width.max(0.0);
         prev_end_x = Some(prev_end_x.map_or(span_end, |p| p.max(span_end)));
         prev_ended_ws = ends_ws;
     }
@@ -1554,46 +1575,25 @@ Item 1: Dual-Socket EPYC Chassis (Qty 2) - Subtotal $14,400 Item 2: Enterprise N
 
     #[test]
     fn join_row_spans_with_spacing_preserves_touching_word_fragments() {
-        use pdf_oxide::geometry::Rect;
-        use pdf_oxide::layout::{Color, FontWeight};
-
-        let make_span = |text: &str, x: f32, width: f32| TextSpan {
-            artifact_type: None,
-            text: text.to_owned(),
-            bbox: Rect::new(x, 700.0, width, 11.0),
-            font_name: "Helvetica".to_owned(),
-            font_size: 11.0,
-            font_weight: FontWeight::Normal,
-            is_italic: false,
-            is_monospace: false,
-            color: Color::black(),
-            mcid: None,
-            mcid_scope: None,
-            sequence: 0,
-            split_boundary_before: false,
-            offset_semantic: false,
-            char_spacing: 0.0,
-            word_spacing: 0.0,
-            horizontal_scaling: 100.0,
-            primary_detected: false,
-            char_widths: Vec::new(),
-            char_x_offsets: Vec::new(),
-            heading_level: None,
-            wmode: 0,
-            text_rise: 0.0,
-            rtl_draw_logical: false,
-            mirrored: false,
-            page_rotation_applied: 0,
-            rotation_degrees: 0.0,
-            provenance: None,
-        };
+        let make_span = |text, x, width| RowSpanFragment { text, x, width };
 
         let s1 = make_span("Dual-", 54.0, 26.0);
         let s2 = make_span("Socket", 80.2, 34.0); // touching span (gap 0.2pt) -> no bogus space!
         let s3 = make_span("$", 118.0, 6.0); // normal word gap (3.8pt) -> space before '$'
         let s4 = make_span("14,400", 124.1, 34.0); // touching span (gap 0.1pt) -> no bogus space!
 
-        let joined = join_row_spans_with_spacing(&[&s1, &s2, &s3, &s4], 1.98);
+        let joined = join_row_span_fragments_with_spacing([s1, s2, s3, s4], 1.98);
         assert_eq!(joined, "Dual-Socket $14,400");
+
+        let with_ws = join_row_span_fragments_with_spacing(
+            [
+                make_span("   ", 0.0, 4.0),
+                make_span("Hello ", 4.0, 24.0),
+                make_span("world", 28.1, 24.0), // touching, but prior span ended with whitespace
+                make_span(" !", 52.2, 6.0),     // touching, but current span starts with whitespace
+            ],
+            1.98,
+        );
+        assert_eq!(with_ws, "Hello world !");
     }
 }
