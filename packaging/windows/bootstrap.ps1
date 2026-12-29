@@ -284,8 +284,8 @@ try {
 
     $global:LASTEXITCODE = 0
     & $installerScript @installerParams
-    if ($LASTEXITCODE -ne 0) {
-        throw "install-windows.ps1 exited with code $LASTEXITCODE."
+    if ($global:LASTEXITCODE -ne 0) {
+        throw "install-windows.ps1 exited with code $global:LASTEXITCODE."
     }
 } finally {
     $Token = ''

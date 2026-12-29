@@ -77,9 +77,9 @@ function Invoke-ProcessCapture {
     }
 }
 
-function Get-BootstrapTempDirs {
+function Get-BootstrapTempDirCount {
     $tmp = [System.IO.Path]::GetTempPath()
-    return @(Get-ChildItem -LiteralPath $tmp -Directory -Filter 'kb-rag-agent-bootstrap-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    return [int](@(Get-ChildItem -LiteralPath $tmp -Directory -Filter 'kb-rag-agent-bootstrap-*' -ErrorAction SilentlyContinue).Count)
 }
 
 Write-Host "Running Windows packaging tests under PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))..." -ForegroundColor Cyan
@@ -89,7 +89,7 @@ foreach ($script in @($BootstrapPath, $InstallPath, $UninstallPath, $SelfPath)) 
     $tokens = $null
     $errors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
-    if ($errors -and $errors.Count -gt 0) {
+    if (@($errors).Count -gt 0) {
         $msg = ($errors | ForEach-Object { $_.ToString() }) -join '; '
         throw "PowerShell syntax error in ${script}: $msg"
     }
@@ -161,6 +161,37 @@ $payload = [ordered]@{
     $badSumsBytes = [System.Text.Encoding]::UTF8.GetBytes("$wrongHash  kb-rag-agent-windows-x86_64.zip`n")
     $missingEntrySumsBytes = [System.Text.Encoding]::UTF8.GetBytes("$validHash  kb-rag-agent-linux-x86_64.tar.gz`n")
 
+    # Additional fixture ZIPs for installer exit-code propagation and soft-recovered $LASTEXITCODE reset
+    $failStageDir = Join-Path $workRoot 'zip-stage-fail'
+    New-Item -ItemType Directory -Path $failStageDir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $failStageDir 'kb-rag-agent.exe'), 'dummy-exe', [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText((Join-Path $failStageDir 'install-windows.ps1'), "param([string]`$Server = '', [string]`$Token = '')`nexit 1`n", [System.Text.Encoding]::ASCII)
+    $failZipPath = Join-Path $workRoot 'fail.zip'
+    Compress-Archive -Path (Join-Path $failStageDir '*') -DestinationPath $failZipPath -Force
+    $failZipBytes = [System.IO.File]::ReadAllBytes($failZipPath)
+    $failHash = (Get-FileHash -LiteralPath $failZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $failSumsBytes = [System.Text.Encoding]::UTF8.GetBytes("$failHash  kb-rag-agent-windows-x86_64.zip`n")
+
+    $recoverStageDir = Join-Path $workRoot 'zip-stage-recover'
+    New-Item -ItemType Directory -Path $recoverStageDir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $recoverStageDir 'kb-rag-agent.exe'), 'dummy-exe', [System.Text.Encoding]::ASCII)
+    $recoverStub = @'
+param([string]$Server = '', [string]$Token = '')
+& cmd.exe /c 'exit 7'
+if ($LASTEXITCODE -ne 7) {
+    throw "Expected cmd.exe to set LASTEXITCODE=7, got $LASTEXITCODE"
+}
+$global:LASTEXITCODE = 0
+[System.IO.File]::WriteAllText($env:KB_RAG_TEST_CAPTURE_FILE, 'recovered', [System.Text.Encoding]::ASCII)
+$global:LASTEXITCODE = 0
+'@
+    [System.IO.File]::WriteAllText((Join-Path $recoverStageDir 'install-windows.ps1'), $recoverStub, [System.Text.Encoding]::ASCII)
+    $recoverZipPath = Join-Path $workRoot 'recover.zip'
+    Compress-Archive -Path (Join-Path $recoverStageDir '*') -DestinationPath $recoverZipPath -Force
+    $recoverZipBytes = [System.IO.File]::ReadAllBytes($recoverZipPath)
+    $recoverHash = (Get-FileHash -LiteralPath $recoverZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $recoverSumsBytes = [System.Text.Encoding]::UTF8.GetBytes("$recoverHash  kb-rag-agent-windows-x86_64.zip`n")
+
     $routes = @{
         '/valid/kb-rag-agent-windows-x86_64.zip'         = $validZipBytes
         '/valid/SHA256SUMS.txt'                          = $validSumsBytes
@@ -168,6 +199,10 @@ $payload = [ordered]@{
         '/bad-hash/SHA256SUMS.txt'                       = $badSumsBytes
         '/missing-entry/kb-rag-agent-windows-x86_64.zip' = $validZipBytes
         '/missing-entry/SHA256SUMS.txt'                  = $missingEntrySumsBytes
+        '/installer-fail/kb-rag-agent-windows-x86_64.zip' = $failZipBytes
+        '/installer-fail/SHA256SUMS.txt'                  = $failSumsBytes
+        '/installer-recover/kb-rag-agent-windows-x86_64.zip' = $recoverZipBytes
+        '/installer-recover/SHA256SUMS.txt'                  = $recoverSumsBytes
     }
 
     $tcp = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
@@ -210,7 +245,7 @@ $payload = [ordered]@{
     $serverAsync = $serverPs.BeginInvoke()
 
     # Test 1: Direct -File invocation + full parameter forwarding + temp cleanup
-    $beforeDirs = Get-BootstrapTempDirs
+    $beforeDirCount = Get-BootstrapTempDirCount
     $capture1 = Join-Path $workRoot 'capture-file.json'
     $env:KB_RAG_TEST_CAPTURE_FILE = $capture1
     & $BootstrapPath `
@@ -231,8 +266,8 @@ $payload = [ordered]@{
     Assert-True ($c1.runNow -eq $true) 'Expected RunNow=$true.'
     Assert-True ($c1.skipLlm -eq $true) 'Expected SkipLlm=$true.'
     Assert-True ($c1.exeExists -eq $true) 'Expected kb-rag-agent.exe alongside extracted install-windows.ps1.'
-    $afterDirs1 = Get-BootstrapTempDirs
-    Assert-True ($afterDirs1.Count -eq $beforeDirs.Count) 'bootstrap.ps1 left a temporary directory behind after direct -File run.'
+    $afterDirCount1 = Get-BootstrapTempDirCount
+    Assert-True ($afterDirCount1 -eq $beforeDirCount) "bootstrap.ps1 left a temporary directory behind after direct -File run (before=$beforeDirCount, after=$afterDirCount1)."
     Write-Host '  [PASS] bootstrap.ps1 direct -File execution, checksum verification, parameter forwarding & cleanup' -ForegroundColor Green
 
     # Test 2: One-liner `iex "& { $(...) } ..."` invocation matching ConnectVaultModal.tsx
@@ -248,8 +283,8 @@ $payload = [ordered]@{
     Assert-True ($c2.runNow -eq $true) 'Expected one-liner RunNow=$true.'
     Assert-True ($c2.skipLlm -eq $false) 'Expected SkipLlm=$false when omitted.'
     Assert-True (-not (@($c2.boundKeys) -contains 'SkipLlm')) 'Omitted -SkipLlm switch should not be bound on install-windows.ps1.'
-    $afterDirs2 = Get-BootstrapTempDirs
-    Assert-True ($afterDirs2.Count -eq $beforeDirs.Count) 'bootstrap.ps1 left a temporary directory behind after one-liner run.'
+    $afterDirCount2 = Get-BootstrapTempDirCount
+    Assert-True ($afterDirCount2 -eq $beforeDirCount) "bootstrap.ps1 left a temporary directory behind after one-liner run (before=$beforeDirCount, after=$afterDirCount2)."
     Write-Host '  [PASS] bootstrap.ps1 one-liner iex "& { $(...) } ..." execution & default server forwarding' -ForegroundColor Green
 
     # Test 3: Strict SHA-256 mismatch aborts BEFORE extraction and cleans up temp dir
@@ -263,8 +298,8 @@ $payload = [ordered]@{
     }
     Assert-True ($mismatchError -match 'SHA-256 checksum mismatch') "Expected SHA-256 mismatch error, got: '$mismatchError'."
     Assert-True (-not (Test-Path -LiteralPath $capture3)) 'Stub installer must NEVER execute on SHA-256 checksum mismatch.'
-    $afterDirs3 = Get-BootstrapTempDirs
-    Assert-True ($afterDirs3.Count -eq $beforeDirs.Count) 'bootstrap.ps1 left a temporary directory behind after checksum failure.'
+    $afterDirCount3 = Get-BootstrapTempDirCount
+    Assert-True ($afterDirCount3 -eq $beforeDirCount) "bootstrap.ps1 left a temporary directory behind after checksum failure (before=$beforeDirCount, after=$afterDirCount3)."
     Write-Host '  [PASS] bootstrap.ps1 aborts before extraction on SHA-256 mismatch & cleans temp dir' -ForegroundColor Green
 
     # Test 4: Missing archive entry in SHA256SUMS.txt aborts BEFORE extraction
@@ -278,8 +313,8 @@ $payload = [ordered]@{
     }
     Assert-True ($missingEntryError -match 'not found in SHA256SUMS\.txt') "Expected missing SHA256SUMS entry error, got: '$missingEntryError'."
     Assert-True (-not (Test-Path -LiteralPath $capture4)) 'Stub installer must NEVER execute when archive entry is absent from SHA256SUMS.txt.'
-    $afterDirs4 = Get-BootstrapTempDirs
-    Assert-True ($afterDirs4.Count -eq $beforeDirs.Count) 'bootstrap.ps1 left a temporary directory behind after missing checksum entry.'
+    $afterDirCount4 = Get-BootstrapTempDirCount
+    Assert-True ($afterDirCount4 -eq $beforeDirCount) "bootstrap.ps1 left a temporary directory behind after missing checksum entry (before=$beforeDirCount, after=$afterDirCount4)."
     Write-Host '  [PASS] bootstrap.ps1 refuses archive missing from SHA256SUMS.txt & cleans temp dir' -ForegroundColor Green
 
     # Test 5: Rejects non-HTTPS remote ReleaseBaseUrl
@@ -350,6 +385,34 @@ $payload = [ordered]@{
     Assert-True ($out9 -match 'Extract All') "Expected English 'Extract All' instruction in Temp1_*.zip preview dir. Output: $out9"
     Assert-True ($out9.Contains($ZhExtractAll)) "Expected Chinese Extract All instruction in Temp1_*.zip preview dir. Output: $out9"
     Write-Host '  [PASS] install-windows.ps1 detects Explorer Temp1_*.zip preview even with prior install (EN/ZH)' -ForegroundColor Green
+
+    # Test 10: bootstrap.ps1 propagates non-zero exit from install-windows.ps1 and succeeds when $global:LASTEXITCODE is reset
+    $failError = ''
+    try {
+        & $BootstrapPath -ReleaseBaseUrl "$baseUrl/installer-fail" -Token 'kbr_live_failtest123456'
+    } catch {
+        $failError = $_.Exception.Message
+    }
+    Assert-True ($failError -match 'install-windows\.ps1 exited with code 1') "Expected installer exit code 1 error, got: '$failError'."
+    $afterDirCount10a = Get-BootstrapTempDirCount
+    Assert-True ($afterDirCount10a -eq $beforeDirCount) "bootstrap.ps1 left a temporary directory behind after installer failure (before=$beforeDirCount, after=$afterDirCount10a)."
+
+    $captureRecover = Join-Path $workRoot 'capture-recover.txt'
+    $env:KB_RAG_TEST_CAPTURE_FILE = $captureRecover
+    & $BootstrapPath -ReleaseBaseUrl "$baseUrl/installer-recover" -Token 'kbr_live_recover123456'
+    Assert-True (Test-Path -LiteralPath $captureRecover -PathType Leaf) 'Soft-recovered installer did not complete.'
+    Assert-True ((Get-Content -LiteralPath $captureRecover -Raw).Trim() -ceq 'recovered') 'Unexpected capture content from soft-recovered installer.'
+    $afterDirCount10b = Get-BootstrapTempDirCount
+    Assert-True ($afterDirCount10b -eq $beforeDirCount) "bootstrap.ps1 left a temporary directory behind after soft-recovered installer (before=$beforeDirCount, after=$afterDirCount10b)."
+
+    # Verify real install-windows.ps1 resets $global:LASTEXITCODE = 0 on both interactive LLM soft-recovery paths and normal completion
+    $installText = Get-Content -LiteralPath $InstallPath -Raw -Encoding UTF8
+    $resetMatches = [regex]::Matches($installText, '\$global:LASTEXITCODE\s*=\s*0')
+    Assert-True ($resetMatches.Count -ge 3) "Expected at least 3 `$global:LASTEXITCODE = 0 resets in install-windows.ps1 (login-openai recovery, configure-llm recovery, normal completion); found $($resetMatches.Count)."
+    Assert-True ($installText -match '(?s)ChatGPT \(Codex OAuth\) sign-in did not finish.*?\$ConfigureLlm\s*=\s*\$false\s+\$global:LASTEXITCODE\s*=\s*0') 'Expected $global:LASTEXITCODE = 0 in login-openai interactive recovery path.'
+    Assert-True ($installText -match '(?s)Local Agent LLM Relay configuration did not finish.*?\$ConfigureLlm\s*=\s*\$false\s+\$global:LASTEXITCODE\s*=\s*0') 'Expected $global:LASTEXITCODE = 0 in configure-llm interactive recovery path.'
+    Assert-True ($installText -match '\$global:LASTEXITCODE\s*=\s*0\s*$') 'Expected $global:LASTEXITCODE = 0 at normal completion of install-windows.ps1.'
+    Write-Host '  [PASS] bootstrap.ps1 exit-code propagation & install-windows.ps1 $global:LASTEXITCODE reset on soft-recovery paths' -ForegroundColor Green
 
     Write-Host "All Windows packaging tests PASSED under PowerShell $($PSVersionTable.PSVersion)!" -ForegroundColor Green
 } finally {
