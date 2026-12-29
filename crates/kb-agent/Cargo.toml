@@ -23,6 +23,16 @@ local-embed = [
     "dep:safetensors",
     "dep:tokenizers",
 ]
+local-embed-metal = [
+    "local-embed",
+    "candle-core/metal",
+    "candle-nn/metal",
+]
+local-embed-accelerate = [
+    "local-embed",
+    "candle-core/accelerate",
+    "candle-nn/accelerate",
+]
 
 [dependencies]
 anyhow = "1"
