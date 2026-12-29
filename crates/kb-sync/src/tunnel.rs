@@ -27,6 +27,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 /// Metadata key echoed as `true` in [`TunnelToolResult::metadata`] for
 /// [`TunnelRequest::SearchNotes`] whenever `frontmatter`, `as_of`, or `as_of_field` filters
 /// were validated and enforced.
@@ -550,6 +554,8 @@ pub struct TunnelLlmUsage {
     pub prompt_tokens: u32,
     pub cached_prompt_tokens: u32,
     pub completion_tokens: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub reasoning_tokens: u32,
 }
 
 /// Transport and parse timing recorded by `kb-rag-agent` for an [`TunnelRequest::LlmComplete`] call.
@@ -689,6 +695,7 @@ mod tests {
                 prompt_tokens: 100,
                 cached_prompt_tokens: 40,
                 completion_tokens: 25,
+                reasoning_tokens: 0,
             },
             timing: Some(TunnelLlmTiming {
                 ttfb_ms: 85,
@@ -703,17 +710,23 @@ mod tests {
             !payload_json.contains("reasoning_content"),
             "reasoning_content must be omitted on wire when None"
         );
+        assert!(
+            !payload_json.contains("reasoning_tokens"),
+            "reasoning_tokens must be omitted on wire when 0"
+        );
         let payload_decoded: TunnelPayload = serde_json::from_str(&payload_json).expect("deserialize payload");
         match payload_decoded {
             TunnelPayload::LlmComplete(res) => {
                 assert_eq!(res.reasoning_content, None);
                 assert_eq!(res.usage.cached_prompt_tokens, 40);
+                assert_eq!(res.usage.reasoning_tokens, 0);
                 assert_eq!(res.tool_calls.len(), 1);
             }
             other => panic!("expected LlmComplete payload, got {other:?}"),
         }
 
-        // Backwards compatibility: legacy TunnelLlmCompleteResult JSON without reasoning_content still decodes.
+        // Backwards compatibility: legacy TunnelLlmCompleteResult JSON without reasoning_content
+        // or reasoning_tokens still decodes cleanly.
         let legacy_result_json = json!({
             "kind": "llm_complete",
             "data": {
@@ -727,9 +740,25 @@ mod tests {
             TunnelPayload::LlmComplete(res) => {
                 assert_eq!(res.content.as_deref(), Some("Legacy answer"));
                 assert_eq!(res.reasoning_content, None);
+                assert_eq!(res.usage.reasoning_tokens, 0);
             }
             other => panic!("expected LlmComplete payload, got {other:?}"),
         }
+
+        // Non-zero reasoning_tokens round-trips cleanly across JSON wire envelopes.
+        let reasoning_usage = TunnelLlmUsage {
+            prompt_tokens: 250,
+            cached_prompt_tokens: 100,
+            completion_tokens: 600,
+            reasoning_tokens: 480,
+        };
+        let encoded_usage = serde_json::to_string(&reasoning_usage).expect("serialize reasoning usage");
+        assert!(
+            encoded_usage.contains("\"reasoning_tokens\":480"),
+            "expected non-zero reasoning_tokens on wire: {encoded_usage}"
+        );
+        let decoded_usage: TunnelLlmUsage = serde_json::from_str(&encoded_usage).expect("deserialize reasoning usage");
+        assert_eq!(decoded_usage, reasoning_usage);
 
         // Ephemeral reasoning_content round-trips cleanly when present (including empty string).
         for rc in ["step-by-step reasoning", ""] {

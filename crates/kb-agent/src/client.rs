@@ -24,6 +24,7 @@ pub struct AgentClient {
 
 impl AgentClient {
     pub fn new(server_url: impl Into<String>, token: impl Into<String>) -> Result<Self> {
+        crate::ensure_rustls_crypto_provider();
         let user_agent = format!("kb-rag-agent/{AGENT_VERSION}");
         let http = reqwest::Client::builder()
             .redirect(Policy::none())

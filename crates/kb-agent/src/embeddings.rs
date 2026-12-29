@@ -360,6 +360,7 @@ impl HttpEmbeddingProvider {
         let (endpoint_url, is_ollama_native) = resolve_embedding_endpoint_url(&valid.base_url);
         let resolved_prefix_mode = resolve_embedding_prefix_mode(&valid.model, valid.prefix_mode.unwrap_or_default());
 
+        crate::ensure_rustls_crypto_provider();
         let http = Client::builder()
             .connect_timeout(DEFAULT_EMBED_CONNECT_TIMEOUT)
             .redirect(Policy::none())

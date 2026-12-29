@@ -7079,7 +7079,21 @@ impl SharedVaultIndex {
 
     /// Spawn a debounced background worker that keeps the local vector index synchronized after
     /// initial load and file-watcher reloads without ever blocking `load()`, `reload()`, or BM25 search.
-    pub fn spawn_embedding_worker(&self, mut shutdown_rx: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    pub fn spawn_embedding_worker(&self, shutdown_rx: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+        self.spawn_embedding_worker_with_observer(shutdown_rx, |_| {})
+    }
+
+    /// Spawn a debounced background embedding sync worker that notifies `on_outcome` after each
+    /// completed or failed sync pass (used by [`crate::runtime::ManagedVaultRuntime`] to emit
+    /// structured lifecycle events).
+    pub fn spawn_embedding_worker_with_observer<F>(
+        &self,
+        mut shutdown_rx: watch::Receiver<bool>,
+        mut on_outcome: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: FnMut(Result<&EmbeddingSyncReport, &anyhow::Error>) + Send + 'static,
+    {
         let index = self.clone();
         tokio::spawn(async move {
             let mut retry_backoff = Duration::from_secs(5);
@@ -7109,6 +7123,7 @@ impl SharedVaultIndex {
                         match sync_outcome {
                             Ok(report) => {
                                 retry_backoff = Duration::from_secs(5);
+                                on_outcome(Ok(&report));
                                 if report.notes_applied > 0 || report.freshly_embedded > 0 || report.cache_pruned > 0 {
                                     info!(
                                         notes_applied = report.notes_applied,
@@ -7122,6 +7137,7 @@ impl SharedVaultIndex {
                                 }
                             }
                             Err(err) => {
+                                on_outcome(Err(&err));
                                 warn!(
                                     error = %err,
                                     retry_secs = retry_backoff.as_secs(),

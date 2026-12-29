@@ -15,7 +15,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::client::AGENT_VERSION;
-use crate::llm_relay::{AgentLlmRelay, UpdateLlmSettingsError};
+use crate::llm_relay::{AgentLlmRelay, UpdateLlmSettingsError, sanitize_relay_error_with_secrets};
 use crate::local_index::SharedVaultIndex;
 use crate::updater::{InflightRpcTracker, UpdateTriggerRequest};
 
@@ -32,6 +32,18 @@ const MAX_CONCURRENT_LLM_RPCS: usize = 4;
 /// Capabilities advertised by this `kb-rag-agent` build on tunnel registration (`X-Agent-Capabilities`).
 pub const AGENT_TUNNEL_CAPABILITIES: &[&str] = &[TUNNEL_CAPABILITY_SEARCH_FILTERS, TUNNEL_CAPABILITY_STRICT_AS_OF];
 
+/// Lifecycle state transitions reported by [`TunnelClient`] (strictly non-secret).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelConnectionState {
+    Connecting,
+    Connected,
+    Disconnected {
+        reason: Option<String>,
+        retry_in_ms: Option<u64>,
+    },
+    Stopped,
+}
+
 /// Persistent outbound SSE command-stream + HTTP reply tunnel client.
 #[derive(Clone)]
 pub struct TunnelClient {
@@ -42,10 +54,12 @@ pub struct TunnelClient {
     llm_relay: Arc<RwLock<Option<Arc<AgentLlmRelay>>>>,
     inflight_tracker: Arc<InflightRpcTracker>,
     update_trigger_tx: Option<mpsc::Sender<UpdateTriggerRequest>>,
+    status_tx: Option<mpsc::UnboundedSender<TunnelConnectionState>>,
 }
 
 impl TunnelClient {
     pub fn new(server_url: impl Into<String>, token: impl Into<String>) -> Result<Self> {
+        crate::ensure_rustls_crypto_provider();
         let stream_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .tcp_keepalive(Some(Duration::from_secs(30)))
@@ -67,6 +81,7 @@ impl TunnelClient {
             llm_relay: Arc::new(RwLock::new(None)),
             inflight_tracker: InflightRpcTracker::new(),
             update_trigger_tx: None,
+            status_tx: None,
         })
     }
 
@@ -106,6 +121,19 @@ impl TunnelClient {
     pub fn with_update_trigger(mut self, tx: Option<mpsc::Sender<UpdateTriggerRequest>>) -> Self {
         self.update_trigger_tx = tx;
         self
+    }
+
+    /// Attach an unbounded channel that receives non-secret tunnel connection lifecycle transitions.
+    #[must_use]
+    pub fn with_status_sender(mut self, tx: Option<mpsc::UnboundedSender<TunnelConnectionState>>) -> Self {
+        self.status_tx = tx;
+        self
+    }
+
+    fn emit_status(&self, state: TunnelConnectionState) {
+        if let Some(ref tx) = self.status_tx {
+            let _ = tx.send(state);
+        }
     }
 
     /// Returns the shared active-RPC tracker used for graceful update draining.
@@ -176,6 +204,7 @@ impl TunnelClient {
             llm_reasoning_effort = relay_meta.reasoning_effort.as_deref().unwrap_or("none"),
             "outbound live tunnel connected"
         );
+        self.emit_status(TunnelConnectionState::Connected);
 
         let mut byte_stream = resp.bytes_stream();
         // Buffer raw bytes until a complete `\n\n` or `\r\n\r\n` frame delimiter arrives so
@@ -582,18 +611,25 @@ impl TunnelClient {
                 break;
             }
 
+            self.emit_status(TunnelConnectionState::Connecting);
             let session_start = std::time::Instant::now();
-            match self.run_session(index, None, shutdown_rx.clone()).await {
+            let disconnect_reason = match self.run_session(index, None, shutdown_rx.clone()).await {
                 Ok(count) => {
                     info!(handled_rpcs = count, "tunnel session ended cleanly");
                     if session_start.elapsed() >= Duration::from_secs(5) {
                         backoff_ms = 500;
                     }
+                    None
                 }
                 Err(err) => {
                     warn!(error = %err, backoff_ms, "outbound tunnel disconnected; reconnecting");
+                    Some(sanitize_relay_error_with_secrets(
+                        &err.to_string(),
+                        &[&self.token],
+                        None,
+                    ))
                 }
-            }
+            };
 
             if *shutdown_rx.borrow() {
                 break;
@@ -601,6 +637,10 @@ impl TunnelClient {
 
             let jitter_ms = rand::rng().random_range(0..=(backoff_ms / 4).max(50));
             let sleep_dur = Duration::from_millis(backoff_ms.saturating_add(jitter_ms));
+            self.emit_status(TunnelConnectionState::Disconnected {
+                reason: disconnect_reason,
+                retry_in_ms: Some(sleep_dur.as_millis() as u64),
+            });
             let mut rx = shutdown_rx.clone();
             tokio::select! {
                 _ = tokio::time::sleep(sleep_dur) => {}
@@ -612,6 +652,8 @@ impl TunnelClient {
             }
             backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
         }
+
+        self.emit_status(TunnelConnectionState::Stopped);
     }
 
     pub async fn post_reply(&self, reply: &TunnelResponse) -> Result<()> {

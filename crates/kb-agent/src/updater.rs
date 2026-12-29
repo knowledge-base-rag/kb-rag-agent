@@ -750,6 +750,7 @@ impl GitHubReleaseClient {
     }
 
     fn build(api_base: &str, repo: &str, allow_http_loopback: bool) -> Result<Self> {
+        crate::ensure_rustls_crypto_provider();
         let api_base = validate_github_api_base(api_base, allow_http_loopback)?;
         let repo = validate_github_repo(repo)?;
         let user_agent = format!("kb-rag-agent/{AGENT_VERSION}");

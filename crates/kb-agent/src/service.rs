@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::config::load_config;
+use crate::config::{default_config_path, load_config};
 
 pub const LAUNCHD_LABEL: &str = "com.kbrag.agent";
 pub const SYSTEMD_UNIT_NAME: &str = "kb-rag-agent.service";
@@ -917,6 +917,39 @@ Write-Output "PID=$procPid"
     })
 }
 
+/// Inspect the current host's installed CLI background service (`launchd` / `systemd --user` /
+/// Windows Task Scheduler) using [`SystemCommandRunner`].
+///
+/// Designed for embedded callers (such as the Desktop app) that need to detect whether an
+/// independent CLI background service is already installed or running before enabling an
+/// in-process tunnel or offering to pause/take over cleanly.
+pub fn detect_cli_service_status(config_path: Option<&Path>) -> Result<ServiceStatusReport> {
+    detect_cli_service_status_with_runner(config_path, &SystemCommandRunner)
+}
+
+/// Pure/injectable variant of [`detect_cli_service_status`] backed by an arbitrary [`CommandRunner`].
+pub fn detect_cli_service_status_with_runner(
+    config_path: Option<&Path>,
+    runner: &dyn CommandRunner,
+) -> Result<ServiceStatusReport> {
+    let resolved_config = match config_path {
+        Some(path) => path.to_path_buf(),
+        None => default_config_path()?,
+    };
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kb-rag-agent"));
+    let layout = ServiceLayout::resolve_current(exe_path, resolved_config, runner)?;
+    service_status(&layout, runner)
+}
+
+/// Convenience best-effort check returning `true` iff the host's CLI background service is
+/// currently detected as running. Never errors or panics if service inspection is unavailable.
+#[must_use]
+pub fn is_cli_service_running(config_path: Option<&Path>) -> bool {
+    detect_cli_service_status(config_path)
+        .map(|report| report.running)
+        .unwrap_or(false)
+}
+
 /// Read the last `max_lines` lines from `log_path` without loading huge files unboundedly into memory.
 pub fn read_tail_lines(log_path: &Path, max_lines: usize) -> Result<Vec<String>> {
     if max_lines == 0 {
@@ -1343,6 +1376,57 @@ mod tests {
         assert_eq!(tail, vec!["line 4", "line 5"]);
         assert_eq!(xml_escape("a&b<c>\"d'"), "a&amp;b&lt;c&gt;&quot;d&apos;");
         assert_eq!(systemd_quote("/tmp/100% \"vault\""), "\"/tmp/100%% \\\"vault\\\"\"");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_cli_service_status_with_runner_reports_running_and_stopped_states() {
+        let dir = make_temp_dir("detect_cli");
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+
+        #[cfg(target_os = "macos")]
+        let (running_responses, stopped_responses) = {
+            let mut run_vec = Vec::new();
+            let mut stop_vec = Vec::new();
+            if std::env::var("UID")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .is_none()
+            {
+                run_vec.push(MockRunner::ok("501\n"));
+                stop_vec.push(MockRunner::ok("501\n"));
+            }
+            run_vec.push(MockRunner::ok(
+                "gui/501/com.kbrag.agent = {\n\tstate = running\n\tpid = 4242\n}\n",
+            ));
+            stop_vec.push(MockRunner::err("Could not find service"));
+            (run_vec, stop_vec)
+        };
+
+        #[cfg(target_os = "linux")]
+        let (running_responses, stopped_responses) =
+            (vec![MockRunner::ok("active\n")], vec![MockRunner::err("inactive\n")]);
+
+        #[cfg(target_os = "windows")]
+        let (running_responses, stopped_responses) = (
+            vec![MockRunner::ok("TASK=Running\nHKCU=0\nPID=4242\n")],
+            vec![MockRunner::ok("TASK=Absent\nHKCU=0\nPID=none\n")],
+        );
+
+        let running_runner = MockRunner::new(running_responses);
+        let report = detect_cli_service_status_with_runner(Some(&cfg_path), &running_runner)
+            .expect("detect running CLI service");
+        assert!(report.installed);
+        assert!(report.running);
+        assert!(report.config_exists);
+        assert_eq!(report.config_path, cfg_path);
+
+        let stopped_runner = MockRunner::new(stopped_responses);
+        let report_stopped = detect_cli_service_status_with_runner(Some(&cfg_path), &stopped_runner)
+            .expect("detect stopped CLI service");
+        assert!(!report_stopped.running);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
