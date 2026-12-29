@@ -792,21 +792,39 @@ struct TunnelLockMetadata {
     version: String,
 }
 
-/// Deterministic, non-secret lockfile name (`tunnel-<16-hex-blake3-prefix>.lock`) derived from the
-/// tunnel bearer token using a domain-separated BLAKE3 hash. The raw token is never exposed.
-#[must_use]
-pub fn tunnel_lock_filename(token: &str) -> String {
+fn tunnel_lock_hash_prefix(token: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kb-rag-agent:tunnel-lock:v1:");
     hasher.update(token.as_bytes());
     let hex = hasher.finalize().to_hex();
-    format!("tunnel-{}.lock", &hex[..16])
+    hex[..16].to_owned()
+}
+
+/// Deterministic, non-secret lockfile name (`tunnel-<16-hex-blake3-prefix>.lock`) derived from the
+/// tunnel bearer token using a domain-separated BLAKE3 hash. The raw token is never exposed.
+#[must_use]
+pub fn tunnel_lock_filename(token: &str) -> String {
+    format!("tunnel-{}.lock", tunnel_lock_hash_prefix(token))
+}
+
+/// Deterministic, non-secret companion metadata filename (`tunnel-<16-hex-blake3-prefix>.meta`)
+/// storing unlocked owner diagnostics (`pid`, start timestamp, version) so conflict inspection
+/// works on Windows, where [`File::try_lock`] acquires a mandatory whole-file lock.
+#[must_use]
+pub fn tunnel_lock_metadata_filename(token: &str) -> String {
+    format!("tunnel-{}.meta", tunnel_lock_hash_prefix(token))
 }
 
 /// Full lockfile path under `locks_dir` (`<locks_dir>/tunnel-<blake3_prefix>.lock`).
 #[must_use]
 pub fn tunnel_lock_path(locks_dir: &Path, token: &str) -> PathBuf {
     locks_dir.join(tunnel_lock_filename(token))
+}
+
+/// Full companion metadata path under `locks_dir` (`<locks_dir>/tunnel-<blake3_prefix>.meta`).
+#[must_use]
+pub fn tunnel_lock_metadata_path(locks_dir: &Path, token: &str) -> PathBuf {
+    locks_dir.join(tunnel_lock_metadata_filename(token))
 }
 
 /// Typed conflict returned when another process (e.g. an installed CLI background service or
@@ -872,16 +890,21 @@ impl std::error::Error for TunnelLockError {
     }
 }
 
-/// Exclusive OS-level advisory file lock guard (`std::fs::File::try_lock`) protecting a single
-/// live tunnel token against concurrent CLI service + Desktop collisions.
+/// Exclusive OS-level file lock guard (`std::fs::File::try_lock`) protecting a single live tunnel
+/// token against concurrent CLI service + Desktop collisions.
 ///
-/// The lockfile is intentionally NOT unlinked on drop so concurrent openers never race across
-/// distinct inodes; the OS kernel releases the advisory lock immediately on process exit or crash
-/// (providing automatic, race-free stale-lock recovery).
+/// The `.lock` file holds the exclusive OS lock (advisory on Unix, mandatory whole-file lock on
+/// Windows) and is intentionally NOT unlinked on drop so concurrent openers never race across
+/// distinct inodes. Non-secret owner diagnostics ([`TunnelLockMetadata`]) are written to an
+/// unlocked companion `.meta` file (`0600` on Unix) while holding the lock so contending callers
+/// can inspect `owner_pid` on both Windows and Unix without hitting Windows `ERROR_LOCK_VIOLATION`.
+/// The OS kernel releases the lock immediately on process exit or crash (providing automatic,
+/// race-free stale-lock recovery).
 #[derive(Debug)]
 pub struct TunnelLockGuard {
     file: File,
     path: PathBuf,
+    metadata_path: PathBuf,
 }
 
 impl TunnelLockGuard {
@@ -917,6 +940,7 @@ impl TunnelLockGuard {
         })?;
 
         let path = tunnel_lock_path(locks_dir, token);
+        let metadata_path = tunnel_lock_metadata_path(locks_dir, token);
         let mut file = open_lockfile_no_truncate(&path).map_err(|source| TunnelLockError::Io {
             path: path.clone(),
             source,
@@ -924,25 +948,26 @@ impl TunnelLockGuard {
 
         match file.try_lock() {
             Ok(()) => {
-                // We now exclusively hold the OS advisory lock (including automatic recovery from
-                // any stale lockfile left behind by a previously crashed process). Overwrite with
-                // fresh non-secret metadata.
+                // We now exclusively hold the OS lock (including automatic recovery from any stale
+                // lockfile left behind by a previously crashed process). Clear any legacy bytes in
+                // the `.lock` file and publish fresh non-secret metadata to the unlocked companion
+                // `.meta` file so Windows readers never hit ERROR_LOCK_VIOLATION.
+                let _ = file.set_len(0);
                 let meta = TunnelLockMetadata {
                     pid: std::process::id(),
                     started_at_unix: jiff::Timestamp::now().as_second(),
                     version: AGENT_VERSION.to_owned(),
                 };
-                if let Ok(encoded) = serde_json::to_vec(&meta) {
-                    let _ = file.set_len(0);
-                    let _ = file.seek(SeekFrom::Start(0));
-                    let _ = file.write_all(&encoded);
-                    let _ = file.write_all(b"\n");
-                    let _ = file.flush();
-                }
-                Ok(Self { file, path })
+                let _ = write_lock_metadata(&metadata_path, &meta);
+                Ok(Self {
+                    file,
+                    path,
+                    metadata_path,
+                })
             }
             Err(TryLockError::WouldBlock) => {
-                let owner_pid = read_lockfile_owner_pid(&mut file);
+                let owner_pid =
+                    read_lock_metadata_owner_pid(&metadata_path).or_else(|| read_lockfile_owner_pid(&mut file));
                 let cli_service_running = cli_service_probe();
                 Err(TunnelLockError::Conflict(TunnelLockConflict {
                     owner_pid,
@@ -954,10 +979,16 @@ impl TunnelLockGuard {
         }
     }
 
-    /// Path of the acquired advisory lockfile.
+    /// Path of the acquired OS lockfile (`tunnel-<hash>.lock`).
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Path of the unlocked companion metadata file (`tunnel-<hash>.meta`).
+    #[must_use]
+    pub fn metadata_path(&self) -> &Path {
+        &self.metadata_path
     }
 }
 
@@ -994,14 +1025,72 @@ fn open_lockfile_no_truncate(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_lockfile_owner_pid(file: &mut File) -> Option<u32> {
-    let _ = file.seek(SeekFrom::Start(0));
-    let mut buf = Vec::new();
-    let mut limited = file.take(MAX_LOCKFILE_READ_BYTES as u64);
-    if limited.read_to_end(&mut buf).is_err() {
-        return None;
+fn write_lock_metadata(meta_path: &Path, meta: &TunnelLockMetadata) -> io::Result<()> {
+    let mut encoded = serde_json::to_vec(meta).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    encoded.push(b'\n');
+
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        meta_path.file_name().and_then(|n| n.to_str()).unwrap_or("tunnel.meta"),
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond()
+    );
+    let tmp_path = meta_path.with_file_name(tmp_name);
+
+    let write_tmp_res = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(&encoded)?;
+        file.flush()?;
+        Ok(())
+    })();
+
+    if write_tmp_res.is_ok() {
+        if fs::rename(&tmp_path, meta_path).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(meta_path, fs::Permissions::from_mode(0o600));
+            }
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp_path);
+    } else {
+        let _ = fs::remove_file(&tmp_path);
     }
-    let text = String::from_utf8_lossy(&buf);
+
+    // Fallback when rename contends with a concurrent Windows reader: overwrite in place.
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(meta_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(meta_path, fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(&encoded)?;
+    file.flush()?;
+    Ok(())
+}
+
+fn parse_lock_metadata_owner_pid(buf: &[u8]) -> Option<u32> {
+    let text = String::from_utf8_lossy(buf);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
@@ -1010,6 +1099,26 @@ fn read_lockfile_owner_pid(file: &mut File) -> Option<u32> {
         return Some(meta.pid);
     }
     trimmed.parse::<u32>().ok()
+}
+
+fn read_lock_metadata_owner_pid(meta_path: &Path) -> Option<u32> {
+    let file = File::open(meta_path).ok()?;
+    let mut buf = Vec::new();
+    let mut limited = file.take(MAX_LOCKFILE_READ_BYTES as u64);
+    if limited.read_to_end(&mut buf).is_err() {
+        return None;
+    }
+    parse_lock_metadata_owner_pid(&buf)
+}
+
+fn read_lockfile_owner_pid(file: &mut File) -> Option<u32> {
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut buf = Vec::new();
+    let mut limited = file.take(MAX_LOCKFILE_READ_BYTES as u64);
+    if limited.read_to_end(&mut buf).is_err() {
+        return None;
+    }
+    parse_lock_metadata_owner_pid(&buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -1651,6 +1760,7 @@ mod tests {
         let name_a = tunnel_lock_filename(secret_token);
         let name_b = tunnel_lock_filename(secret_token);
         let name_other = tunnel_lock_filename("kbr_live_different_token_1111111111");
+        let meta_a = tunnel_lock_metadata_filename(secret_token);
 
         assert_eq!(name_a, name_b);
         assert_ne!(name_a, name_other);
@@ -1659,6 +1769,16 @@ mod tests {
         assert_eq!(name_a.len(), "tunnel-".len() + 16 + ".lock".len());
         assert!(!name_a.contains("super_secret"));
         assert!(!name_a.contains("kbr_live_"));
+
+        assert!(meta_a.starts_with("tunnel-"));
+        assert!(meta_a.ends_with(".meta"));
+        assert_eq!(
+            meta_a.strip_suffix(".meta"),
+            name_a.strip_suffix(".lock"),
+            "companion metadata file must share the exact lock hash prefix"
+        );
+        assert!(!meta_a.contains("super_secret"));
+        assert!(!meta_a.contains("kbr_live_"));
     }
 
     #[test]
@@ -1671,9 +1791,12 @@ mod tests {
             .expect("first lock acquisition succeeds");
         assert!(guard.path().starts_with(&locks_dir));
         assert!(guard.path().is_file());
+        assert_eq!(guard.metadata_path(), tunnel_lock_metadata_path(&locks_dir, token));
+        assert!(guard.metadata_path().is_file());
 
-        // Verify zero secret leakage inside the lockfile contents.
-        let contents = fs::read_to_string(guard.path()).expect("read lockfile");
+        // Verify zero secret leakage inside the unlocked companion metadata file (readable from
+        // another handle on both Windows and Unix while the `.lock` file is exclusively held).
+        let contents = fs::read_to_string(guard.metadata_path()).expect("read lock metadata file");
         assert!(contents.contains(&std::process::id().to_string()));
         assert!(!contents.contains(token));
         assert!(!contents.contains("kbr_live_"));
@@ -1683,11 +1806,14 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let file_mode = fs::metadata(guard.path()).unwrap().permissions().mode() & 0o777;
             assert_eq!(file_mode, 0o600, "lockfile must be 0600 on Unix");
+            let meta_mode = fs::metadata(guard.metadata_path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(meta_mode, 0o600, "companion metadata file must be 0600 on Unix");
             let dir_mode = fs::metadata(&locks_dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(dir_mode, 0o700, "locks directory must be 0700 on Unix");
         }
 
-        // Second concurrent acquire with the same token must fail with typed TunnelLockConflict.
+        // Second concurrent acquire with the same token must fail with typed TunnelLockConflict
+        // carrying the active holder's PID even on Windows mandatory locks.
         let err = TunnelLockGuard::acquire_with_service_probe(token, &locks_dir, || true)
             .expect_err("second concurrent lock acquisition must fail");
         match err {
@@ -1697,6 +1823,7 @@ mod tests {
                 assert_eq!(conflict.lock_path, guard.path());
                 let msg = conflict.to_string();
                 assert!(!msg.contains(token), "conflict error must never leak raw token");
+                assert!(msg.contains(&std::process::id().to_string()));
                 assert!(msg.contains("CLI background service"));
             }
             other => panic!("expected TunnelLockError::Conflict, got {other:?}"),
@@ -1706,8 +1833,9 @@ mod tests {
         let other_guard = TunnelLockGuard::acquire_with_service_probe("kbr_live_other_token_xyz", &locks_dir, || false)
             .expect("distinct token lock succeeds");
         assert_ne!(other_guard.path(), guard.path());
+        assert_ne!(other_guard.metadata_path(), guard.metadata_path());
 
-        // Dropping the first guard releases the OS advisory lock cleanly.
+        // Dropping the first guard releases the OS lock cleanly.
         drop(guard);
         let reacquired = TunnelLockGuard::acquire_with_service_probe(token, &locks_dir, || false)
             .expect("re-acquiring after drop succeeds");
@@ -1725,16 +1853,28 @@ mod tests {
         fs::create_dir_all(&locks_dir).unwrap();
         let token = "kbr_live_stale_recovery_token_777";
         let path = tunnel_lock_path(&locks_dir, token);
+        let meta_path = tunnel_lock_metadata_path(&locks_dir, token);
 
-        // Simulate a crashed process leaving stale PID metadata on disk without an OS lock.
+        // Simulate a crashed process leaving stale lock + PID metadata on disk without an OS lock.
         fs::write(&path, r#"{"pid":99999999,"started_at_unix":1,"version":"0.11.0"}"#).unwrap();
+        fs::write(&meta_path, r#"{"pid":99999999,"started_at_unix":1,"version":"0.11.0"}"#).unwrap();
 
         let guard = TunnelLockGuard::acquire_with_service_probe(token, &locks_dir, || false)
             .expect("stale unlocked file must be recovered automatically");
-        let updated = fs::read_to_string(guard.path()).expect("read overwritten lockfile");
+        let updated = fs::read_to_string(guard.metadata_path()).expect("read overwritten metadata file");
         let parsed: TunnelLockMetadata = serde_json::from_str(updated.trim()).expect("parse updated metadata");
         assert_eq!(parsed.pid, std::process::id());
         assert_eq!(parsed.version, AGENT_VERSION);
+
+        // Subsequent contention must report the recovered holder's PID rather than the stale PID.
+        let err = TunnelLockGuard::acquire_with_service_probe(token, &locks_dir, || false)
+            .expect_err("contending acquire must observe active recovered owner");
+        match err {
+            TunnelLockError::Conflict(conflict) => {
+                assert_eq!(conflict.owner_pid, Some(std::process::id()));
+            }
+            other => panic!("expected TunnelLockError::Conflict, got {other:?}"),
+        }
 
         drop(guard);
         let _ = fs::remove_dir_all(&dir);
@@ -1922,7 +2062,12 @@ mod tests {
         let lock_err = conflict_err
             .downcast_ref::<TunnelLockError>()
             .expect("error should downcast to TunnelLockError");
-        assert!(matches!(lock_err, TunnelLockError::Conflict(_)));
+        match lock_err {
+            TunnelLockError::Conflict(conflict) => {
+                assert_eq!(conflict.owner_pid, Some(std::process::id()));
+            }
+            other => panic!("expected TunnelLockError::Conflict, got {other:?}"),
+        }
 
         // Mutate config.json to add a local LLM relay so ConfigReloaded fires.
         let mut updated_cfg = initial_cfg;
