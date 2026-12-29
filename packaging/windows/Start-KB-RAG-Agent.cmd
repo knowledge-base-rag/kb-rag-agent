@@ -43,12 +43,16 @@ set "EXIT_CODE=%ERRORLEVEL%"
 if not "%EXIT_CODE%"=="0" (
     echo.
     echo Setup exited with error code %EXIT_CODE%.
-    pause
+    if not "%KB_RAG_NO_PAUSE%"=="1" (
+        pause
+    )
 ) else (
     if "%~1"=="" (
         echo.
         echo Press any key to close this window...
-        pause >nul
+        if not "%KB_RAG_NO_PAUSE%"=="1" (
+            pause >nul
+        )
     )
 )
 

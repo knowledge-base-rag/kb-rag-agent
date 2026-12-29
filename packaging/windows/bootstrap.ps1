@@ -42,6 +42,15 @@ param(
     [switch]$SkipLlm,
 
     [Parameter()]
+    [string]$InstallDir = '',
+
+    [Parameter()]
+    [string]$ConfigPath = '',
+
+    [Parameter()]
+    [string]$TaskName = '',
+
+    [Parameter()]
     [string]$ReleaseBaseUrl = ''
 )
 
@@ -280,6 +289,15 @@ try {
     }
     if ($PSBoundParameters.ContainsKey('SkipLlm')) {
         $installerParams['SkipLlm'] = $SkipLlm.IsPresent
+    }
+    if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
+        $installerParams['InstallDir'] = $InstallDir.Trim()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
+        $installerParams['ConfigPath'] = $ConfigPath.Trim()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TaskName)) {
+        $installerParams['TaskName'] = $TaskName.Trim()
     }
 
     $global:LASTEXITCODE = 0

@@ -19,13 +19,19 @@ param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'kb-rag-agent'),
 
     [Parameter()]
-    [string]$ConfigDir = (Join-Path $env:APPDATA 'kb-rag-agent')
+    [string]$ConfigDir = (Join-Path $env:APPDATA 'kb-rag-agent'),
+
+    [Parameter()]
+    [string]$TaskName = 'KB-RAG-Agent'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$TaskName = 'KB-RAG-Agent'
+$TaskName = if ($null -eq $TaskName) { '' } else { $TaskName.Trim() }
+if ([string]::IsNullOrWhiteSpace($TaskName)) {
+    throw 'Invalid -TaskName parameter. Must be a non-empty task/startup name.'
+}
 
 Write-Host ''
 Write-Host 'Uninstalling KB-RAG Live Tunnel Agent...' -ForegroundColor Cyan
@@ -63,17 +69,26 @@ if (Test-Path -LiteralPath $runKeyPath) {
 try {
     $supervisors = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine -like '*run-agent-hidden.ps1*' }
+    $supIds = @()
     foreach ($sup in @($supervisors)) {
-        Stop-Process -Id $sup.ProcessId -Force -ErrorAction SilentlyContinue
+        if ($null -ne $sup) {
+            $supIds += [int]$sup.ProcessId
+            Stop-Process -Id $sup.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if ($supIds.Count -gt 0) {
+        Wait-Process -Id $supIds -Timeout 5 -ErrorAction SilentlyContinue
     }
 } catch {
     # Best-effort supervisor cleanup when CIM is unavailable.
 }
 
-$procs = Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue
-if ($procs) {
+$procs = @(Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue)
+if ($procs.Count -gt 0) {
+    $procIds = @($procs | ForEach-Object { $_.Id })
     $procs | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 400
+    Wait-Process -Id $procIds -Timeout 5 -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 200
     Write-Host '  Stopped running kb-rag-agent process(es).' -ForegroundColor Green
 } else {
     Write-Host '  No running kb-rag-agent process found.' -ForegroundColor DarkGray

@@ -60,14 +60,20 @@ param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'kb-rag-agent'),
 
     [Parameter()]
-    [string]$ConfigPath = (Join-Path $env:APPDATA 'kb-rag-agent\config.json')
+    [string]$ConfigPath = (Join-Path $env:APPDATA 'kb-rag-agent\config.json'),
+
+    [Parameter()]
+    [string]$TaskName = 'KB-RAG-Agent'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $DefaultServer = 'https://kb-rag.syzroy.com'
-$TaskName = 'KB-RAG-Agent'
+$TaskName = if ($null -eq $TaskName) { '' } else { $TaskName.Trim() }
+if ([string]::IsNullOrWhiteSpace($TaskName)) {
+    throw 'Invalid -TaskName parameter. Must be a non-empty task/startup name.'
+}
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SourceExe = Join-Path $ScriptDir 'kb-rag-agent.exe'
 $InstalledExe = Join-Path $InstallDir 'kb-rag-agent.exe'
@@ -267,17 +273,26 @@ function Stop-ExistingSupervisorAndAgent {
     try {
         $supervisors = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -and $_.CommandLine -like '*run-agent-hidden.ps1*' }
+        $supIds = @()
         foreach ($sup in @($supervisors)) {
-            Stop-Process -Id $sup.ProcessId -Force -ErrorAction SilentlyContinue
+            if ($null -ne $sup) {
+                $supIds += [int]$sup.ProcessId
+                Stop-Process -Id $sup.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($supIds.Count -gt 0) {
+            Wait-Process -Id $supIds -Timeout 5 -ErrorAction SilentlyContinue
         }
     } catch {
         # Best-effort supervisor cleanup when CIM is unavailable.
     }
-    $running = Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue
-    if ($running) {
+    $running = @(Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
         Write-Host 'Stopping existing kb-rag-agent instance...' -ForegroundColor DarkGray
+        $runningIds = @($running | ForEach-Object { $_.Id })
         $running | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 400
+        Wait-Process -Id $runningIds -Timeout 5 -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 200
     }
 }
 
@@ -862,15 +877,39 @@ if ($InstallAutoStart) {
 # 10. Optionally start agent now in background
 if ($RunNow) {
     Write-Host 'Starting kb-rag-agent in the background...' -ForegroundColor White
+    $startedViaTask = $false
     if ($autoStartMethod -eq 'ScheduledTask') {
-        Start-ScheduledTask -TaskName $TaskName
-    } else {
+        try {
+            Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+            Start-Sleep -Seconds 2
+            $proc = Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue | Select-Object -First 1
+            $supRunning = $false
+            if (-not $proc) {
+                try {
+                    $supMatch = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+                        Where-Object { $_.CommandLine -and $_.CommandLine -like "*$RunnerScript*" } |
+                        Select-Object -First 1
+                    $supRunning = ($null -ne $supMatch)
+                } catch {
+                    $supRunning = $false
+                }
+            }
+            if ($proc -or $supRunning) {
+                $startedViaTask = $true
+            } else {
+                Write-Host "  Scheduled Task '$TaskName' did not spawn in this session; launching background runner directly..." -ForegroundColor DarkYellow
+            }
+        } catch {
+            Write-Host "  Could not start Scheduled Task '$TaskName' immediately ($($_.Exception.Message)); launching background runner directly..." -ForegroundColor DarkYellow
+        }
+    }
+    if (-not $startedViaTask) {
         Start-Process -FilePath 'powershell.exe' `
             -ArgumentList @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $RunnerScript) `
             -WorkingDirectory $InstallDir `
             -WindowStyle Hidden
+        Start-Sleep -Seconds 2
     }
-    Start-Sleep -Seconds 2
     $proc = Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($proc) {
         Write-Host "  kb-rag-agent is running (PID $($proc.Id))." -ForegroundColor Green
