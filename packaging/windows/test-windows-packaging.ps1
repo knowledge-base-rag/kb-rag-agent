@@ -165,35 +165,44 @@ function Assert-OwnerOnlyConfigAcl {
         [string]$ConfigPath,
 
         [Parameter(Mandatory = $true)]
-        [string]$Label
+        [string]$Label,
+
+        [string]$ContextOutput = ''
     )
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
     $currentSid = $identity.User.Value
     $currentName = $identity.Name
-
-    $acl = Get-Acl -LiteralPath $ConfigPath
-    Assert-True $acl.AreAccessRulesProtected "${Label}: config.json must disable inherited NTFS ACLs."
-    $rules = @($acl.Access)
-    Assert-True ($rules.Count -ge 1) "${Label}: config.json must have at least one owner ACE."
-    foreach ($rule in $rules) {
-        $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
-        Assert-True ($sid -ceq $currentSid) "${Label}: unexpected non-owner ACE on config.json: $($rule.IdentityReference) ($sid != $currentSid)."
-    }
+    $parentDir = Split-Path -Parent $ConfigPath
 
     $icaclsRes = Invoke-ProcessCapture -FileName 'icacls.exe' -Arguments "`"$ConfigPath`"" -TimeoutMs 15000
-    $icaclsOut = $icaclsRes.StdOut + "`n" + $icaclsRes.StdErr
-    Assert-True ($icaclsRes.ExitCode -eq 0) "${Label}: icacls failed with exit code $($icaclsRes.ExitCode). Output: $icaclsOut"
-    Assert-True ($icaclsOut -match [regex]::Escape($env:USERNAME)) "${Label}: icacls output did not list current user '$currentName'. Output: $icaclsOut"
-    Assert-True ($icaclsOut -notmatch '(?i)(BUILTIN\\Users|Everyone|Authenticated Users)') "${Label}: icacls output grants broad/world read permission on config.json. Output: $icaclsOut"
+    $icaclsOut = ($icaclsRes.StdOut + "`n" + $icaclsRes.StdErr).Trim()
+    $dirIcaclsRes = Invoke-ProcessCapture -FileName 'icacls.exe' -Arguments "`"$parentDir`"" -TimeoutMs 15000
+    $dirIcaclsOut = ($dirIcaclsRes.StdOut + "`n" + $dirIcaclsRes.StdErr).Trim()
+    $diagSuffix = "`n[icacls config.json (exit=$($icaclsRes.ExitCode))]`n$icaclsOut`n[icacls config dir (exit=$($dirIcaclsRes.ExitCode))]`n$dirIcaclsOut"
+    if (-not [string]::IsNullOrWhiteSpace($ContextOutput)) {
+        $diagSuffix += "`n[installer output]`n$($ContextOutput.Trim())"
+    }
 
-    $parentDir = Split-Path -Parent $ConfigPath
+    $acl = Get-Acl -LiteralPath $ConfigPath
+    Assert-True $acl.AreAccessRulesProtected "${Label}: config.json must disable inherited NTFS ACLs.${diagSuffix}"
+    $rules = @($acl.Access)
+    Assert-True ($rules.Count -ge 1) "${Label}: config.json must have at least one owner ACE.${diagSuffix}"
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        Assert-True ($sid -ceq $currentSid) "${Label}: unexpected non-owner ACE on config.json: $($rule.IdentityReference) ($sid != $currentSid).${diagSuffix}"
+    }
+
+    Assert-True ($icaclsRes.ExitCode -eq 0) "${Label}: icacls failed with exit code $($icaclsRes.ExitCode).${diagSuffix}"
+    Assert-True ($icaclsOut -match [regex]::Escape($env:USERNAME)) "${Label}: icacls output did not list current user '$currentName'.${diagSuffix}"
+    Assert-True ($icaclsOut -notmatch '(?i)(BUILTIN\\Users|Everyone|Authenticated Users)') "${Label}: icacls output grants broad/world read permission on config.json.${diagSuffix}"
+
     $dirAcl = Get-Acl -LiteralPath $parentDir
-    Assert-True $dirAcl.AreAccessRulesProtected "${Label}: config parent directory must disable inherited NTFS ACLs."
+    Assert-True $dirAcl.AreAccessRulesProtected "${Label}: config parent directory must disable inherited NTFS ACLs.${diagSuffix}"
     $dirRules = @($dirAcl.Access)
-    Assert-True ($dirRules.Count -ge 1) "${Label}: config parent directory must have at least one owner ACE."
+    Assert-True ($dirRules.Count -ge 1) "${Label}: config parent directory must have at least one owner ACE.${diagSuffix}"
     foreach ($rule in $dirRules) {
         $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
-        Assert-True ($sid -ceq $currentSid) "${Label}: unexpected non-owner ACE on config directory: $($rule.IdentityReference) ($sid != $currentSid)."
+        Assert-True ($sid -ceq $currentSid) "${Label}: unexpected non-owner ACE on config directory: $($rule.IdentityReference) ($sid != $currentSid).${diagSuffix}"
     }
 }
 
@@ -227,7 +236,9 @@ function Assert-LiveInstallState {
         [object]$ApiQueue,
 
         [Parameter(Mandatory = $true)]
-        [string]$RunId
+        [string]$RunId,
+
+        [string]$ContextOutput = ''
     )
     $installedExe = Join-Path $InstallDir 'kb-rag-agent.exe'
     $runnerScript = Join-Path $InstallDir 'run-agent-hidden.ps1'
@@ -253,7 +264,7 @@ function Assert-LiveInstallState {
     Assert-True (-not [string]::IsNullOrWhiteSpace($cfgVaultPath)) "${Label}: config.json vault_path is empty."
     Assert-True (Test-Path -LiteralPath (Join-Path $cfgVaultPath $MarkerFile) -PathType Leaf) "${Label}: config.json vault_path '$cfgVaultPath' does not resolve to synthetic vault."
 
-    Assert-OwnerOnlyConfigAcl -ConfigPath $ConfigPath -Label $Label
+    Assert-OwnerOnlyConfigAcl -ConfigPath $ConfigPath -Label $Label -ContextOutput $ContextOutput
     Assert-True (Test-UserPathContainsDir -DirPath $InstallDir) "${Label}: InstallDir '$InstallDir' was not added to per-user PATH."
 
     $schedTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -902,7 +913,8 @@ $global:LASTEXITCODE = 0
             -ExpectedExeHash $expectedExeHash `
             -ExpectedServerUrl $baseUrl `
             -ApiQueue $apiRequests `
-            -RunId $runId
+            -RunId $runId `
+            -ContextOutput $cmdOut
 
         # Uninstall via external uninstall-windows.ps1 so InstallDir itself is removed completely
         & $UninstallPath -InstallDir $installDirCmd -ConfigDir $configDirCmd -TaskName $taskNameCmd

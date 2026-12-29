@@ -1669,10 +1669,15 @@ fn tighten_windows_file_acl_best_effort(path: &Path) {
     else {
         return;
     };
-    let grant = format!("*{sid}:(F)");
-    let _ = std::process::Command::new("icacls")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &grant])
+    let grant = format!("*{sid}:F");
+    let mut cmd = std::process::Command::new("icacls");
+    cmd.arg(path).args(["/inheritance:r", "/grant:r", &grant]);
+    for well_known in ["S-1-5-18", "S-1-5-32-544", "S-1-5-32-545", "S-1-5-11", "S-1-1-0"] {
+        if !sid.eq_ignore_ascii_case(well_known) {
+            cmd.args(["/remove", &format!("*{well_known}")]);
+        }
+    }
+    let _ = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

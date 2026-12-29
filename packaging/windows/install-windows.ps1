@@ -216,27 +216,120 @@ function Add-DirToUserPath {
     }
 }
 
+function Set-OwnerOnlyAcl {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$TargetPath,
+
+        [Parameter(Mandatory = $true)]
+        [bool]$IsDirectory
+    )
+    $cleanTarget = if ($TargetPath.Length -gt 3) { $TargetPath.TrimEnd('\') } else { $TargetPath }
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $currentSid = $identity.User
+    $currentSidValue = $currentSid.Value
+
+    # Collect existing non-owner SIDs so icacls strips both inherited (/inheritance:r) and explicit (/remove) ACEs.
+    $nonOwnerSids = @{}
+    $scannedExisting = $false
+    try {
+        $existingAcl = Get-Acl -LiteralPath $cleanTarget
+        foreach ($existingRule in @($existingAcl.Access)) {
+            if ($null -eq $existingRule) { continue }
+            try {
+                $ruleSid = $existingRule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                if (-not [string]::IsNullOrWhiteSpace($ruleSid) -and ($ruleSid -cne $currentSidValue)) {
+                    $nonOwnerSids[$ruleSid.ToUpperInvariant()] = $ruleSid
+                }
+            } catch {
+                # Ignore unresolvable principals; post-check and .NET fallback handle any residual ACE.
+            }
+        }
+        $scannedExisting = $true
+    } catch {
+        $scannedExisting = $false
+    }
+    if (-not $scannedExisting) {
+        foreach ($wellKnownSid in @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0')) {
+            if ($wellKnownSid -cne $currentSidValue) {
+                $nonOwnerSids[$wellKnownSid] = $wellKnownSid
+            }
+        }
+    }
+
+    $grantSpec = if ($IsDirectory) { "*${currentSidValue}:(OI)(CI)F" } else { "*${currentSidValue}:F" }
+    $icaclsArgs = @($cleanTarget, '/inheritance:r', '/grant:r', $grantSpec)
+    foreach ($otherSid in @($nonOwnerSids.Values)) {
+        $icaclsArgs += @('/remove', "*$otherSid")
+    }
+
+    $icaclsExit = 1
+    $prevErrAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $null = & icacls.exe @icaclsArgs 2>&1
+        $icaclsExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+    } catch {
+        $icaclsExit = 1
+    } finally {
+        $ErrorActionPreference = $prevErrAction
+        $global:LASTEXITCODE = 0
+    }
+
+    $aclVerified = ($icaclsExit -eq 0)
+    if ($aclVerified) {
+        try {
+            $verifyAcl = Get-Acl -LiteralPath $cleanTarget
+            $verifyRules = @($verifyAcl.Access)
+            if ((-not $verifyAcl.AreAccessRulesProtected) -or ($verifyRules.Count -lt 1)) {
+                $aclVerified = $false
+            } else {
+                foreach ($verifyRule in $verifyRules) {
+                    $verifySid = $verifyRule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                    if ($verifySid -cne $currentSidValue) {
+                        $aclVerified = $false
+                        break
+                    }
+                }
+            }
+        } catch {
+            $aclVerified = $false
+        }
+    }
+
+    if (-not $aclVerified) {
+        # Fallback: write a clean DACL-only SecurityDescriptor without touching Owner/Group
+        # (avoids the Windows PowerShell 5.1 Get-Acl | Set-Acl Owner-rewrite failure).
+        $newAcl = if ($IsDirectory) {
+            New-Object System.Security.AccessControl.DirectorySecurity
+        } else {
+            New-Object System.Security.AccessControl.FileSecurity
+        }
+        $newAcl.SetAccessRuleProtection($true, $false)
+        $inheritFlags = if ($IsDirectory) {
+            [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+        } else {
+            [System.Security.AccessControl.InheritanceFlags]::None
+        }
+        $ownerRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $currentSid,
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            $inheritFlags,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $newAcl.SetAccessRule($ownerRule)
+        Set-Acl -LiteralPath $cleanTarget -AclObject $newAcl
+    }
+}
+
 function Protect-ConfigDirAcl {
     param([string]$DirPath)
     try {
         if (-not (Test-Path -LiteralPath $DirPath -PathType Container)) {
             return
         }
-        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $acl = Get-Acl -LiteralPath $DirPath
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($existingRule in @($acl.Access)) {
-            [void]$acl.RemoveAccessRule($existingRule)
-        }
-        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $currentUser,
-            'FullControl',
-            'ContainerInherit,ObjectInherit',
-            'None',
-            'Allow'
-        )
-        $acl.AddAccessRule($rule)
-        Set-Acl -LiteralPath $DirPath -AclObject $acl
+        Set-OwnerOnlyAcl -TargetPath $DirPath -IsDirectory $true
     } catch {
         Write-Warning "Could not tighten NTFS permissions on config directory: $($_.Exception.Message)"
     }
@@ -249,21 +342,10 @@ function Protect-ConfigFileAcl {
         if (-not [string]::IsNullOrWhiteSpace($parentDir)) {
             Protect-ConfigDirAcl -DirPath $parentDir
         }
-        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $acl = Get-Acl -LiteralPath $Path
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($existingRule in @($acl.Access)) {
-            [void]$acl.RemoveAccessRule($existingRule)
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            return
         }
-        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $currentUser,
-            'FullControl',
-            'None',
-            'None',
-            'Allow'
-        )
-        $acl.AddAccessRule($rule)
-        Set-Acl -LiteralPath $Path -AclObject $acl
+        Set-OwnerOnlyAcl -TargetPath $Path -IsDirectory $false
     } catch {
         Write-Warning "Could not tighten NTFS permissions on config file: $($_.Exception.Message)"
     }
