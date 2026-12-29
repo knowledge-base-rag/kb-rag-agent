@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.6] - 2026-12-29
+
+### Added
+
+- **Zero-unzip Windows PowerShell bootstrapper (`packaging/windows/bootstrap.ps1`):**
+  - Added a SHA-256-verified 1-line Windows PowerShell bootstrapper supporting both Windows PowerShell 5.1 and PowerShell 7 (`iex "& { $(irm '<url>') } -Token 'kbr_live_...' -InstallAutoStart -RunNow"` and direct `-File` execution).
+  - Enforces TLS 1.2+, downloads `kb-rag-agent-windows-x86_64.zip` and `SHA256SUMS.txt` into a clean temp directory via `Invoke-WebRequest -UseBasicParsing` (avoiding browser Mark-of-the-Web prompts), verifies `Get-FileHash -Algorithm SHA256` strictly before extraction, extracts via `Expand-Archive`, runs defensive `Unblock-File`, forwards `-Token`, `-Server`, `-VaultPath`, `-InstallAutoStart`, `-RunNow`, and `-SkipLlm` to `install-windows.ps1`, and cleans up the temp directory in `finally`.
+- **Unextracted ZIP-preview guard & Windows packaging CI tests:**
+  - Updated `packaging/windows/Start-KB-RAG-Agent.cmd` and `packaging/windows/install-windows.ps1` to detect launches from inside an unextracted File Explorer ZIP preview (missing `kb-rag-agent.exe` or `install-windows.ps1` beside the script) and print clear bilingual EN/ZH "Extract All" instructions with a clean pause instead of a raw path error.
+  - Added `packaging/windows/test-windows-packaging.ps1` and wired Windows CI (`check-windows`) to validate syntax, file encodings, `bootstrap.ps1` SHA-256 verification/parameter forwarding/cleanup, and ZIP-preview guards under both PowerShell 7 and Windows PowerShell 5.1.
+
 ## [0.12.5] - 2026-12-28
 
 ### Fixed
@@ -170,7 +181,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Defense-in-depth filesystem security:** Non-overridable hardcoded credential file blocking, `.kb-rag-ignore` support, TOCTOU-resistant canonical symlink containment, per-mount isolation, and confined `_staging/` drafts.
 - **Cross-platform packaging & verified updates:** Zero-sudo background services (`launchd`, `systemd --user`, Windows Task Scheduler), Unix/Windows installers, multi-arch Docker image (`linux/amd64`, `linux/arm64`), and SHA-256 verified self-updater with rollback.
 
-[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.5...HEAD
+[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.6...HEAD
+[0.12.6]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.5...v0.12.6
 [0.12.5]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.4...v0.12.5
 [0.12.4]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.3...v0.12.4
 [0.12.3]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.2...v0.12.3

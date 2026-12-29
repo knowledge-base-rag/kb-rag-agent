@@ -374,12 +374,42 @@ while (`$true) {
 
 Write-Header
 
-# 1. Locate kb-rag-agent.exe
+# 1. Locate kb-rag-agent.exe (guard against launching from inside an unextracted Explorer ZIP preview)
+$IsZipPreviewDir = (-not [string]::IsNullOrWhiteSpace($ScriptDir)) -and ($ScriptDir -match '(?i)[\\/]Temp\d+_[^\\/]+\.zip([\\/]|$)')
 if (-not (Test-Path -LiteralPath $SourceExe -PathType Leaf)) {
-    if (Test-Path -LiteralPath $InstalledExe -PathType Leaf) {
+    if ((-not $IsZipPreviewDir) -and (Test-Path -LiteralPath $InstalledExe -PathType Leaf)) {
         $SourceExe = $InstalledExe
     } else {
-        throw "Could not find kb-rag-agent.exe next to install-windows.ps1 ('$SourceExe'). Please unzip the full Windows release archive first."
+        try {
+            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        } catch {
+            # Best-effort UTF-8 console encoding for bilingual output under Windows PowerShell 5.1.
+        }
+        Write-Host ''
+        Write-Host '============================================================' -ForegroundColor Yellow
+        Write-Host '  Please extract the ZIP file first / 请先解压整个 ZIP 压缩包' -ForegroundColor Yellow
+        Write-Host '============================================================' -ForegroundColor Yellow
+        Write-Host ''
+        Write-Host '[EN] kb-rag-agent.exe was not found next to install-windows.ps1.' -ForegroundColor White
+        Write-Host '     It looks like this script was launched from inside an unextracted ZIP preview.' -ForegroundColor White
+        Write-Host '     1. Close this window.' -ForegroundColor White
+        Write-Host '     2. Right-click kb-rag-agent-windows-x86_64.zip -> click "Extract All...".' -ForegroundColor White
+        Write-Host '     3. Open the extracted folder and double-click Start-KB-RAG-Agent.cmd.' -ForegroundColor White
+        Write-Host ''
+        Write-Host '[中文] 未在 install-windows.ps1 同目录下找到 kb-rag-agent.exe。' -ForegroundColor White
+        Write-Host '     您可能正在未解压的 ZIP 压缩包预览窗口中直接运行脚本。' -ForegroundColor White
+        Write-Host '     1. 关闭此窗口。' -ForegroundColor White
+        Write-Host '     2. 右键点击 kb-rag-agent-windows-x86_64.zip -> 选择「全部解压缩...」。' -ForegroundColor White
+        Write-Host '     3. 打开解压后的文件夹，再双击运行 Start-KB-RAG-Agent.cmd。' -ForegroundColor White
+        Write-Host ''
+        if ($IsInteractive -and ($env:KB_RAG_NO_PAUSE -ne '1') -and (-not [Console]::IsInputRedirected)) {
+            try {
+                [void](Read-Host 'Press Enter to close / 按回车键关闭')
+            } catch {
+                # Non-interactive host without console input.
+            }
+        }
+        exit 1
     }
 }
 

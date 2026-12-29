@@ -25,7 +25,7 @@ In scope for `knowledge-base-rag/kb-rag-agent`:
 - Local credential protection (`config.json` permissions/ACLs, secret redaction in Agent LLM Relay error paths, OAuth PKCE/Device Code handling).
 - Local `i8` embedding vector cache safety and permissions.
 - Local stdio MCP server (`kb-rag-agent mcp`) input validation and isolation.
-- Release installer scripts (`packaging/unix/install.sh`, `packaging/windows/install-windows.ps1`), Dockerfiles, and SHA-256 self-update verification.
+- Release installer scripts (`packaging/unix/install.sh`, `packaging/windows/bootstrap.ps1`, `packaging/windows/install-windows.ps1`), Dockerfiles, and SHA-256 self-update verification.
 
 For a detailed architectural breakdown of trust boundaries and explicit non-guarantees, read [THREAT_MODEL.md](THREAT_MODEL.md).
 

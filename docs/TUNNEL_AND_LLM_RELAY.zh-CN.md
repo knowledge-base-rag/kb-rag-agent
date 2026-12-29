@@ -25,7 +25,7 @@ kb-rag-agent service logs -f     # 实时跟踪代理日志
 kb-rag-agent service uninstall   # 停止并移除后台服务（绝不触碰你的知识库文件）
 ```
 
-在无管理员权限的 Windows 电脑上，可从 [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases) 下载 `kb-rag-agent-windows-x86_64.zip`，解压后双击运行 `Start-KB-RAG-Agent.cmd`（支持本地路径、映射网络盘 `Z:\...` 与 UNC 共享路径 `\\nas\share`）。
+在无管理员权限的 Windows 电脑上，可运行内置 SHA-256 校验的一键 PowerShell 安装命令（`iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"`，兼容 Windows PowerShell 5.1 与 7、免手动解压），或从 [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases) 下载 `kb-rag-agent-windows-x86_64.zip`、右键选择「全部解压缩...」后双击运行 `Start-KB-RAG-Agent.cmd`（支持本地路径、映射网络盘 `Z:\...` 与 UNC 共享路径 `\\nas\share`）。
 
 如需在 Linux 虚拟机（`systemd`）或群晖/威联通/TrueNAS NAS（Docker `:ro`）上 7×24 小时托管团队共享知识库，参见 [HEADLESS_TEAM_AGENT.zh-CN.md](HEADLESS_TEAM_AGENT.zh-CN.md) 与 [packaging/docker/docker-compose.agent.yml](../packaging/docker/docker-compose.agent.yml)。
 
@@ -100,10 +100,10 @@ sha256sum -c SHA256SUMS.txt
 gh attestation verify kb-rag-agent-macos-aarch64.tar.gz --repo knowledge-base-rag/kb-rag-agent
 
 # 核验 GHCR 多架构容器镜像（SLSA 溯源证明 + 随附 SBOM）
-gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.5 \
+gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.6 \
   --repo knowledge-base-rag/kb-rag-agent
 docker buildx imagetools inspect --format '{{json .SBOM}}' \
-  ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.5
+  ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.6
 ```
 
 ---

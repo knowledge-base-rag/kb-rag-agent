@@ -25,7 +25,7 @@ kb-rag-agent service logs -f     # Follow agent logs
 kb-rag-agent service uninstall   # Stop & remove service (never touches your vault)
 ```
 
-For Windows PCs without admin rights, unzip `kb-rag-agent-windows-x86_64.zip` from [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases) and run `Start-KB-RAG-Agent.cmd` (supports local paths, mapped NAS drives `Z:\...`, and UNC shares `\\nas\share`).
+For Windows PCs without admin rights, either run the SHA-256-verified 1-line PowerShell bootstrapper (`iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"`, PowerShell 5.1 & 7, zero manual unzip) or extract `kb-rag-agent-windows-x86_64.zip` from [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases) and double-click `Start-KB-RAG-Agent.cmd` (supports local paths, mapped NAS drives `Z:\...`, and UNC shares `\\nas\share`).
 
 For 24/7 shared team vaults on Linux VMs (`systemd`) or Synology/QNAP/TrueNAS NAS (Docker `:ro`), see [HEADLESS_TEAM_AGENT.md](HEADLESS_TEAM_AGENT.md) and [packaging/docker/docker-compose.agent.yml](../packaging/docker/docker-compose.agent.yml).
 
@@ -100,10 +100,10 @@ sha256sum -c SHA256SUMS.txt
 gh attestation verify kb-rag-agent-macos-aarch64.tar.gz --repo knowledge-base-rag/kb-rag-agent
 
 # Verify the GHCR multi-arch container image (SLSA provenance + attached SBOM)
-gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.5 \
+gh attestation verify oci://ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.6 \
   --repo knowledge-base-rag/kb-rag-agent
 docker buildx imagetools inspect --format '{{json .SBOM}}' \
-  ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.5
+  ghcr.io/knowledge-base-rag/kb-rag-agent:0.12.6
 ```
 
 ---

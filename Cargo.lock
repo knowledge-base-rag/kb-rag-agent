@@ -1630,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "kb-agent"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "kb-sync"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "kb-vault"
-version = "0.12.5"
+version = "0.12.6"
 dependencies = [
  "aho-corasick",
  "proptest",

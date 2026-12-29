@@ -27,7 +27,12 @@
 curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh | bash -s -- --no-setup
 ```
 
-- **Windows (no admin):** Download `kb-rag-agent-windows-x86_64.zip` from [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases), unzip, and run `Start-KB-RAG-Agent.cmd`.
+```powershell
+# Windows (no admin, zero unzip, SHA-256 verified — PowerShell 5.1 & 7)
+iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
+```
+
+- **Windows (.zip bundle, no admin):** Download `kb-rag-agent-windows-x86_64.zip` from [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases), right-click → **Extract All...**, and double-click `Start-KB-RAG-Agent.cmd`.
 - **Docker / NAS (`linux/amd64`, `linux/arm64`):** `docker pull ghcr.io/knowledge-base-rag/kb-rag-agent:latest` (see [docker-compose.agent.yml](packaging/docker/docker-compose.agent.yml)).
 - **From source (Rust 1.99+):** `cargo build --release --locked -p kb-agent --bin kb-rag-agent`
 
