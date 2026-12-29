@@ -40,7 +40,7 @@ kb-vault = { version = "0.12.5", path = "../kb-vault" }
 notify = "9"
 notify-debouncer-full = "0.8"
 pdf_oxide = { version = "0.3.78", default-features = false }
-quick-xml = "0.42"
+quick-xml = "0.43"
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "stream"] }
 safetensors = { version = "0.8", optional = true }
