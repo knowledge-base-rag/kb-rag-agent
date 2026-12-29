@@ -60,14 +60,20 @@ param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'kb-rag-agent'),
 
     [Parameter()]
-    [string]$ConfigPath = (Join-Path $env:APPDATA 'kb-rag-agent\config.json')
+    [string]$ConfigPath = (Join-Path $env:APPDATA 'kb-rag-agent\config.json'),
+
+    [Parameter()]
+    [string]$TaskName = 'KB-RAG-Agent'
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $DefaultServer = 'https://kb-rag.syzroy.com'
-$TaskName = 'KB-RAG-Agent'
+$TaskName = if ($null -eq $TaskName) { '' } else { $TaskName.Trim() }
+if ([string]::IsNullOrWhiteSpace($TaskName)) {
+    throw 'Invalid -TaskName parameter. Must be a non-empty task/startup name.'
+}
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SourceExe = Join-Path $ScriptDir 'kb-rag-agent.exe'
 $InstalledExe = Join-Path $InstallDir 'kb-rag-agent.exe'
@@ -210,27 +216,120 @@ function Add-DirToUserPath {
     }
 }
 
+function Set-OwnerOnlyAcl {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$TargetPath,
+
+        [Parameter(Mandatory = $true)]
+        [bool]$IsDirectory
+    )
+    $cleanTarget = if ($TargetPath.Length -gt 3) { $TargetPath.TrimEnd('\') } else { $TargetPath }
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $currentSid = $identity.User
+    $currentSidValue = $currentSid.Value
+
+    # Collect existing non-owner SIDs so icacls strips both inherited (/inheritance:r) and explicit (/remove) ACEs.
+    $nonOwnerSids = @{}
+    $scannedExisting = $false
+    try {
+        $existingAcl = Get-Acl -LiteralPath $cleanTarget
+        foreach ($existingRule in @($existingAcl.Access)) {
+            if ($null -eq $existingRule) { continue }
+            try {
+                $ruleSid = $existingRule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                if (-not [string]::IsNullOrWhiteSpace($ruleSid) -and ($ruleSid -cne $currentSidValue)) {
+                    $nonOwnerSids[$ruleSid.ToUpperInvariant()] = $ruleSid
+                }
+            } catch {
+                # Ignore unresolvable principals; post-check and .NET fallback handle any residual ACE.
+            }
+        }
+        $scannedExisting = $true
+    } catch {
+        $scannedExisting = $false
+    }
+    if (-not $scannedExisting) {
+        foreach ($wellKnownSid in @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545', 'S-1-5-11', 'S-1-1-0')) {
+            if ($wellKnownSid -cne $currentSidValue) {
+                $nonOwnerSids[$wellKnownSid] = $wellKnownSid
+            }
+        }
+    }
+
+    $grantSpec = if ($IsDirectory) { "*${currentSidValue}:(OI)(CI)F" } else { "*${currentSidValue}:F" }
+    $icaclsArgs = @($cleanTarget, '/inheritance:r', '/grant:r', $grantSpec)
+    foreach ($otherSid in @($nonOwnerSids.Values)) {
+        $icaclsArgs += @('/remove', "*$otherSid")
+    }
+
+    $icaclsExit = 1
+    $prevErrAction = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $null = & icacls.exe @icaclsArgs 2>&1
+        $icaclsExit = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+    } catch {
+        $icaclsExit = 1
+    } finally {
+        $ErrorActionPreference = $prevErrAction
+        $global:LASTEXITCODE = 0
+    }
+
+    $aclVerified = ($icaclsExit -eq 0)
+    if ($aclVerified) {
+        try {
+            $verifyAcl = Get-Acl -LiteralPath $cleanTarget
+            $verifyRules = @($verifyAcl.Access)
+            if ((-not $verifyAcl.AreAccessRulesProtected) -or ($verifyRules.Count -lt 1)) {
+                $aclVerified = $false
+            } else {
+                foreach ($verifyRule in $verifyRules) {
+                    $verifySid = $verifyRule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                    if ($verifySid -cne $currentSidValue) {
+                        $aclVerified = $false
+                        break
+                    }
+                }
+            }
+        } catch {
+            $aclVerified = $false
+        }
+    }
+
+    if (-not $aclVerified) {
+        # Fallback: write a clean DACL-only SecurityDescriptor without touching Owner/Group
+        # (avoids the Windows PowerShell 5.1 Get-Acl | Set-Acl Owner-rewrite failure).
+        $newAcl = if ($IsDirectory) {
+            New-Object System.Security.AccessControl.DirectorySecurity
+        } else {
+            New-Object System.Security.AccessControl.FileSecurity
+        }
+        $newAcl.SetAccessRuleProtection($true, $false)
+        $inheritFlags = if ($IsDirectory) {
+            [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+        } else {
+            [System.Security.AccessControl.InheritanceFlags]::None
+        }
+        $ownerRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $currentSid,
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            $inheritFlags,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $newAcl.SetAccessRule($ownerRule)
+        Set-Acl -LiteralPath $cleanTarget -AclObject $newAcl
+    }
+}
+
 function Protect-ConfigDirAcl {
     param([string]$DirPath)
     try {
         if (-not (Test-Path -LiteralPath $DirPath -PathType Container)) {
             return
         }
-        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $acl = Get-Acl -LiteralPath $DirPath
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($existingRule in @($acl.Access)) {
-            [void]$acl.RemoveAccessRule($existingRule)
-        }
-        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $currentUser,
-            'FullControl',
-            'ContainerInherit,ObjectInherit',
-            'None',
-            'Allow'
-        )
-        $acl.AddAccessRule($rule)
-        Set-Acl -LiteralPath $DirPath -AclObject $acl
+        Set-OwnerOnlyAcl -TargetPath $DirPath -IsDirectory $true
     } catch {
         Write-Warning "Could not tighten NTFS permissions on config directory: $($_.Exception.Message)"
     }
@@ -243,21 +342,10 @@ function Protect-ConfigFileAcl {
         if (-not [string]::IsNullOrWhiteSpace($parentDir)) {
             Protect-ConfigDirAcl -DirPath $parentDir
         }
-        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $acl = Get-Acl -LiteralPath $Path
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($existingRule in @($acl.Access)) {
-            [void]$acl.RemoveAccessRule($existingRule)
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            return
         }
-        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $currentUser,
-            'FullControl',
-            'None',
-            'None',
-            'Allow'
-        )
-        $acl.AddAccessRule($rule)
-        Set-Acl -LiteralPath $Path -AclObject $acl
+        Set-OwnerOnlyAcl -TargetPath $Path -IsDirectory $false
     } catch {
         Write-Warning "Could not tighten NTFS permissions on config file: $($_.Exception.Message)"
     }
@@ -267,17 +355,26 @@ function Stop-ExistingSupervisorAndAgent {
     try {
         $supervisors = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -and $_.CommandLine -like '*run-agent-hidden.ps1*' }
+        $supIds = @()
         foreach ($sup in @($supervisors)) {
-            Stop-Process -Id $sup.ProcessId -Force -ErrorAction SilentlyContinue
+            if ($null -ne $sup) {
+                $supIds += [int]$sup.ProcessId
+                Stop-Process -Id $sup.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($supIds.Count -gt 0) {
+            Wait-Process -Id $supIds -Timeout 5 -ErrorAction SilentlyContinue
         }
     } catch {
         # Best-effort supervisor cleanup when CIM is unavailable.
     }
-    $running = Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue
-    if ($running) {
+    $running = @(Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
         Write-Host 'Stopping existing kb-rag-agent instance...' -ForegroundColor DarkGray
+        $runningIds = @($running | ForEach-Object { $_.Id })
         $running | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 400
+        Wait-Process -Id $runningIds -Timeout 5 -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 200
     }
 }
 
@@ -862,15 +959,39 @@ if ($InstallAutoStart) {
 # 10. Optionally start agent now in background
 if ($RunNow) {
     Write-Host 'Starting kb-rag-agent in the background...' -ForegroundColor White
+    $startedViaTask = $false
     if ($autoStartMethod -eq 'ScheduledTask') {
-        Start-ScheduledTask -TaskName $TaskName
-    } else {
+        try {
+            Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+            Start-Sleep -Seconds 2
+            $proc = Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue | Select-Object -First 1
+            $supRunning = $false
+            if (-not $proc) {
+                try {
+                    $supMatch = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+                        Where-Object { $_.CommandLine -and $_.CommandLine -like "*$RunnerScript*" } |
+                        Select-Object -First 1
+                    $supRunning = ($null -ne $supMatch)
+                } catch {
+                    $supRunning = $false
+                }
+            }
+            if ($proc -or $supRunning) {
+                $startedViaTask = $true
+            } else {
+                Write-Host "  Scheduled Task '$TaskName' did not spawn in this session; launching background runner directly..." -ForegroundColor DarkYellow
+            }
+        } catch {
+            Write-Host "  Could not start Scheduled Task '$TaskName' immediately ($($_.Exception.Message)); launching background runner directly..." -ForegroundColor DarkYellow
+        }
+    }
+    if (-not $startedViaTask) {
         Start-Process -FilePath 'powershell.exe' `
             -ArgumentList @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $RunnerScript) `
             -WorkingDirectory $InstallDir `
             -WindowStyle Hidden
+        Start-Sleep -Seconds 2
     }
-    Start-Sleep -Seconds 2
     $proc = Get-Process -Name 'kb-rag-agent' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($proc) {
         Write-Host "  kb-rag-agent is running (PID $($proc.Id))." -ForegroundColor Green

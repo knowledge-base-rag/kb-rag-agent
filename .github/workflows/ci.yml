@@ -215,12 +215,16 @@ jobs:
             - name: Test workspace
               run: cargo test --workspace
 
-            - name: Test Windows packaging scripts (PowerShell 7 & Windows PowerShell 5.1)
+            - name: Build kb-rag-agent.exe for Windows packaging E2E test
+              run: cargo build -p kb-agent --bin kb-rag-agent
+
+            - name: Test Windows packaging scripts & live E2E (PowerShell 7 & Windows PowerShell 5.1)
               shell: pwsh
               run: |
                   $ErrorActionPreference = 'Stop'
-                  & ./packaging/windows/test-windows-packaging.ps1
-                  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./packaging/windows/test-windows-packaging.ps1
+                  $agentExe = (Resolve-Path './target/debug/kb-rag-agent.exe').Path
+                  & ./packaging/windows/test-windows-packaging.ps1 -AgentExe $agentExe
+                  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./packaging/windows/test-windows-packaging.ps1 -AgentExe $agentExe
                   if ($LASTEXITCODE -ne 0) {
                       throw "Windows PowerShell 5.1 packaging test suite failed with exit code $LASTEXITCODE"
                   }
