@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use reqwest::Client;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 use tracing::{debug, info};
 
 use crate::config::{
@@ -18,9 +20,9 @@ use crate::config::{
 #[cfg(feature = "local-embed")]
 use std::borrow::Cow;
 #[cfg(feature = "local-embed")]
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 #[cfg(feature = "local-embed")]
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Mutex, Weak};
 #[cfg(feature = "local-embed")]
 use std::time::Instant;
 
@@ -35,12 +37,141 @@ use crate::embeddings::{
 /// `true` when this binary was compiled with `--features local-embed` (pure-Rust `candle` support).
 pub const LOCAL_EMBED_FEATURE_ENABLED: bool = cfg!(feature = "local-embed");
 
+/// `true` when this binary was compiled with macOS Apple Metal acceleration (`--features local-embed-metal`).
+pub const LOCAL_EMBED_METAL_FEATURE_ENABLED: bool = cfg!(all(target_os = "macos", feature = "local-embed-metal"));
+
+/// `true` when this binary was compiled with macOS Accelerate BLAS acceleration (`--features local-embed-accelerate`).
+pub const LOCAL_EMBED_ACCELERATE_FEATURE_ENABLED: bool =
+    cfg!(all(target_os = "macos", feature = "local-embed-accelerate"));
+
+/// Device label reported by [`LocalCandleEmbeddingProvider::active_device_label`] when running on Apple Metal GPU.
+pub const LOCAL_EMBED_DEVICE_METAL: &str = "metal";
+/// Device label reported by [`LocalCandleEmbeddingProvider::active_device_label`] when running on CPU.
+pub const LOCAL_EMBED_DEVICE_CPU: &str = "cpu";
+
 /// Default public HuggingFace Hub base URL used strictly for initial lazy download of model files.
 pub const DEFAULT_HF_HUB_BASE_URL: &str = "https://huggingface.co";
+
+/// Curated China-accessible HuggingFace Hub mirror base URL for initial lazy download of model files.
+pub const HF_MIRROR_CN_BASE_URL: &str = "https://hf-mirror.com";
+
+/// Curated HuggingFace Hub mirror preset for on-device embedding model downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HfMirrorPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub base_url: &'static str,
+}
+
+/// Built-in HuggingFace Hub mirror presets (Global + China mirror).
+pub const HF_MIRROR_PRESETS: &[HfMirrorPreset] = &[
+    HfMirrorPreset {
+        id: "huggingface",
+        label: "HuggingFace Global",
+        base_url: DEFAULT_HF_HUB_BASE_URL,
+    },
+    HfMirrorPreset {
+        id: "hf-mirror-cn",
+        label: "HF Mirror (China)",
+        base_url: HF_MIRROR_CN_BASE_URL,
+    },
+];
+
+/// Look up a curated HuggingFace mirror preset by ID or common alias (`"huggingface"`, `"global"`,
+/// `"default"`, `"hf-mirror"`, `"hf-mirror-cn"`, `"cn"`, `"china"`).
+#[must_use]
+pub fn find_hf_mirror_preset(id_or_alias: &str) -> Option<&'static HfMirrorPreset> {
+    let lower = id_or_alias.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "huggingface" | "hf" | "global" | "default" => Some(&HF_MIRROR_PRESETS[0]),
+        "hf-mirror-cn" | "hf-mirror" | "hf_mirror" | "cn" | "china" => Some(&HF_MIRROR_PRESETS[1]),
+        _ => None,
+    }
+}
+
+/// Resolve a curated HuggingFace mirror preset ID/alias or validate a custom HTTPS base URL.
+///
+/// Empty or whitespace-only inputs resolve to [`DEFAULT_HF_HUB_BASE_URL`].
+pub fn resolve_hf_mirror_base_url(preset_or_url: &str, allow_insecure_loopback: bool) -> Result<String> {
+    let trimmed = preset_or_url.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_HF_HUB_BASE_URL.to_owned());
+    }
+    if let Some(preset) = find_hf_mirror_preset(trimmed) {
+        return Ok(preset.base_url.to_owned());
+    }
+    validate_hf_base_url(trimmed, allow_insecure_loopback)
+}
 
 /// Default batch size for CPU on-device embedding inference (balances throughput and peak RAM:
 /// keeps `[B, H, S, S]` attention buffers small enough to fit L2/SLC cache while cutting peak RSS).
 pub const DEFAULT_LOCAL_EMBED_BATCH_SIZE: usize = 4;
+
+/// Default batch size for Apple Metal GPU on-device embedding inference (4× CPU batch size to
+/// saturate unified-memory GPU cores while preserving 2-bucket length-bucketing per 32-chunk sync).
+pub const DEFAULT_LOCAL_EMBED_METAL_BATCH_SIZE: usize = 16;
+
+/// Progress snapshot emitted while downloading and SHA-256-verifying on-device embedding model files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDownloadProgress {
+    /// Canonical HuggingFace model identifier (e.g. `"intfloat/multilingual-e5-small"`).
+    pub model_id: String,
+    /// Relative path of the file currently being downloaded or verified (e.g. `"model.safetensors"`).
+    pub relative_path: String,
+    /// 1-based index of the current file in the download plan (`1..=total_files`).
+    pub file_index: usize,
+    /// Total number of files in the download plan.
+    pub total_files: usize,
+    /// Cumulative bytes downloaded for the current file so far.
+    pub bytes_downloaded: u64,
+    /// Expected total bytes for the current file from HTTP `Content-Length`, when provided.
+    pub total_bytes: Option<u64>,
+    /// `true` once file streaming has completed and final SHA-256 verification / atomic commit is running.
+    pub verifying_sha256: bool,
+}
+
+impl ModelDownloadProgress {
+    /// Convenience alias for `self.relative_path`.
+    #[must_use]
+    pub fn file(&self) -> &str {
+        &self.relative_path
+    }
+}
+
+/// Progress callback invoked while streaming and verifying on-device embedding model files.
+pub type ModelDownloadProgressCallback = Arc<dyn Fn(ModelDownloadProgress) + Send + Sync>;
+
+/// Typed error returned when an on-device embedding model download is cancelled by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDownloadCancelled {
+    pub model_id: String,
+    pub relative_path: Option<String>,
+}
+
+impl std::fmt::Display for ModelDownloadCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.relative_path {
+            Some(path) => write!(
+                f,
+                "on-device embedding model download cancelled for '{}' while downloading '{}'",
+                self.model_id, path
+            ),
+            None => write!(
+                f,
+                "on-device embedding model download cancelled for '{}'",
+                self.model_id
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ModelDownloadCancelled {}
+
+/// Returns `true` if `err` (or any cause in its anyhow chain) is [`ModelDownloadCancelled`].
+#[must_use]
+pub fn is_download_cancelled(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<ModelDownloadCancelled>())
+}
 
 /// Connect timeout for initial HuggingFace Hub model download.
 const MODEL_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -240,6 +371,56 @@ pub fn resolve_cached_model_files(model_id: &str, model_dir: &Path) -> Option<Lo
     })
 }
 
+/// Compute total disk usage in bytes for all cached files belonging to `model_id` under
+/// `models_cache_dir`. Returns `Ok(0)` when the model directory does not exist yet.
+///
+/// Never follows symlinks and validates `model_id` strictly to prevent path traversal.
+pub fn cached_model_disk_bytes(models_cache_dir: &Path, model_id: &str) -> Result<u64> {
+    let model_dir = model_dir_for_id(models_cache_dir, model_id)?;
+    if !model_dir.exists() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for entry in walkdir::WalkDir::new(&model_dir).follow_links(false) {
+        let entry =
+            entry.with_context(|| format!("failed to inspect cached model directory {}", model_dir.display()))?;
+        if entry.file_type().is_file() {
+            let meta = entry
+                .metadata()
+                .with_context(|| format!("failed to stat cached model file {}", entry.path().display()))?;
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
+/// Remove all cached files for `model_id` under `models_cache_dir` (and prune its parent `<org>`
+/// folder if it becomes empty). Returns `Ok(true)` if the model directory existed and was removed,
+/// or `Ok(false)` if nothing was cached on disk.
+pub fn delete_cached_model_files(models_cache_dir: &Path, model_id: &str) -> Result<bool> {
+    let model_dir = model_dir_for_id(models_cache_dir, model_id)?;
+    if !model_dir.starts_with(models_cache_dir) || model_dir == models_cache_dir {
+        bail!(
+            "refusing to delete cached model path '{}' outside '{}'",
+            model_dir.display(),
+            models_cache_dir.display()
+        );
+    }
+    if !model_dir.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&model_dir)
+        .with_context(|| format!("failed to remove cached model directory {}", model_dir.display()))?;
+    // Best-effort remove empty `<models_cache_dir>/<org>` parent directory without failing if non-empty.
+    if let Some(org_dir) = model_dir.parent()
+        && org_dir != models_cache_dir
+        && org_dir.starts_with(models_cache_dir)
+    {
+        let _ = std::fs::remove_dir(org_dir);
+    }
+    Ok(true)
+}
+
 /// Validate a HuggingFace Hub / mirror base URL used for initial model downloads.
 pub fn validate_hf_base_url(raw: &str, allow_insecure_loopback: bool) -> Result<String> {
     let normalized = validate_agent_llm_base_url(raw).context("invalid HuggingFace Hub base URL")?;
@@ -324,12 +505,8 @@ fn validate_download_redirect_url(url: &reqwest::Url, allow_http_loopback: bool)
 
 /// Ensure all required model files for `model_id` are cached under `models_cache_dir`.
 ///
-/// - When cached files already exist and `force_download` is `false`, returns immediately with
-///   **zero network calls** (100% offline reuse).
-/// - When downloading, streams each file into a sibling temporary file, verifies its SHA-256
-///   against pinned curated digests (if defined), enforces size caps, writes with `0600`
-///   permissions on Unix, syncs, and renames atomically so interrupted downloads never corrupt
-///   the cache.
+/// Thin backward-compatible wrapper around [`ensure_model_files_with_progress`] with no progress
+/// callback or cancellation signal.
 pub async fn ensure_model_files(
     model_id: &str,
     models_cache_dir: &Path,
@@ -337,7 +514,69 @@ pub async fn ensure_model_files(
     force_download: bool,
     allow_insecure_loopback: bool,
 ) -> Result<LocalModelFiles> {
+    ensure_model_files_with_progress(
+        model_id,
+        models_cache_dir,
+        hf_base_url,
+        force_download,
+        allow_insecure_loopback,
+        None,
+        None,
+    )
+    .await
+}
+
+fn check_download_cancelled(
+    cancel: &Option<watch::Receiver<bool>>,
+    model_id: &str,
+    relative_path: Option<&str>,
+) -> Result<()> {
+    if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(anyhow::Error::new(ModelDownloadCancelled {
+            model_id: model_id.to_owned(),
+            relative_path: relative_path.map(str::to_owned),
+        }));
+    }
+    Ok(())
+}
+
+async fn wait_for_download_cancel(cancel: &mut Option<watch::Receiver<bool>>) {
+    match cancel {
+        Some(rx) => loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                // Sender was dropped without signalling `true`: stay pending so normal downloads finish.
+                std::future::pending::<()>().await;
+            }
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Ensure all required model files for `model_id` are cached under `models_cache_dir`, with
+/// optional live download progress reporting and cooperative cancellation.
+///
+/// - When cached files already exist and `force_download` is `false`, returns immediately with
+///   **zero network calls** (100% offline reuse), unless `cancel` is already asserted.
+/// - Accepts either a curated mirror preset ID (see [`HF_MIRROR_PRESETS`]) or a validated HTTPS URL
+///   for `hf_base_url`.
+/// - When downloading, streams each file into a sibling temporary file, verifies its SHA-256
+///   against pinned curated digests (if defined), enforces size caps, writes with `0600`
+///   permissions on Unix, syncs, and renames atomically so interrupted or cancelled downloads
+///   never leave partial or corrupt artifacts on disk.
+pub async fn ensure_model_files_with_progress(
+    model_id: &str,
+    models_cache_dir: &Path,
+    hf_base_url: &str,
+    force_download: bool,
+    allow_insecure_loopback: bool,
+    on_progress: Option<ModelDownloadProgressCallback>,
+    mut cancel: Option<watch::Receiver<bool>>,
+) -> Result<LocalModelFiles> {
     let canonical_id = validate_local_embed_model_id(model_id)?;
+    check_download_cancelled(&cancel, &canonical_id, None)?;
     let model_dir = model_dir_for_id(models_cache_dir, &canonical_id)?;
 
     if !force_download && let Some(cached) = resolve_cached_model_files(&canonical_id, &model_dir) {
@@ -349,7 +588,7 @@ pub async fn ensure_model_files(
         return Ok(cached);
     }
 
-    let base_url = validate_hf_base_url(hf_base_url, allow_insecure_loopback)?;
+    let base_url = resolve_hf_mirror_base_url(hf_base_url, allow_insecure_loopback)?;
     let allow_http_redirect = allow_insecure_loopback && is_loopback_endpoint_url(&base_url);
     crate::ensure_rustls_crypto_provider();
     let http = Client::builder()
@@ -372,11 +611,15 @@ pub async fn ensure_model_files(
     let file_specs = find_curated_local_model(&canonical_id)
         .map(|spec| spec.files)
         .unwrap_or(GENERIC_MODEL_FILES);
+    let total_files = file_specs.len();
 
     let mut manifest_files = std::collections::BTreeMap::new();
     let mut downloaded_any = false;
 
-    for spec in file_specs {
+    for (idx, spec) in file_specs.iter().enumerate() {
+        let file_index = idx + 1;
+        check_download_cancelled(&cancel, &canonical_id, Some(spec.relative_path))?;
+
         let dest_path = join_safe_relative_path(&model_dir, spec.relative_path)?;
         if !force_download
             && let Ok(meta) = std::fs::metadata(&dest_path)
@@ -393,13 +636,41 @@ pub async fn ensure_model_files(
                     "cached model file SHA-256 mismatch; re-downloading cleanly"
                 );
             } else {
+                if let Some(cb) = &on_progress {
+                    cb(ModelDownloadProgress {
+                        model_id: canonical_id.clone(),
+                        relative_path: spec.relative_path.to_owned(),
+                        file_index,
+                        total_files,
+                        bytes_downloaded: meta.len(),
+                        total_bytes: Some(meta.len()),
+                        verifying_sha256: false,
+                    });
+                }
                 manifest_files.insert(spec.relative_path.to_owned(), sha);
                 continue;
             }
         }
 
         let url = format!("{base_url}/{canonical_id}/resolve/main/{}", spec.relative_path);
-        match download_file_atomic_verified(&http, &url, &dest_path, spec.max_bytes, spec.expected_sha256).await {
+        let progress_ctx = DownloadProgressContext {
+            model_id: &canonical_id,
+            relative_path: spec.relative_path,
+            file_index,
+            total_files,
+            on_progress: on_progress.as_ref(),
+        };
+        match download_file_atomic_verified(
+            &http,
+            &url,
+            &dest_path,
+            spec.max_bytes,
+            spec.expected_sha256,
+            &progress_ctx,
+            &mut cancel,
+        )
+        .await
+        {
             Ok(Some(sha)) => {
                 downloaded_any = true;
                 manifest_files.insert(spec.relative_path.to_owned(), sha);
@@ -417,6 +688,7 @@ pub async fn ensure_model_files(
                     spec.relative_path
                 );
             }
+            Err(err) if is_download_cancelled(&err) => return Err(err),
             Err(err) if !spec.required => {
                 debug!(
                     model = %canonical_id,
@@ -534,6 +806,57 @@ fn open_private_tmp_file(path: &Path) -> Result<File> {
     }
 }
 
+struct DownloadProgressContext<'a> {
+    model_id: &'a str,
+    relative_path: &'a str,
+    file_index: usize,
+    total_files: usize,
+    on_progress: Option<&'a ModelDownloadProgressCallback>,
+}
+
+impl DownloadProgressContext<'_> {
+    fn emit(&self, bytes_downloaded: u64, total_bytes: Option<u64>, verifying_sha256: bool) {
+        if let Some(cb) = self.on_progress {
+            cb(ModelDownloadProgress {
+                model_id: self.model_id.to_owned(),
+                relative_path: self.relative_path.to_owned(),
+                file_index: self.file_index,
+                total_files: self.total_files,
+                bytes_downloaded,
+                total_bytes,
+                verifying_sha256,
+            });
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring sibling `.tmp` files are always deleted on error, cancellation,
+/// or async task drop unless explicitly disarmed after an atomic rename succeeds.
+///
+/// Always declare this BEFORE opening the [`File`] handle so reverse-order local drop closes
+/// the file descriptor first (required on Windows for `remove_file` to succeed).
+struct TempFileCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Stream a file from `url` to a sibling temp file, compute its SHA-256 on the fly, verify
 /// against `expected_sha256` if set, and atomically rename into `dest_path`.
 ///
@@ -544,17 +867,28 @@ async fn download_file_atomic_verified(
     dest_path: &Path,
     max_bytes: usize,
     expected_sha256: Option<&str>,
+    progress: &DownloadProgressContext<'_>,
+    cancel: &mut Option<watch::Receiver<bool>>,
 ) -> Result<Option<String>> {
+    check_download_cancelled(cancel, progress.model_id, Some(progress.relative_path))?;
+
     let parent = dest_path
         .parent()
         .context("download destination must have a parent directory")?;
     ensure_secure_dir(parent)?;
 
-    let mut resp = http
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("failed to download model file from '{url}'"))?;
+    let mut resp = tokio::select! {
+        biased;
+        () = wait_for_download_cancel(cancel) => {
+            return Err(anyhow::Error::new(ModelDownloadCancelled {
+                model_id: progress.model_id.to_owned(),
+                relative_path: Some(progress.relative_path.to_owned()),
+            }));
+        }
+        send_res = http.get(url).send() => {
+            send_res.with_context(|| format!("failed to download model file from '{url}'"))?
+        }
+    };
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -566,7 +900,8 @@ async fn download_file_atomic_verified(
         );
     }
 
-    if let Some(content_len) = resp.content_length()
+    let total_bytes = resp.content_length();
+    if let Some(content_len) = total_bytes
         && content_len > max_bytes as u64
     {
         bail!("model file '{url}' size ({content_len} bytes) exceeds safety limit ({max_bytes} bytes)");
@@ -576,16 +911,31 @@ async fn download_file_atomic_verified(
     let file_name = dest_path.file_name().and_then(|s| s.to_str()).unwrap_or("model.bin");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
+    // Declared BEFORE `file` so `file` is guaranteed to close before `tmp_guard` removes `tmp_path`.
+    let mut tmp_guard = TempFileCleanupGuard::new(tmp_path.clone());
     let mut file = open_private_tmp_file(&tmp_path)?;
     let mut hasher = Sha256::new();
     let mut written: usize = 0;
 
+    progress.emit(0, total_bytes, false);
+
     let stream_res: Result<()> = async {
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .with_context(|| format!("failed while streaming model file from '{url}'"))?
-        {
+        loop {
+            let chunk_opt = tokio::select! {
+                biased;
+                () = wait_for_download_cancel(cancel) => {
+                    return Err(anyhow::Error::new(ModelDownloadCancelled {
+                        model_id: progress.model_id.to_owned(),
+                        relative_path: Some(progress.relative_path.to_owned()),
+                    }));
+                }
+                next_chunk = resp.chunk() => {
+                    next_chunk.with_context(|| format!("failed while streaming model file from '{url}'"))?
+                }
+            };
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
             written = written.saturating_add(chunk.len());
             if written > max_bytes {
                 bail!("model file '{url}' exceeded safety limit ({max_bytes} bytes) while streaming");
@@ -593,10 +943,15 @@ async fn download_file_atomic_verified(
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .with_context(|| format!("failed to write temporary model file {}", tmp_path.display()))?;
+            if !chunk.is_empty() {
+                progress.emit(written as u64, total_bytes, false);
+            }
         }
+        check_download_cancelled(cancel, progress.model_id, Some(progress.relative_path))?;
         if written == 0 {
             bail!("model file '{url}' returned empty body");
         }
+        progress.emit(written as u64, total_bytes, true);
         file.sync_all()
             .with_context(|| format!("failed to sync temporary model file {}", tmp_path.display()))?;
         Ok(())
@@ -606,7 +961,7 @@ async fn download_file_atomic_verified(
     drop(file);
 
     if let Err(err) = stream_res {
-        let _ = std::fs::remove_file(&tmp_path);
+        drop(tmp_guard);
         return Err(err);
     }
 
@@ -614,12 +969,14 @@ async fn download_file_atomic_verified(
     if let Some(expected) = expected_sha256
         && !actual_sha256.eq_ignore_ascii_case(expected)
     {
-        let _ = std::fs::remove_file(&tmp_path);
+        drop(tmp_guard);
         bail!("SHA-256 verification failed for '{url}': expected {expected}, got {actual_sha256}");
     }
 
+    check_download_cancelled(cancel, progress.model_id, Some(progress.relative_path))?;
+
     if let Err(err) = std::fs::rename(&tmp_path, dest_path) {
-        let _ = std::fs::remove_file(&tmp_path);
+        drop(tmp_guard);
         return Err(err).with_context(|| {
             format!(
                 "failed to atomically move downloaded model file {} -> {}",
@@ -629,6 +986,7 @@ async fn download_file_atomic_verified(
         });
     }
 
+    tmp_guard.disarm();
     Ok(Some(actual_sha256))
 }
 
@@ -650,6 +1008,104 @@ mod candle_backend {
     const MAX_SAFETENSORS_HEADER_BYTES: usize = 16 * 1024 * 1024;
     /// Reusable streaming read chunk size for zero-copy F32 tensor loading (256 KiB, divisible by 4).
     const STREAM_READ_CHUNK_BYTES: usize = 256 * 1024;
+
+    const ACTIVE_DEVICE_UNSET: u8 = 0;
+    const ACTIVE_DEVICE_CPU: u8 = 1;
+    const ACTIVE_DEVICE_METAL: u8 = 2;
+
+    pub(super) fn device_label(device: &Device) -> &'static str {
+        if device.is_metal() {
+            LOCAL_EMBED_DEVICE_METAL
+        } else {
+            LOCAL_EMBED_DEVICE_CPU
+        }
+    }
+
+    fn device_code(device: &Device) -> u8 {
+        if device.is_metal() {
+            ACTIVE_DEVICE_METAL
+        } else {
+            ACTIVE_DEVICE_CPU
+        }
+    }
+
+    fn code_to_device_label(code: u8) -> Option<&'static str> {
+        match code {
+            ACTIVE_DEVICE_METAL => Some(LOCAL_EMBED_DEVICE_METAL),
+            ACTIVE_DEVICE_CPU => Some(LOCAL_EMBED_DEVICE_CPU),
+            _ => None,
+        }
+    }
+
+    pub(super) fn default_batch_size_for_device(device: &Device) -> usize {
+        if device.is_metal() {
+            DEFAULT_LOCAL_EMBED_METAL_BATCH_SIZE
+        } else {
+            DEFAULT_LOCAL_EMBED_BATCH_SIZE
+        }
+    }
+
+    /// Verify that basic floating-point matmul and host readback succeed on `device` before
+    /// committing model weights to it.
+    #[cfg(any(test, all(target_os = "macos", feature = "local-embed-metal")))]
+    pub(super) fn verify_device_smoke_op(device: &Device) -> candle_core::Result<()> {
+        let a = Tensor::from_vec(vec![1.0_f32, 2.0, 3.0, 4.0], (2, 2), device)?;
+        let b = Tensor::from_vec(vec![2.0_f32, 0.0, 0.0, 2.0], (2, 2), device)?;
+        let prod = a.matmul(&b)?;
+        let out = prod.to_vec2::<f32>()?;
+        if out.len() != 2
+            || out[0].len() != 2
+            || out[1].len() != 2
+            || (out[0][0] - 2.0).abs() > 1e-3
+            || (out[1][1] - 8.0).abs() > 1e-3
+        {
+            return Err(candle_core::Error::Msg(format!(
+                "device smoke op returned unexpected values: {out:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Resolve a candidate accelerator device and run a minimal tensor smoke test, falling back
+    /// safely to [`Device::Cpu`] with a warning if initialization or kernel execution fails.
+    #[cfg(any(test, all(target_os = "macos", feature = "local-embed-metal")))]
+    pub(super) fn resolve_best_device_with<F>(try_accelerator: F) -> Device
+    where
+        F: FnOnce() -> candle_core::Result<Device>,
+    {
+        match try_accelerator() {
+            Ok(device) => match verify_device_smoke_op(&device) {
+                Ok(()) => device,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "on-device embedding accelerator smoke test failed; falling back to CPU"
+                    );
+                    Device::Cpu
+                }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "on-device embedding accelerator unavailable; falling back to CPU"
+                );
+                Device::Cpu
+            }
+        }
+    }
+
+    /// Select the fastest supported `candle` device for this build & host (Apple Metal when
+    /// compiled with `local-embed-metal` on macOS and verified working; otherwise `Device::Cpu`).
+    pub(super) fn resolve_best_device() -> Device {
+        #[cfg(all(target_os = "macos", feature = "local-embed-metal"))]
+        {
+            resolve_best_device_with(|| Device::new_metal(0))
+        }
+        #[cfg(not(all(target_os = "macos", feature = "local-embed-metal")))]
+        {
+            Device::Cpu
+        }
+    }
 
     #[derive(Debug, Clone, Deserialize)]
     struct SafetensorEntryRaw {
@@ -1201,7 +1657,7 @@ mod candle_backend {
     }
 
     impl BertEncoder {
-        fn load(cfg: &HfModelConfig, pooling: PoolingStrategy, vb: VarBuilder<'_>) -> Result<Self> {
+        fn load(cfg: &HfModelConfig, pooling: PoolingStrategy, vb: VarBuilder<'_>, device: Device) -> Result<Self> {
             cfg.validate()?;
             let root = if vb.contains_tensor("embeddings.word_embeddings.weight") {
                 vb
@@ -1233,7 +1689,7 @@ mod candle_backend {
                 max_seq_len: cfg.max_seq_len(),
                 pad_token_id: cfg.pad_token_id,
                 pooling,
-                device: Device::Cpu,
+                device,
             })
         }
 
@@ -1358,15 +1814,17 @@ mod candle_backend {
 
             // Safe-Rust streaming safetensors load (zero `unsafe` mmap, zero duplicate full-file
             // `Vec<u8>` buffer): reads only tensors requested by `BertEncoder` directly from disk.
+            let device = resolve_best_device();
             let backend = StreamingSafetensorsBackend::open(&files.weights_path)?;
-            let vb = VarBuilder::from_backend(Box::new(backend), DType::F32, Device::Cpu);
-            let encoder = BertEncoder::load(&cfg, pooling, vb)?;
+            let vb = VarBuilder::from_backend(Box::new(backend), DType::F32, device.clone());
+            let encoder = BertEncoder::load(&cfg, pooling, vb, device)?;
 
             info!(
                 model = %files.model_id,
                 dims = encoder.hidden_size,
                 max_seq_len = encoder.max_seq_len,
                 pooling = ?encoder.pooling,
+                device = device_label(&encoder.device),
                 "loaded pure-Rust candle on-device embedding model"
             );
 
@@ -1383,13 +1841,15 @@ mod candle_backend {
         idle_timeout: Option<Duration>,
         /// Async lock preventing concurrent redundant downloads of the same model.
         download_lock: tokio::sync::Mutex<()>,
-        /// Synchronous lock guarding loaded model weights & serializing CPU inference batches.
+        /// Synchronous lock guarding loaded model weights & serializing inference batches.
         loaded: Mutex<Option<LoadedCandleModel>>,
         /// Milliseconds since `created_at` when the model was last loaded or used.
         last_used_ms: AtomicU64,
         created_at: Instant,
         /// Learned vector dimensionality once loaded (or from curated metadata).
         learned_dims: AtomicUsize,
+        /// Resolved active execution device (`ACTIVE_DEVICE_*`).
+        active_device: AtomicU8,
         /// Whether a single background idle-reaper task is currently armed.
         reaper_active: AtomicBool,
         /// Count of idle/explicit model unloads (for observability and tests).
@@ -1545,7 +2005,7 @@ mod candle_backend {
     pub struct LocalCandleEmbeddingProvider {
         state: Arc<LocalEmbedState>,
         resolved_prefix_mode: ResolvedEmbeddingPrefixMode,
-        batch_size: usize,
+        batch_size_override: Option<usize>,
     }
 
     impl std::fmt::Debug for LocalCandleEmbeddingProvider {
@@ -1554,7 +2014,8 @@ mod candle_backend {
                 .field("model_id", &self.state.model_id)
                 .field("model_dir", &self.state.model_dir)
                 .field("resolved_prefix_mode", &self.resolved_prefix_mode)
-                .field("batch_size", &self.batch_size)
+                .field("batch_size_override", &self.batch_size_override)
+                .field("active_device", &self.active_device_label())
                 .field("idle_timeout", &self.state.idle_timeout)
                 .field("is_loaded", &self.is_loaded())
                 .field("dims", &self.dims())
@@ -1594,10 +2055,20 @@ mod candle_backend {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    find_hf_mirror_preset(raw)
+                        .map(|preset| preset.base_url)
+                        .unwrap_or_else(|| raw.trim_end_matches('/'))
+                })
                 .unwrap_or(DEFAULT_HF_HUB_BASE_URL)
                 .to_owned();
 
             let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+            let initial_device = if LOCAL_EMBED_METAL_FEATURE_ENABLED {
+                ACTIVE_DEVICE_UNSET
+            } else {
+                ACTIVE_DEVICE_CPU
+            };
             Ok(Self {
                 state: Arc::new(LocalEmbedState {
                     model_id: valid.model,
@@ -1611,19 +2082,23 @@ mod candle_backend {
                     last_used_ms: AtomicU64::new(0),
                     created_at: Instant::now(),
                     learned_dims: AtomicUsize::new(expected_dims),
+                    active_device: AtomicU8::new(initial_device),
                     reaper_active: AtomicBool::new(false),
                     unload_count: AtomicU64::new(0),
                     shutdown_tx,
                 }),
                 resolved_prefix_mode,
-                batch_size: DEFAULT_LOCAL_EMBED_BATCH_SIZE,
+                batch_size_override: None,
             })
         }
 
         /// Override per-call inference batch size (clamped to `1..=128`).
+        ///
+        /// When unset, batch size scales automatically for the active execution device
+        /// ([`DEFAULT_LOCAL_EMBED_METAL_BATCH_SIZE`] on Metal GPU vs [`DEFAULT_LOCAL_EMBED_BATCH_SIZE`] on CPU).
         #[must_use]
         pub fn with_batch_size(mut self, batch_size: usize) -> Self {
-            self.batch_size = batch_size.clamp(1, 128);
+            self.batch_size_override = Some(batch_size.clamp(1, 128));
             self
         }
 
@@ -1649,6 +2124,38 @@ mod candle_backend {
         #[must_use]
         pub fn model_dir(&self) -> &Path {
             &self.state.model_dir
+        }
+
+        /// Configured HuggingFace Hub or mirror base URL for initial model downloads.
+        #[must_use]
+        pub fn hf_base_url(&self) -> &str {
+            &self.state.hf_base_url
+        }
+
+        /// Active execution device label (`"metal"` | `"cpu"`) for Diagnostics and Settings UI.
+        #[must_use]
+        pub fn active_device_label(&self) -> &'static str {
+            if let Some(label) = code_to_device_label(self.state.active_device.load(Ordering::Acquire)) {
+                return label;
+            }
+            let resolved = resolve_best_device();
+            self.state
+                .active_device
+                .store(device_code(&resolved), Ordering::Release);
+            device_label(&resolved)
+        }
+
+        /// Effective micro-batch size for the active device (respecting any explicit [`Self::with_batch_size`]).
+        #[must_use]
+        pub fn effective_batch_size(&self) -> usize {
+            if let Some(explicit) = self.batch_size_override {
+                return explicit;
+            }
+            if self.active_device_label() == LOCAL_EMBED_DEVICE_METAL {
+                DEFAULT_LOCAL_EMBED_METAL_BATCH_SIZE
+            } else {
+                DEFAULT_LOCAL_EMBED_BATCH_SIZE
+            }
         }
 
         /// Effective prefix mode (e.g. `E5` for `intfloat/multilingual-e5-small`).
@@ -1687,13 +2194,25 @@ mod candle_backend {
 
         /// Ensure all required model files exist locally, downloading & SHA-256-verifying if absent.
         pub async fn ensure_downloaded(&self, force_download: bool) -> Result<LocalModelFiles> {
+            self.ensure_downloaded_with_progress(force_download, None, None).await
+        }
+
+        /// Ensure all required model files exist locally with live progress reporting and cancellation.
+        pub async fn ensure_downloaded_with_progress(
+            &self,
+            force_download: bool,
+            on_progress: Option<ModelDownloadProgressCallback>,
+            cancel: Option<watch::Receiver<bool>>,
+        ) -> Result<LocalModelFiles> {
             let _dl_guard = self.state.download_lock.lock().await;
-            ensure_model_files(
+            ensure_model_files_with_progress(
                 &self.state.model_id,
                 &self.state.models_cache_dir,
                 &self.state.hf_base_url,
                 force_download,
                 self.state.allow_insecure_loopback_http,
+                on_progress,
+                cancel,
             )
             .await
         }
@@ -1719,12 +2238,15 @@ mod candle_backend {
 
             let state = Arc::clone(&self.state);
             let rt_handle = tokio::runtime::Handle::current();
-            let batch_size = self.batch_size;
+            let batch_size_override = self.batch_size_override;
             let vectors = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
                 let mut guard = state.loaded.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.is_none() {
                     let loaded = LoadedCandleModel::load_from_files(&files)?;
                     state.learned_dims.store(loaded.encoder.hidden_size, Ordering::Relaxed);
+                    state
+                        .active_device
+                        .store(device_code(&loaded.encoder.device), Ordering::Release);
                     *guard = Some(loaded);
                     // Mark active and arm the idle reaper immediately upon storing weights so even
                     // if the outer async caller times out or `encode_batch` fails, weights still unload.
@@ -1734,6 +2256,8 @@ mod candle_backend {
                 let model = guard
                     .as_ref()
                     .context("loaded on-device embedding model unexpectedly absent")?;
+                let batch_size =
+                    batch_size_override.unwrap_or_else(|| default_batch_size_for_device(&model.encoder.device));
 
                 let all_vectors = if inputs.len() <= batch_size {
                     model.encoder.encode_batch(&model.tokenizer, &inputs)?
@@ -1895,6 +2419,341 @@ mod tests {
         assert!(
             validate_download_redirect_url(&reqwest::Url::parse("http://127.0.0.1:8080/blob").unwrap(), true,).is_ok()
         );
+    }
+
+    #[test]
+    fn hf_mirror_presets_and_custom_url_resolution() {
+        assert_eq!(DEFAULT_HF_HUB_BASE_URL, "https://huggingface.co");
+        assert_eq!(HF_MIRROR_CN_BASE_URL, "https://hf-mirror.com");
+        assert_eq!(HF_MIRROR_PRESETS.len(), 2);
+        assert_eq!(HF_MIRROR_PRESETS[0].base_url, DEFAULT_HF_HUB_BASE_URL);
+        assert_eq!(HF_MIRROR_PRESETS[1].base_url, HF_MIRROR_CN_BASE_URL);
+
+        assert_eq!(
+            find_hf_mirror_preset("huggingface").map(|p| p.base_url),
+            Some(DEFAULT_HF_HUB_BASE_URL)
+        );
+        assert_eq!(
+            find_hf_mirror_preset("global").map(|p| p.base_url),
+            Some(DEFAULT_HF_HUB_BASE_URL)
+        );
+        assert_eq!(
+            find_hf_mirror_preset("hf-mirror-cn").map(|p| p.base_url),
+            Some(HF_MIRROR_CN_BASE_URL)
+        );
+        assert_eq!(
+            find_hf_mirror_preset("hf-mirror").map(|p| p.base_url),
+            Some(HF_MIRROR_CN_BASE_URL)
+        );
+        assert_eq!(
+            find_hf_mirror_preset("CN").map(|p| p.base_url),
+            Some(HF_MIRROR_CN_BASE_URL)
+        );
+        assert!(find_hf_mirror_preset("https://custom-mirror.example.com").is_none());
+
+        assert_eq!(resolve_hf_mirror_base_url("", false).unwrap(), DEFAULT_HF_HUB_BASE_URL);
+        assert_eq!(
+            resolve_hf_mirror_base_url("huggingface", false).unwrap(),
+            DEFAULT_HF_HUB_BASE_URL
+        );
+        assert_eq!(
+            resolve_hf_mirror_base_url("hf-mirror-cn", false).unwrap(),
+            HF_MIRROR_CN_BASE_URL
+        );
+        assert_eq!(
+            resolve_hf_mirror_base_url("https://hf-mirror.com/", false).unwrap(),
+            HF_MIRROR_CN_BASE_URL
+        );
+        assert_eq!(
+            resolve_hf_mirror_base_url("https://mirror.example.org/hf/", false).unwrap(),
+            "https://mirror.example.org/hf"
+        );
+        assert!(resolve_hf_mirror_base_url("http://hf-mirror.com", false).is_err());
+        assert!(resolve_hf_mirror_base_url("http://mirror.example.org", false).is_err());
+        assert!(resolve_hf_mirror_base_url("http://127.0.0.1:9000", false).is_err());
+        assert_eq!(
+            resolve_hf_mirror_base_url("http://127.0.0.1:9000/", true).unwrap(),
+            "http://127.0.0.1:9000"
+        );
+    }
+
+    #[test]
+    fn cached_model_disk_bytes_and_delete_cached_model_files_lifecycle() {
+        let dir = temp_test_dir("cache_inspect_delete");
+        let model_a = "test-org/model-a";
+        let model_b = "test-org/model-b";
+
+        assert_eq!(cached_model_disk_bytes(&dir, model_a).unwrap(), 0);
+        assert!(!delete_cached_model_files(&dir, model_a).unwrap());
+
+        let dir_a = model_dir_for_id(&dir, model_a).unwrap();
+        let dir_b = model_dir_for_id(&dir, model_b).unwrap();
+        std::fs::create_dir_all(dir_a.join("1_Pooling")).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("config.json"), [b'a'; 100]).unwrap();
+        std::fs::write(dir_a.join("tokenizer.json"), [b'b'; 250]).unwrap();
+        std::fs::write(dir_a.join("model.safetensors"), [b'c'; 1024]).unwrap();
+        std::fs::write(dir_a.join("1_Pooling").join("config.json"), [b'd'; 42]).unwrap();
+        std::fs::write(dir_b.join("config.json"), [b'z'; 16]).unwrap();
+
+        assert_eq!(cached_model_disk_bytes(&dir, model_a).unwrap(), 100 + 250 + 1024 + 42);
+        assert_eq!(cached_model_disk_bytes(&dir, model_b).unwrap(), 16);
+
+        // Deleting model_a keeps sibling model_b and parent org dir intact.
+        assert!(delete_cached_model_files(&dir, model_a).unwrap());
+        assert_eq!(cached_model_disk_bytes(&dir, model_a).unwrap(), 0);
+        assert!(!dir_a.exists());
+        assert!(dir_b.exists());
+        assert_eq!(cached_model_disk_bytes(&dir, model_b).unwrap(), 16);
+        assert!(!delete_cached_model_files(&dir, model_a).unwrap());
+
+        // Deleting last model under test-org prunes the now-empty org directory.
+        assert!(delete_cached_model_files(&dir, model_b).unwrap());
+        assert!(!dir.join("test-org").exists());
+
+        // Path traversal is rejected strictly.
+        assert!(cached_model_disk_bytes(&dir, "../etc/passwd").is_err());
+        assert!(delete_cached_model_files(&dir, "../etc/passwd").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_model_files_with_progress_reports_monotonic_streaming_and_sha_verification() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = temp_test_dir("download_progress");
+        let weights_payload = vec![0x5Au8; 24 * 1024];
+        let weights_payload_srv = weights_payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/model.safetensors ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        weights_payload_srv.len()
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                    for part in weights_payload_srv.chunks(4096) {
+                        sock.write_all(part).await.unwrap();
+                        sock.flush().await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    continue;
+                }
+                let (status, body): (&str, &[u8]) =
+                    if first_line.contains("/config.json ") && !first_line.contains("1_Pooling") {
+                        ("200 OK", br#"{"hidden_size":8}"#)
+                    } else if first_line.contains("/tokenizer.json ") {
+                        ("200 OK", br#"{"version":"1.0"}"#)
+                    } else {
+                        ("404 Not Found", b"not found")
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.write_all(body).await.unwrap();
+            }
+        });
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<ModelDownloadProgress>::new()));
+        let events_cb = Arc::clone(&events);
+        let cb: ModelDownloadProgressCallback = Arc::new(move |progress| {
+            events_cb.lock().unwrap().push(progress);
+        });
+
+        // Dropped cancel sender (never signalled true) must not cancel a healthy download.
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        drop(cancel_tx);
+
+        let files = ensure_model_files_with_progress(
+            "test-org/progress-model",
+            &dir,
+            &format!("http://{addr}"),
+            false,
+            true,
+            Some(cb),
+            Some(cancel_rx),
+        )
+        .await
+        .expect("download with progress callback");
+        let _ = server.await;
+        assert!(files.downloaded_any);
+        assert_eq!(std::fs::read(&files.weights_path).unwrap(), weights_payload);
+
+        let captured = events.lock().unwrap().clone();
+        assert!(!captured.is_empty(), "expected progress callbacks");
+        for ev in &captured {
+            assert_eq!(ev.model_id, "test-org/progress-model");
+            assert_eq!(ev.total_files, 4);
+            assert!((1..=4).contains(&ev.file_index));
+            assert_eq!(ev.file(), ev.relative_path.as_str());
+        }
+
+        let weights_events: Vec<&ModelDownloadProgress> = captured
+            .iter()
+            .filter(|ev| ev.relative_path == "model.safetensors")
+            .collect();
+        assert!(
+            weights_events.len() >= 3,
+            "expected start, streaming, and verify events for model.safetensors, got: {weights_events:?}"
+        );
+        assert_eq!(weights_events[0].bytes_downloaded, 0);
+        assert_eq!(weights_events[0].total_bytes, Some(weights_payload.len() as u64));
+        assert!(!weights_events[0].verifying_sha256);
+        for pair in weights_events.windows(2) {
+            assert!(
+                pair[1].bytes_downloaded >= pair[0].bytes_downloaded,
+                "bytes_downloaded must be monotonic: {pair:?}"
+            );
+        }
+        let last = weights_events.last().unwrap();
+        assert_eq!(last.bytes_downloaded, weights_payload.len() as u64);
+        assert!(last.verifying_sha256);
+
+        // Zero leftover .tmp files in model_dir.
+        for entry in walkdir::WalkDir::new(&files.model_dir) {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp."), "unexpected temp file left on disk: {name}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_model_files_with_progress_cancels_cleanly_mid_stream_with_zero_partial_files() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = temp_test_dir("download_cancel");
+
+        // 1. Pre-cancelled watch channel aborts before any network or disk side effect.
+        let (_pre_tx, pre_rx) = watch::channel(true);
+        let pre_err = ensure_model_files_with_progress(
+            "test-org/cancel-pre",
+            &dir,
+            "http://127.0.0.1:1",
+            false,
+            true,
+            None,
+            Some(pre_rx),
+        )
+        .await
+        .expect_err("pre-cancelled download must fail with ModelDownloadCancelled");
+        assert!(is_download_cancelled(&pre_err), "got: {pre_err:#}");
+        assert!(pre_err.downcast_ref::<ModelDownloadCancelled>().is_some());
+        assert!(!model_dir_for_id(&dir, "test-org/cancel-pre").unwrap().exists());
+
+        // 2. Mid-stream cancellation during model.safetensors removes .tmp and leaves zero corrupt artifacts.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let (release_srv_tx, release_srv_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let mut release_rx = Some(release_srv_rx);
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/model.safetensors ") {
+                    let header = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&[0xABu8; 4096]).await;
+                    let _ = sock.flush().await;
+                    // Hold the connection open until the client cancels and drops the socket.
+                    if let Some(rx) = release_rx.take() {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+                    }
+                    break;
+                }
+                let (status, body): (&str, &[u8]) =
+                    if first_line.contains("/config.json ") && !first_line.contains("1_Pooling") {
+                        ("200 OK", br#"{"hidden_size":8}"#)
+                    } else if first_line.contains("/tokenizer.json ") {
+                        ("200 OK", br#"{"version":"1.0"}"#)
+                    } else {
+                        ("404 Not Found", b"not found")
+                    };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            }
+        });
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_tx_cb = cancel_tx.clone();
+        let cb: ModelDownloadProgressCallback = Arc::new(move |progress| {
+            if progress.relative_path == "model.safetensors" && progress.bytes_downloaded >= 4096 {
+                let _ = cancel_tx_cb.send(true);
+            }
+        });
+
+        let model_id = "test-org/cancel-midstream";
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            ensure_model_files_with_progress(
+                model_id,
+                &dir,
+                &format!("http://{addr}"),
+                false,
+                true,
+                Some(cb),
+                Some(cancel_rx),
+            ),
+        )
+        .await
+        .expect("mid-stream cancellation must abort promptly")
+        .expect_err("mid-stream cancellation must return Err");
+
+        let _ = release_srv_tx.send(());
+        let _ = server.await;
+
+        assert!(
+            is_download_cancelled(&err),
+            "expected ModelDownloadCancelled, got: {err:#}"
+        );
+        let cancelled = err
+            .downcast_ref::<ModelDownloadCancelled>()
+            .expect("downcast ModelDownloadCancelled");
+        assert_eq!(cancelled.model_id, model_id);
+        assert_eq!(cancelled.relative_path.as_deref(), Some("model.safetensors"));
+
+        let model_dir = model_dir_for_id(&dir, model_id).unwrap();
+        assert!(
+            !model_dir.join("model.safetensors").exists(),
+            "cancelled model.safetensors must not be promoted into cache"
+        );
+        assert!(
+            resolve_cached_model_files(model_id, &model_dir).is_none(),
+            "incomplete cancelled download must not resolve as ready cache"
+        );
+        for entry in walkdir::WalkDir::new(&model_dir) {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !name.contains(".tmp."),
+                "cancelled download left partial temp file behind: {name}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2737,6 +3596,107 @@ mod tests {
                 )
                 .expect_err("wrong shape must fail");
             assert!(shape_err.to_string().contains("shape mismatch"), "got: {shape_err}");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn device_resolution_falls_back_to_cpu_scales_batch_and_resolves_hf_mirrors() {
+            use super::super::candle_backend::{
+                default_batch_size_for_device, device_label, resolve_best_device, resolve_best_device_with,
+                verify_device_smoke_op,
+            };
+            use candle_core::Device;
+
+            // 1. Simulated accelerator init failure falls back safely to Device::Cpu.
+            let fallback = resolve_best_device_with(|| {
+                Err(candle_core::Error::Msg(
+                    "simulated Metal GPU initialization failure".into(),
+                ))
+            });
+            assert!(fallback.is_cpu());
+            assert_eq!(device_label(&fallback), LOCAL_EMBED_DEVICE_CPU);
+            assert_eq!(default_batch_size_for_device(&fallback), DEFAULT_LOCAL_EMBED_BATCH_SIZE);
+            verify_device_smoke_op(&Device::Cpu).expect("CPU smoke op must pass");
+
+            // 2. Host device resolution succeeds and matches compiled feature expectations.
+            let resolved = resolve_best_device();
+            let expected_label = device_label(&resolved);
+            assert!(matches!(
+                expected_label,
+                LOCAL_EMBED_DEVICE_CPU | LOCAL_EMBED_DEVICE_METAL
+            ));
+            if !LOCAL_EMBED_METAL_FEATURE_ENABLED {
+                assert_eq!(expected_label, LOCAL_EMBED_DEVICE_CPU);
+            }
+
+            // 3. LocalCandleEmbeddingProvider resolves curated HF mirrors + custom HTTPS URLs,
+            //    reports active_device_label, and scales batch size automatically vs explicit override.
+            let root = temp_test_dir("candle_device_and_mirrors");
+            let models_dir = root.join("models");
+            let model_id = "test-org/tiny-device-check";
+            write_synthetic_transformer_model(&model_dir_for_id(&models_dir, model_id).unwrap(), "bert", false, false);
+
+            let cfg = AgentEmbeddingsConfig {
+                provider: LOCAL_EMBED_PROVIDER_ID.to_owned(),
+                base_url: String::new(),
+                model: model_id.to_owned(),
+                api_key: String::new(),
+                min_cosine: None,
+                prefix_mode: Some(EmbeddingPrefixMode::Auto),
+                idle_unload_secs: Some(0),
+            };
+
+            let global = LocalCandleEmbeddingProvider::from_config(&cfg, models_dir.clone(), None).unwrap();
+            assert_eq!(global.hf_base_url(), DEFAULT_HF_HUB_BASE_URL);
+            let cn_preset =
+                LocalCandleEmbeddingProvider::from_config(&cfg, models_dir.clone(), Some("hf-mirror-cn".to_owned()))
+                    .unwrap();
+            assert_eq!(cn_preset.hf_base_url(), HF_MIRROR_CN_BASE_URL);
+            let cn_url = LocalCandleEmbeddingProvider::from_config(
+                &cfg,
+                models_dir.clone(),
+                Some("https://hf-mirror.com".to_owned()),
+            )
+            .unwrap();
+            assert_eq!(cn_url.hf_base_url(), HF_MIRROR_CN_BASE_URL);
+            let custom = LocalCandleEmbeddingProvider::from_config(
+                &cfg,
+                models_dir.clone(),
+                Some("https://mirror.example.org/hf".to_owned()),
+            )
+            .unwrap();
+            assert_eq!(custom.hf_base_url(), "https://mirror.example.org/hf");
+
+            assert_eq!(global.active_device_label(), expected_label);
+            let expected_default_batch = if expected_label == LOCAL_EMBED_DEVICE_METAL {
+                DEFAULT_LOCAL_EMBED_METAL_BATCH_SIZE
+            } else {
+                DEFAULT_LOCAL_EMBED_BATCH_SIZE
+            };
+            assert_eq!(global.effective_batch_size(), expected_default_batch);
+
+            // Inference populates active_device_label cleanly and produces unit-normalized vectors.
+            let vec = global
+                .embed_query("rust vault search")
+                .await
+                .expect("embed on resolved device");
+            assert_eq!(vec.len(), 8);
+            assert_eq!(global.active_device_label(), expected_label);
+            let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-4, "expected unit L2 norm, got {norm}");
+
+            // Explicit batch size override is honored regardless of device.
+            let overridden = global.with_batch_size(3);
+            assert_eq!(overridden.effective_batch_size(), 3);
+
+            // Provider-level ensure_downloaded_with_progress respects pre-cancellation cleanly.
+            let (_cancel_tx, cancel_rx) = watch::channel(true);
+            let cancel_err = overridden
+                .ensure_downloaded_with_progress(true, None, Some(cancel_rx))
+                .await
+                .expect_err("provider ensure_downloaded_with_progress must honor cancel");
+            assert!(is_download_cancelled(&cancel_err), "got: {cancel_err:#}");
 
             let _ = std::fs::remove_dir_all(&root);
         }
