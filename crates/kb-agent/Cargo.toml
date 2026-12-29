@@ -42,7 +42,8 @@ notify-debouncer-full = "0.8"
 pdf_oxide = { version = "0.3.78", default-features = false }
 quick-xml = "0.43"
 rand = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "stream"] }
+reqwest = { workspace = true, features = ["json", "form", "gzip", "stream"] }
+rustls = { workspace = true }
 safetensors = { version = "0.8", optional = true }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }

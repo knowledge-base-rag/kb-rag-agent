@@ -120,6 +120,7 @@ impl std::fmt::Debug for AgentLlmRelay {
 
 impl AgentLlmRelay {
     pub fn new(config: &AgentLlmConfig) -> Result<Self> {
+        crate::ensure_rustls_crypto_provider();
         let valid = config.normalized_and_validated()?;
         let http = Client::builder()
             .redirect(Policy::none())
@@ -1319,6 +1320,21 @@ fn collect_message_output_text(item: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn parse_reasoning_tokens(usage_obj: &Value) -> u32 {
+    usage_obj
+        .get("output_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .or_else(|| {
+            usage_obj
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+        })
+        .or_else(|| usage_obj.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+        .unwrap_or(0)
+}
+
 fn parse_responses_usage(usage_obj: &Value) -> TunnelLlmUsage {
     let input = usage_obj
         .get("input_tokens")
@@ -1347,11 +1363,13 @@ fn parse_responses_usage(usage_obj: &Value) -> TunnelLlmUsage {
                 .map(|total| total.saturating_sub(input))
                 .unwrap_or(0)
         });
+    let reasoning = parse_reasoning_tokens(usage_obj);
 
     TunnelLlmUsage {
         prompt_tokens: u32::try_from(input).unwrap_or(u32::MAX),
         cached_prompt_tokens: u32::try_from(cached).unwrap_or(u32::MAX),
         completion_tokens: u32::try_from(output).unwrap_or(u32::MAX),
+        reasoning_tokens: reasoning,
     }
 }
 
@@ -1467,6 +1485,7 @@ fn parse_openai_response(raw: &str) -> Result<TunnelLlmCompleteResult, String> {
     }
 
     let parsed_usage = parse_openai_usage(&parsed["usage"]);
+    let reasoning_tokens = parse_reasoning_tokens(&parsed["usage"]);
 
     Ok(TunnelLlmCompleteResult {
         content,
@@ -1476,6 +1495,7 @@ fn parse_openai_response(raw: &str) -> Result<TunnelLlmCompleteResult, String> {
             prompt_tokens: parsed_usage.prompt_tokens,
             cached_prompt_tokens: parsed_usage.cached_prompt_tokens,
             completion_tokens: parsed_usage.completion_tokens,
+            reasoning_tokens,
         },
         timing: None,
         model: None,
@@ -3713,5 +3733,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parse_openai_response_extracts_reasoning_tokens_across_providers() {
+        // OpenAI / DeepSeek chat completions with completion_tokens_details.reasoning_tokens
+        let openai_raw = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Final answer.",
+                    "reasoning_content": "Internal chain of thought"
+                }
+            }],
+            "usage": {
+                "prompt_tokens": 300,
+                "prompt_cache_hit_tokens": 120,
+                "prompt_cache_miss_tokens": 180,
+                "completion_tokens": 450,
+                "completion_tokens_details": {
+                    "reasoning_tokens": 310
+                }
+            }
+        })
+        .to_string();
+        let parsed = parse_openai_response(&openai_raw).expect("parse openai response");
+        assert_eq!(parsed.usage.prompt_tokens, 300);
+        assert_eq!(parsed.usage.cached_prompt_tokens, 120);
+        assert_eq!(parsed.usage.completion_tokens, 450);
+        assert_eq!(parsed.usage.reasoning_tokens, 310);
+
+        // Top-level reasoning_tokens fallback
+        let top_level_raw = json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "OK" }
+            }],
+            "usage": {
+                "prompt_tokens": 50,
+                "completion_tokens": 90,
+                "reasoning_tokens": 64
+            }
+        })
+        .to_string();
+        let parsed_top = parse_openai_response(&top_level_raw).expect("parse top-level reasoning_tokens");
+        assert_eq!(parsed_top.usage.reasoning_tokens, 64);
+
+        // Legacy payload without reasoning_tokens defaults to 0
+        let legacy_raw = json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "Plain" }
+            }],
+            "usage": {
+                "prompt_tokens": 40,
+                "completion_tokens": 12
+            }
+        })
+        .to_string();
+        let parsed_legacy = parse_openai_response(&legacy_raw).expect("parse legacy usage");
+        assert_eq!(parsed_legacy.usage.reasoning_tokens, 0);
+    }
+
+    #[test]
+    fn parse_codex_responses_sse_and_usage_extracts_reasoning_tokens() {
+        let sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Grounded answer.\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":600},\"output_tokens\":420,\"output_tokens_details\":{\"reasoning_tokens\":295}},\"output\":[]}}\n\n",
+        );
+        let parsed = parse_codex_sse_response(sse).expect("parse codex sse");
+        assert_eq!(parsed.content.as_deref(), Some("Grounded answer."));
+        assert_eq!(parsed.usage.prompt_tokens, 1000);
+        assert_eq!(parsed.usage.cached_prompt_tokens, 600);
+        assert_eq!(parsed.usage.completion_tokens, 420);
+        assert_eq!(parsed.usage.reasoning_tokens, 295);
+
+        let fallback_usage = parse_responses_usage(&json!({
+            "input_tokens": 100,
+            "output_tokens": 50
+        }));
+        assert_eq!(fallback_usage.reasoning_tokens, 0);
     }
 }

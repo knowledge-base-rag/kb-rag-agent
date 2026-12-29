@@ -272,6 +272,7 @@ pub fn extract_chatgpt_residency(jwt: &str) -> Option<String> {
 
 /// Build an HTTP client suitable for OAuth token exchange/refresh (redirects disabled).
 pub fn build_oauth_http_client() -> Result<Client> {
+    crate::ensure_rustls_crypto_provider();
     Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(10))
@@ -1959,6 +1960,7 @@ mod tests {
 
         let wait_task = tokio::spawn(async move { server.wait_for_code(expected_state, Duration::from_secs(5)).await });
 
+        crate::ensure_rustls_crypto_provider();
         let http = Client::builder().redirect(Policy::none()).build().expect("http client");
 
         // 1. Browser probe to /favicon.ico receives 404 and does NOT abort the login.
@@ -2224,6 +2226,7 @@ mod tests {
                 .wait_for_code_with_context("state_zh_check", Duration::from_secs(5), &ctx_clone)
                 .await
         });
+        crate::ensure_rustls_crypto_provider();
         let http = Client::builder().redirect(Policy::none()).build().expect("http");
         let resp = http
             .get(format!(

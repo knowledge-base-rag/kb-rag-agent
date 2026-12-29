@@ -1521,6 +1521,31 @@ pub fn default_ingest_cache_dir_from_env(
     default_named_cache_dir_from_env("ingest", is_windows, xdg_cache_home, local_app_data, home, userprofile)
 }
 
+/// Resolve the default local advisory lockfile directory:
+/// - `$XDG_CACHE_HOME/kb-rag-agent/locks` when `XDG_CACHE_HOME` is set and non-empty
+/// - `%LOCALAPPDATA%\kb-rag-agent\cache\locks` on Windows when `LOCALAPPDATA` is set and non-empty
+/// - `$HOME/.cache/kb-rag-agent/locks` (or `%USERPROFILE%\.cache\kb-rag-agent\locks`)
+pub fn default_locks_cache_dir() -> Result<PathBuf> {
+    default_locks_cache_dir_from_env(
+        cfg!(windows),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+/// Pure helper backing [`default_locks_cache_dir`] for deterministic cross-platform testing.
+pub fn default_locks_cache_dir_from_env(
+    is_windows: bool,
+    xdg_cache_home: Option<OsString>,
+    local_app_data: Option<OsString>,
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+) -> Result<PathBuf> {
+    default_named_cache_dir_from_env("locks", is_windows, xdg_cache_home, local_app_data, home, userprofile)
+}
+
 /// Strip Windows extended-length verbatim path prefixes (`\\?\` and `\\?\UNC\`) for clean config
 /// display and `notify` watcher compatibility while leaving normal and Unix paths untouched.
 #[must_use]
@@ -2339,5 +2364,38 @@ mod tests {
                 "existing preset '{existing_id}' must be preserved"
             );
         }
+    }
+
+    #[test]
+    fn default_locks_cache_dir_resolves_cross_platform_paths() {
+        let unix_xdg = default_locks_cache_dir_from_env(
+            false,
+            Some(OsString::from("/var/cache/custom")),
+            None,
+            Some(OsString::from("/home/u")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(unix_xdg, PathBuf::from("/var/cache/custom/kb-rag-agent/locks"));
+
+        let unix_home =
+            default_locks_cache_dir_from_env(false, None, None, Some(OsString::from("/home/u")), None).unwrap();
+        assert_eq!(unix_home, PathBuf::from("/home/u/.cache/kb-rag-agent/locks"));
+
+        let win_local = default_locks_cache_dir_from_env(
+            true,
+            None,
+            Some(OsString::from(r"C:\Users\u\AppData\Local")),
+            None,
+            Some(OsString::from(r"C:\Users\u")),
+        )
+        .unwrap();
+        assert_eq!(
+            win_local,
+            PathBuf::from(r"C:\Users\u\AppData\Local")
+                .join("kb-rag-agent")
+                .join("cache")
+                .join("locks")
+        );
     }
 }

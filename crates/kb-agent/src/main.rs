@@ -3,15 +3,14 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use kb_agent::adaptation::{
     AdaptationStore, VaultAdaptationState, build_status_report, config_matches_vault_mounts,
-    format_adaptation_inspect_human, format_adaptation_status_human, load_effective_adaptation, parse_env_bool,
-    resolve_adaptation_dir, vault_adaptation_fingerprint,
+    format_adaptation_inspect_human, format_adaptation_status_human, parse_env_bool, resolve_adaptation_dir,
+    vault_adaptation_fingerprint,
 };
 use kb_agent::cli_query::{
     format_search_human, format_status_human, parse_exclude_globs, parse_frontmatter_filter_specs,
@@ -23,31 +22,34 @@ use kb_agent::config::{
     DEFAULT_LOCAL_EMBED_MODEL, EMBEDDING_PROVIDER_PRESETS, EmbeddingPrefixMode, IngestMode, LLM_PROVIDER_PRESETS,
     LOCAL_EMBED_PROVIDER_ID, OPENAI_CODEX_DEFAULT_BASE_URL, OPENAI_CODEX_DEFAULT_MODEL,
     OPENAI_CODEX_DEFAULT_REASONING_EFFORT, OPENAI_CODEX_PROVIDER_ID, VaultMount, canonical_embedding_provider_id,
-    canonical_llm_provider_id, canonicalize_and_validate_mounts, clean_canonical_vault_path, default_config_path,
-    default_ingest_cache_dir, default_models_cache_dir, default_vector_cache_dir, embedding_provider_display_label,
-    find_embedding_provider_preset, find_llm_provider_preset, is_local_embed_provider, is_loopback_endpoint_url,
-    is_openai_codex_provider, load_config, provider_display_label, resolve_vault_mount_specs, save_config,
-    validate_agent_llm_base_url, validate_agent_llm_model, validate_codex_reasoning_effort,
+    canonical_llm_provider_id, canonicalize_and_validate_mounts, default_config_path, default_ingest_cache_dir,
+    embedding_provider_display_label, find_embedding_provider_preset, find_llm_provider_preset,
+    is_local_embed_provider, is_loopback_endpoint_url, is_openai_codex_provider, load_config, provider_display_label,
+    resolve_vault_mount_specs, save_config, validate_agent_llm_base_url, validate_agent_llm_model,
+    validate_codex_reasoning_effort,
 };
-use kb_agent::embeddings::{
-    EmbeddingProvider, HttpEmbeddingProvider, default_min_cosine_for_model, is_e5_model_id,
-    resolve_embedding_prefix_mode,
-};
+use kb_agent::embeddings::{default_min_cosine_for_model, is_e5_model_id, resolve_embedding_prefix_mode};
 use kb_agent::ingest::{approve_staging_draft, ingest_status, ingest_vault_documents};
-use kb_agent::llm_relay::AgentLlmRelay;
-#[cfg(feature = "local-embed")]
-use kb_agent::local_embed::LocalCandleEmbeddingProvider;
 use kb_agent::local_embed::{
     DEFAULT_HF_HUB_BASE_URL, LOCAL_EMBED_FEATURE_ENABLED, ensure_model_files, local_embed_unavailable_error,
     model_dir_for_id,
 };
-use kb_agent::local_index::{EmbeddingRuntime, SearchFilters, SharedVaultIndex};
+use kb_agent::local_index::{SearchFilters, SharedVaultIndex};
 use kb_agent::mcp::{
     McpServerConfig, run_stdio_server_with_config, spawn_detached_stdin, vault_search_json_payload,
     vault_status_json_payload,
 };
 use kb_agent::query::parse_as_of_cutoff;
-use kb_agent::scanner::ScanError;
+#[cfg(test)]
+use kb_agent::runtime::{
+    ConfigLlmReloadOutcome, ConfigMountsReloadStatus, evaluate_config_llm_reload, read_config_file_hash,
+};
+use kb_agent::runtime::{
+    DEFAULT_VAULT_WATCHER_DEBOUNCE, ManagedTunnelConfig, ManagedVaultRuntime, ManagedVaultRuntimeConfig, RuntimeEvent,
+    TunnelLockGuard, build_embeddings_runtime as build_optional_embeddings_runtime,
+    build_llm_relay as build_optional_llm_relay, format_mounts_summary, load_runtime_adaptation, resolve_llm_from_env,
+    resolve_models_cache_dir,
+};
 use kb_agent::service::{
     ServiceLayout, SystemCommandRunner, install_service, service_status, stream_service_logs, uninstall_service,
 };
@@ -65,11 +67,9 @@ use kb_sync::mcp_contract::McpVaultScope;
 use kb_sync::protocol::{AgentPlatform, AgentUpdateCheckResponse, HeartbeatRequest, HeartbeatResponse};
 use kb_sync::semver::is_newer_version;
 use kb_sync::tunnel::{AgentLlmRelayMetadata, SEARCH_FILTERS_APPLIED_METADATA_KEY, TunnelUpdateStatusResult};
-use notify::RecursiveMode;
-use notify_debouncer_full::new_debouncer;
 use rand::RngExt;
 use tokio::sync::{mpsc, oneshot, watch};
-use tracing::{error, info, warn};
+use tracing::{debug, info, warn};
 
 const DEFAULT_SERVER_URL: &str = "https://kb-rag.syzroy.com";
 const CONFIG_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -759,6 +759,7 @@ fn main() -> Result<()> {
 }
 
 fn main_entry() -> Result<()> {
+    kb_agent::ensure_rustls_crypto_provider();
     let cli = Cli::parse();
     let default_log_level = if matches!(
         cli.command,
@@ -1405,6 +1406,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>>>> {
                 Box::pin(async move {
                     let cfg = resolve_config(&config_path, server, token, path, vault)?;
+                    let _tunnel_lock = TunnelLockGuard::acquire_default(&cfg.token, Some(&config_path))?;
                     let mounts = canonicalize_and_validate_mounts(&cfg.resolved_mounts()?)?;
                     let relay = build_optional_llm_relay(cfg.llm.as_ref(), Some(&config_path))?;
                     let relay_meta = relay.as_ref().map(|r| r.metadata()).unwrap_or_default();
@@ -1507,32 +1509,39 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>>>> {
                 Box::pin(async move {
                     let cfg = resolve_config(&config_path, server, token, path, vault)?;
-                    let active_mounts = canonicalize_and_validate_mounts(&cfg.resolved_mounts()?)?;
-                    let mounts_summary = format_mounts_summary(&active_mounts);
                     let relay = build_optional_llm_relay(cfg.llm.as_ref(), Some(&config_path))?;
-                    let embeddings_runtime = build_optional_embeddings_runtime(cfg.embeddings.as_ref())?;
                     let effective_ingest_mode = ingest_mode.unwrap_or_else(|| cfg.effective_ingest_mode());
                     let effective_as_of_no_mtime_fallback =
                         as_of_no_mtime_fallback.unwrap_or_else(|| cfg.as_of_no_mtime_fallback_enabled());
                     let ingest_cache_dir = default_ingest_cache_dir().ok();
-                    let local_adaptation = load_runtime_adaptation(&active_mounts, Some(&cfg));
-                    let index = SharedVaultIndex::load_mounts_with_ingest(
-                        &active_mounts,
-                        effective_ingest_mode,
-                        ingest_cache_dir,
-                    )
-                    .with_context(|| format!("failed to build local index for {mounts_summary}"))?
-                    .with_embeddings(embeddings_runtime)
-                    .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback)
-                    .with_adaptation(local_adaptation);
-                    let watch_paths = index.canonical_roots();
                     let http_client = AgentClient::new(cfg.server.clone(), cfg.token.clone())?;
                     let inflight_tracker = InflightRpcTracker::new();
                     let (update_trigger_tx, mut update_trigger_rx) = mpsc::channel::<UpdateTriggerRequest>(4);
-                    let tunnel = TunnelClient::new(cfg.server.clone(), cfg.token.clone())?
-                        .with_llm_relay(relay)
-                        .with_inflight_tracker(Arc::clone(&inflight_tracker))
-                        .with_update_trigger(Some(update_trigger_tx));
+
+                    let mut runtime_cfg = ManagedVaultRuntimeConfig::new(cfg.resolved_mounts()?);
+                    runtime_cfg.ingest_mode = effective_ingest_mode;
+                    runtime_cfg.ingest_cache_dir = ingest_cache_dir;
+                    runtime_cfg.embeddings = cfg.embeddings.clone();
+                    runtime_cfg.as_of_no_mtime_fallback = effective_as_of_no_mtime_fallback;
+                    runtime_cfg.persisted_config = Some(cfg.clone());
+                    runtime_cfg.config_path = Some(config_path.clone());
+                    runtime_cfg.watcher_debounce = DEFAULT_VAULT_WATCHER_DEBOUNCE;
+                    runtime_cfg.recovery_poll_interval = Duration::from_secs(heartbeat_secs.max(5));
+                    runtime_cfg.config_poll_interval = CONFIG_RELOAD_POLL_INTERVAL;
+                    let mut tunnel_cfg = ManagedTunnelConfig::new(cfg.server.clone(), cfg.token.clone());
+                    tunnel_cfg.llm_relay = relay;
+                    tunnel_cfg.inflight_tracker = Some(Arc::clone(&inflight_tracker));
+                    tunnel_cfg.update_trigger_tx = Some(update_trigger_tx);
+                    runtime_cfg.tunnel = Some(tunnel_cfg);
+
+                    let runtime = ManagedVaultRuntime::start(runtime_cfg)?;
+                    let mounts_summary = format_mounts_summary(runtime.active_mounts());
+                    let index = runtime.index().clone();
+                    let tunnel = runtime
+                        .tunnel()
+                        .context("managed runtime started without tunnel client")?
+                        .clone();
+                    let mut runtime_events = runtime.subscribe();
 
                     let current_exe = std::env::current_exe().ok();
                     let current_platform = AgentPlatform::current();
@@ -1588,49 +1597,9 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                         }
                     }
 
-                    let (fs_tx, mut fs_rx) = mpsc::channel::<()>(16);
-                    let mut debouncer = match start_vault_watcher(&watch_paths, fs_tx.clone()) {
-                        Ok(d) => Some(d),
-                        Err(err) => {
-                            warn!(
-                                error = %err,
-                                mounts = %mounts_summary,
-                                "filesystem watcher unavailable; falling back to periodic re-index on heartbeat ticks"
-                            );
-                            None
-                        }
-                    };
-
-                    let (cfg_tx, mut cfg_rx) = mpsc::channel::<()>(8);
-                    let mut cfg_debouncer = match start_config_watcher(&config_path, cfg_tx.clone()) {
-                        Ok(d) => Some(d),
-                        Err(err) => {
-                            warn!(
-                                error = %err,
-                                config = %config_path.display(),
-                                "config watcher unavailable; falling back to periodic config polling for LLM hot-reload"
-                            );
-                            None
-                        }
-                    };
-                    let mut last_seen_config_hash = read_config_file_hash(&config_path).ok().flatten();
-                    let mut last_seen_adaptation_hash = read_runtime_adaptation_file_hash(&active_mounts, Some(&cfg));
                     let (relay_hb_tx, mut relay_hb_rx) = mpsc::channel::<(Vec<String>, Result<HeartbeatResponse>)>(4);
                     let mut relay_heartbeat_in_flight = false;
                     let mut relay_heartbeat_dirty = false;
-                    let mut last_config_reload_error: Option<String> = None;
-                    let mut last_warned_mounts: Option<ConfigMountsReloadStatus> = None;
-
-                    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                    let mut embed_handle = index.spawn_embedding_worker(shutdown_rx.clone());
-                    let tunnel_handle = tokio::spawn({
-                        let tunnel = tunnel.clone();
-                        let index = index.clone();
-                        let shutdown_rx = shutdown_rx.clone();
-                        async move {
-                            tunnel.run_forever(&index, shutdown_rx).await;
-                        }
-                    });
 
                     info!(
                         version = AGENT_VERSION,
@@ -1647,9 +1616,6 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
 
                     let mut hb_interval = tokio::time::interval(Duration::from_secs(heartbeat_secs.max(5)));
                     hb_interval.tick().await;
-                    let mut cfg_poll_interval = tokio::time::interval(CONFIG_RELOAD_POLL_INTERVAL);
-                    cfg_poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    cfg_poll_interval.tick().await;
 
                     // Pin the shutdown listener ONCE outside the loop so Unix SIGTERM signals are never
                     // lost while another tokio::select! branch is executing.
@@ -1658,18 +1624,10 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
 
                     loop {
                         tokio::select! {
-                            Some(()) = fs_rx.recv() => {
-                                while fs_rx.try_recv().is_ok() {}
-                                let idx_clone = index.clone();
-                                match tokio::task::spawn_blocking(move || idx_clone.reload()).await {
-                                    Ok(Ok(true)) => {
-                                        let snap = index.heartbeat_snapshot();
-                                        info!(
-                                            revision = snap.vault_revision,
-                                            file_count = snap.file_count,
-                                            staged_note_count = snap.staged_note_count,
-                                            "local vault index updated"
-                                        );
+                            evt = runtime_events.recv() => {
+                                match evt {
+                                    Ok(RuntimeEvent::VaultReloaded { .. })
+                                    | Ok(RuntimeEvent::ConfigReloaded { relay_changed: true, .. }) => {
                                         if relay_heartbeat_in_flight {
                                             relay_heartbeat_dirty = true;
                                         } else {
@@ -1677,8 +1635,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                                             spawn_immediate_relay_heartbeat(&http_client, &index, &tunnel, &relay_hb_tx);
                                         }
                                     }
-                                    Ok(Ok(false)) => {}
-                                    Ok(Err(ScanError::MountUnavailable(reason))) => {
+                                    Ok(RuntimeEvent::MountUnavailable { reason }) => {
                                         warn!(reason = %reason, "vault mount unavailable; reporting to server");
                                         let live_relay_meta = tunnel.llm_relay_metadata();
                                         let _ = http_client
@@ -1693,54 +1650,18 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                                             ))
                                             .await;
                                     }
-                                    Ok(Err(err)) => {
-                                        error!(error = %err, "local vault re-index failed");
+                                    Ok(_) => {}
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                        debug!(skipped, "runtime event receiver lagged; triggering immediate metadata heartbeat");
+                                        if relay_heartbeat_in_flight {
+                                            relay_heartbeat_dirty = true;
+                                        } else {
+                                            relay_heartbeat_in_flight = true;
+                                            spawn_immediate_relay_heartbeat(&http_client, &index, &tunnel, &relay_hb_tx);
+                                        }
                                     }
-                                    Err(err) => {
-                                        error!(error = %err, "reindex task panicked");
-                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                 }
-                            }
-                            Some(()) = cfg_rx.recv() => {
-                                while cfg_rx.try_recv().is_ok() {}
-                                sync_llm_config_hot_reload(
-                                    &config_path,
-                                    &active_mounts,
-                                    &tunnel,
-                                    &index,
-                                    &http_client,
-                                    &relay_hb_tx,
-                                    &mut last_seen_config_hash,
-                                    &mut last_seen_adaptation_hash,
-                                    &mut relay_heartbeat_in_flight,
-                                    &mut relay_heartbeat_dirty,
-                                    &mut last_config_reload_error,
-                                    &mut last_warned_mounts,
-                                )
-                                .await;
-                            }
-                            _ = cfg_poll_interval.tick() => {
-                                if cfg_debouncer.is_none()
-                                    && config_path.parent().is_some_and(std::path::Path::exists)
-                                    && let Ok(new_debouncer) = start_config_watcher(&config_path, cfg_tx.clone())
-                                {
-                                    cfg_debouncer = Some(new_debouncer);
-                                }
-                                sync_llm_config_hot_reload(
-                                    &config_path,
-                                    &active_mounts,
-                                    &tunnel,
-                                    &index,
-                                    &http_client,
-                                    &relay_hb_tx,
-                                    &mut last_seen_config_hash,
-                                    &mut last_seen_adaptation_hash,
-                                    &mut relay_heartbeat_in_flight,
-                                    &mut relay_heartbeat_dirty,
-                                    &mut last_config_reload_error,
-                                    &mut last_warned_mounts,
-                                )
-                                .await;
                             }
                             Some((sent_event_ids, hb_outcome)) = relay_hb_rx.recv() => {
                                 relay_heartbeat_in_flight = false;
@@ -1777,46 +1698,6 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                                         cleanup_old_binary(exe);
                                     }
                                     old_cleaned_up = true;
-                                }
-
-                                // Probe mount recovery when previously wedged in `mount_unavailable`:
-                                // SMB/NFS unmount+remount stops `notify` watches, so retrying `reload()`
-                                // and re-attaching the debouncer automatically recovers without restart.
-                                if index.has_mount_error() || debouncer.is_none() {
-                                    let was_mount_error = index.has_mount_error();
-                                    let idx_clone = index.clone();
-                                    match tokio::task::spawn_blocking(move || idx_clone.reload()).await {
-                                        Ok(Ok(changed)) => {
-                                            if was_mount_error {
-                                                info!(mounts = %mounts_summary, "vault mount recovered; re-attaching filesystem watcher");
-                                            } else if changed {
-                                                let (_, _, rev, count) = index.status_snapshot();
-                                                info!(revision = rev, file_count = count, "local vault index updated via polling");
-                                            }
-                                            if was_mount_error || debouncer.is_none() {
-                                                match start_vault_watcher(&watch_paths, fs_tx.clone()) {
-                                                    Ok(new_debouncer) => {
-                                                        debouncer = Some(new_debouncer);
-                                                    }
-                                                    Err(err) => {
-                                                        if was_mount_error {
-                                                            debouncer = None;
-                                                            warn!(error = %err, "failed to re-attach watcher after mount recovery; continuing with periodic polling");
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Ok(Err(ScanError::MountUnavailable(reason))) => {
-                                            warn!(reason = %reason, "vault mount still unavailable");
-                                        }
-                                        Ok(Err(err)) => {
-                                            warn!(error = %err, "mount recovery reload failed");
-                                        }
-                                        Err(err) => {
-                                            error!(error = %err, "mount recovery task panicked");
-                                        }
-                                    }
                                 }
 
                                 if relay_heartbeat_in_flight {
@@ -1936,7 +1817,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                                             );
                                         }
                                         pending_restart_update = Some(staged);
-                                        let _ = shutdown_tx.send(true);
+                                        runtime.trigger_shutdown();
                                         break;
                                     }
                                     Err((ver, err)) => {
@@ -1954,21 +1835,13 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                             }
                             _ = &mut shutdown => {
                                 info!("shutting down kb-rag-agent");
-                                let _ = shutdown_tx.send(true);
+                                runtime.trigger_shutdown();
                                 break;
                             }
                         }
                     }
 
-                    drop(cfg_debouncer);
-                    drop(debouncer);
-                    let _ = tokio::time::timeout(Duration::from_secs(5), tunnel_handle).await;
-                    if tokio::time::timeout(Duration::from_secs(2), &mut embed_handle)
-                        .await
-                        .is_err()
-                    {
-                        embed_handle.abort();
-                    }
+                    runtime.shutdown().await;
 
                     if let Some(staged) = pending_restart_update {
                         record_pending_update_target(&staged.target_exe, &staged.target_version);
@@ -2344,18 +2217,20 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                     };
 
                     let ingest_cache_dir = default_ingest_cache_dir().ok();
-                    let local_adaptation = load_runtime_adaptation(&mounts, persisted_cfg.as_ref());
-                    let index = SharedVaultIndex::load_mounts_with_options(
-                        &mounts,
-                        effective_ingest_mode,
-                        ingest_cache_dir,
-                        exclude_globs,
-                    )
-                    .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?
-                    .with_embeddings(embeddings_runtime)
-                    .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback)
-                    .with_adaptation(local_adaptation);
-                    let watch_paths = index.canonical_roots();
+                    let mut runtime_cfg = ManagedVaultRuntimeConfig::new(mounts);
+                    runtime_cfg.ingest_mode = effective_ingest_mode;
+                    runtime_cfg.ingest_cache_dir = ingest_cache_dir;
+                    runtime_cfg.exclude_globs = exclude_globs;
+                    runtime_cfg.embeddings_runtime_override = embeddings_runtime;
+                    runtime_cfg.as_of_no_mtime_fallback = effective_as_of_no_mtime_fallback;
+                    runtime_cfg.persisted_config = persisted_cfg;
+                    runtime_cfg.watcher_debounce = Duration::from_millis(200);
+                    runtime_cfg.recovery_poll_interval = Duration::from_secs(5);
+
+                    let runtime = ManagedVaultRuntime::start(runtime_cfg)
+                        .with_context(|| format!("failed to load local vault index from {mounts_summary}"))?;
+                    let index = runtime.index().clone();
+                    let watcher_active = runtime.watcher_active();
                     let status = index.mcp_status();
                     info!(
                         vault = %status.vault_root,
@@ -2366,114 +2241,6 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                         staging_files = status.staging_file_count,
                         "kb-rag-agent local stdio MCP server ready"
                     );
-
-                    let (fs_tx, mut fs_rx) = mpsc::channel::<()>(16);
-                    let mut debouncer = match start_vault_watcher_with_debounce(
-                        &watch_paths,
-                        fs_tx.clone(),
-                        Duration::from_millis(200),
-                    ) {
-                        Ok(d) => Some(d),
-                        Err(err) => {
-                            warn!(
-                                error = %err,
-                                "failed to start filesystem watcher for MCP mode; falling back to on-demand incremental rescan"
-                            );
-                            None
-                        }
-                    };
-                    let watcher_active = Arc::new(AtomicBool::new(debouncer.is_some()));
-
-                    let (watch_shutdown_tx, mut watch_shutdown_rx) = watch::channel(false);
-                    let mut embed_handle = index.spawn_embedding_worker(watch_shutdown_rx.clone());
-                    let watch_index = index.clone();
-                    let watch_active_flag = Arc::clone(&watcher_active);
-                    let watch_vault_paths = watch_paths.clone();
-                    let watch_mounts_summary = mounts_summary.clone();
-                    let watch_task = tokio::spawn(async move {
-                        let mut recovery_interval = tokio::time::interval(Duration::from_secs(5));
-                        recovery_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        recovery_interval.tick().await;
-
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = watch_shutdown_rx.changed() => {
-                                    if *watch_shutdown_rx.borrow() {
-                                        break;
-                                    }
-                                }
-                                maybe_evt = fs_rx.recv() => {
-                                    if maybe_evt.is_none() {
-                                        debouncer = None;
-                                        watch_active_flag.store(false, Ordering::Relaxed);
-                                        break;
-                                    }
-                                    while fs_rx.try_recv().is_ok() {}
-                                    let idx = watch_index.clone();
-                                    match tokio::task::spawn_blocking(move || idx.reload()).await {
-                                        Ok(Ok(true)) => {
-                                            let snap = watch_index.mcp_status();
-                                            info!(
-                                                revision = snap.vault_revision,
-                                                notes = snap.indexed_note_count,
-                                                "MCP local vault index incrementally refreshed"
-                                            );
-                                        }
-                                        Ok(Ok(false)) => {}
-                                        Ok(Err(ScanError::MountUnavailable(reason))) => {
-                                            debouncer = None;
-                                            watch_active_flag.store(false, Ordering::Relaxed);
-                                            warn!(reason = %reason, "MCP vault mount became unavailable; will retry watcher attachment");
-                                        }
-                                        Ok(Err(err)) => {
-                                            warn!(error = %err, "MCP local vault incremental refresh failed");
-                                        }
-                                        Err(err) => {
-                                            error!(error = %err, "MCP refresh task panicked");
-                                        }
-                                    }
-                                }
-                                _ = recovery_interval.tick() => {
-                                    if watch_index.has_mount_error() || debouncer.is_none() {
-                                        let idx = watch_index.clone();
-                                        match tokio::task::spawn_blocking(move || idx.reload()).await {
-                                            Ok(Ok(_)) => {
-                                                match start_vault_watcher_with_debounce(
-                                                    &watch_vault_paths,
-                                                    fs_tx.clone(),
-                                                    Duration::from_millis(200),
-                                                ) {
-                                                    Ok(new_debouncer) => {
-                                                        debouncer = Some(new_debouncer);
-                                                        watch_active_flag.store(true, Ordering::Relaxed);
-                                                        info!(mounts = %watch_mounts_summary, "MCP vault watcher recovered and re-attached");
-                                                    }
-                                                    Err(err) => {
-                                                        debouncer = None;
-                                                        watch_active_flag.store(false, Ordering::Relaxed);
-                                                        warn!(error = %err, "MCP failed to re-attach filesystem watcher; continuing with on-demand refresh");
-                                                    }
-                                                }
-                                            }
-                                            Ok(Err(ScanError::MountUnavailable(_))) => {
-                                                debouncer = None;
-                                                watch_active_flag.store(false, Ordering::Relaxed);
-                                            }
-                                            Ok(Err(err)) => {
-                                                warn!(error = %err, "MCP recovery reload failed");
-                                            }
-                                            Err(err) => {
-                                                error!(error = %err, "MCP recovery reload task panicked");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        drop(debouncer);
-                        watch_active_flag.store(false, Ordering::Relaxed);
-                    });
 
                     let stdin = tokio::io::BufReader::new(
                         spawn_detached_stdin().context("failed to spawn detached MCP stdin reader")?,
@@ -2487,14 +2254,7 @@ async fn run_async_command(command: Commands, config_path: PathBuf) -> Result<()
                         }
                     };
 
-                    let _ = watch_shutdown_tx.send(true);
-                    let _ = tokio::time::timeout(Duration::from_secs(2), watch_task).await;
-                    if tokio::time::timeout(Duration::from_secs(2), &mut embed_handle)
-                        .await
-                        .is_err()
-                    {
-                        embed_handle.abort();
-                    }
+                    runtime.shutdown().await;
                     info!("MCP watcher and embedding tasks stopped cleanly");
                     result
                 })
@@ -2661,34 +2421,6 @@ fn load_local_cli_index(
             .with_as_of_no_mtime_fallback(effective_as_of_no_mtime_fallback)
             .with_adaptation(local_adaptation);
     Ok(index)
-}
-
-fn load_runtime_adaptation(mounts: &[VaultMount], persisted_cfg: Option<&AgentConfig>) -> Option<VaultAdaptationState> {
-    let target_fp = vault_adaptation_fingerprint(mounts);
-    let matching_cfg_adaptation = persisted_cfg
-        .filter(|cfg| config_matches_vault_mounts(cfg, &target_fp))
-        .and_then(|cfg| cfg.adaptation.as_ref());
-    let state_dir = matching_cfg_adaptation.and_then(|a| a.state_dir.as_deref());
-    let adaptation_dir = resolve_adaptation_dir(None, state_dir).ok()?;
-    load_effective_adaptation(mounts, matching_cfg_adaptation, &adaptation_dir)
-}
-
-fn resolve_runtime_adaptation_state_path(
-    mounts: &[VaultMount],
-    persisted_cfg: Option<&AgentConfig>,
-) -> Option<PathBuf> {
-    let target_fp = vault_adaptation_fingerprint(mounts);
-    let matching_cfg_adaptation = persisted_cfg
-        .filter(|cfg| config_matches_vault_mounts(cfg, &target_fp))
-        .and_then(|cfg| cfg.adaptation.as_ref());
-    let state_dir = matching_cfg_adaptation.and_then(|a| a.state_dir.as_deref());
-    let adaptation_dir = resolve_adaptation_dir(None, state_dir).ok()?;
-    AdaptationStore::new(adaptation_dir).state_path(&target_fp).ok()
-}
-
-fn read_runtime_adaptation_file_hash(mounts: &[VaultMount], persisted_cfg: Option<&AgentConfig>) -> Option<[u8; 32]> {
-    let path = resolve_runtime_adaptation_state_path(mounts, persisted_cfg)?;
-    read_config_file_hash(&path).ok().flatten()
 }
 
 fn update_matching_config_adaptation(
@@ -3031,195 +2763,6 @@ fn print_llm_apply_guidance(cleared: bool) {
     println!("{}", format_llm_apply_guidance(cleared));
 }
 
-fn start_config_watcher(
-    config_path: &std::path::Path,
-    cfg_tx: mpsc::Sender<()>,
-) -> Result<
-    notify_debouncer_full::Debouncer<
-        notify_debouncer_full::notify::RecommendedWatcher,
-        notify_debouncer_full::RecommendedCache,
-    >,
-> {
-    let parent = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .to_path_buf();
-    let canonical_parent = std::fs::canonicalize(&parent).unwrap_or_else(|_| parent.clone());
-    let target_name = config_path.file_name().map(OsString::from);
-
-    let mut debouncer = new_debouncer(
-        Duration::from_millis(250),
-        None,
-        move |result: notify_debouncer_full::DebounceEventResult| match result {
-            Ok(events) => {
-                let relevant = events.iter().any(|ev| {
-                    ev.paths.is_empty()
-                        || target_name.is_none()
-                        || ev
-                            .paths
-                            .iter()
-                            .any(|p| p.file_name() == target_name.as_deref() || p == &parent || p == &canonical_parent)
-                });
-                if relevant {
-                    let _ = cfg_tx.try_send(());
-                }
-            }
-            Err(errors) => {
-                for err in errors {
-                    warn!(error = %err, "config watcher error");
-                }
-            }
-        },
-    )
-    .context("failed to initialize 250ms config debouncer")?;
-
-    let watch_dir = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    debouncer
-        .watch(watch_dir, RecursiveMode::NonRecursive)
-        .with_context(|| format!("failed to watch config directory '{}'", watch_dir.display()))?;
-
-    Ok(debouncer)
-}
-
-enum ConfigLlmReloadOutcome {
-    Unchanged,
-    Updated(Arc<AgentLlmRelay>),
-    Cleared,
-    Error(String),
-}
-
-fn read_config_file_hash(config_path: &std::path::Path) -> io::Result<Option<[u8; 32]>> {
-    match std::fs::read(config_path) {
-        Ok(bytes) => Ok(Some(*blake3::hash(&bytes).as_bytes())),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ConfigMountsReloadStatus {
-    Unchanged,
-    Changed(Vec<VaultMount>),
-    Invalid(String),
-}
-
-struct ConfigHotReloadEval {
-    next_hash: Option<[u8; 32]>,
-    llm_outcome: ConfigLlmReloadOutcome,
-    mounts_status: ConfigMountsReloadStatus,
-}
-
-fn canonicalize_mounts_best_effort(mounts: Vec<VaultMount>) -> Vec<VaultMount> {
-    mounts
-        .into_iter()
-        .map(|m| {
-            let path = std::fs::canonicalize(&m.path)
-                .map(clean_canonical_vault_path)
-                .unwrap_or(m.path);
-            VaultMount { name: m.name, path }
-        })
-        .collect()
-}
-
-fn evaluate_config_llm_reload(
-    config_path: &std::path::Path,
-    last_seen_hash: Option<[u8; 32]>,
-    current_relay: Option<&AgentLlmRelay>,
-    active_mounts: Option<&[VaultMount]>,
-) -> ConfigHotReloadEval {
-    let raw_bytes = match std::fs::read(config_path) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return ConfigHotReloadEval {
-                next_hash: last_seen_hash,
-                llm_outcome: ConfigLlmReloadOutcome::Error(format!(
-                    "failed to read agent config at {}: {err}",
-                    config_path.display()
-                )),
-                mounts_status: ConfigMountsReloadStatus::Unchanged,
-            };
-        }
-    };
-
-    let current_hash = raw_bytes.as_deref().map(|bytes| *blake3::hash(bytes).as_bytes());
-    if current_hash == last_seen_hash {
-        return ConfigHotReloadEval {
-            next_hash: last_seen_hash,
-            llm_outcome: ConfigLlmReloadOutcome::Unchanged,
-            mounts_status: ConfigMountsReloadStatus::Unchanged,
-        };
-    }
-
-    let (persisted_llm, persisted_mounts) = match raw_bytes {
-        Some(bytes) => match serde_json::from_slice::<AgentConfig>(&bytes) {
-            Ok(cfg) => {
-                let mounts_res = cfg.resolved_mounts().map(canonicalize_mounts_best_effort);
-                (cfg.llm, Some(mounts_res))
-            }
-            Err(err) => {
-                return ConfigHotReloadEval {
-                    next_hash: current_hash,
-                    llm_outcome: ConfigLlmReloadOutcome::Error(format!(
-                        "failed to parse agent config at {}: {err}",
-                        config_path.display()
-                    )),
-                    mounts_status: ConfigMountsReloadStatus::Unchanged,
-                };
-            }
-        },
-        None => (None, None),
-    };
-
-    let mounts_status = match (active_mounts, persisted_mounts) {
-        (Some(active), Some(Ok(persisted))) if persisted != active => ConfigMountsReloadStatus::Changed(persisted),
-        (Some(_), Some(Err(err))) => ConfigMountsReloadStatus::Invalid(err.to_string()),
-        _ => ConfigMountsReloadStatus::Unchanged,
-    };
-
-    let effective_llm = resolve_llm_from_env(persisted_llm);
-    let outcome = match effective_llm {
-        None => {
-            if current_relay.is_none() {
-                ConfigLlmReloadOutcome::Unchanged
-            } else {
-                ConfigLlmReloadOutcome::Cleared
-            }
-        }
-        Some(raw_llm) => {
-            let valid = match raw_llm.normalized_and_validated() {
-                Ok(v) => v,
-                Err(err) => {
-                    return ConfigHotReloadEval {
-                        next_hash: current_hash,
-                        llm_outcome: ConfigLlmReloadOutcome::Error(err.to_string()),
-                        mounts_status,
-                    };
-                }
-            };
-            if current_relay.is_some_and(|relay| relay.matches_effective_config(&valid)) {
-                ConfigLlmReloadOutcome::Unchanged
-            } else {
-                match build_optional_llm_relay(Some(&valid), Some(config_path)) {
-                    Ok(Some(relay)) => ConfigLlmReloadOutcome::Updated(relay),
-                    Ok(None) => ConfigLlmReloadOutcome::Unchanged,
-                    Err(err) => ConfigLlmReloadOutcome::Error(err.to_string()),
-                }
-            }
-        }
-    };
-
-    ConfigHotReloadEval {
-        next_hash: current_hash,
-        llm_outcome: outcome,
-        mounts_status,
-    }
-}
-
 fn spawn_immediate_relay_heartbeat(
     http_client: &AgentClient,
     index: &SharedVaultIndex,
@@ -3254,218 +2797,6 @@ fn spawn_immediate_relay_heartbeat(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn sync_llm_config_hot_reload(
-    config_path: &std::path::Path,
-    active_mounts: &[VaultMount],
-    tunnel: &TunnelClient,
-    index: &SharedVaultIndex,
-    http_client: &AgentClient,
-    relay_hb_tx: &mpsc::Sender<(Vec<String>, Result<HeartbeatResponse>)>,
-    last_seen_config_hash: &mut Option<[u8; 32]>,
-    last_seen_adaptation_hash: &mut Option<[u8; 32]>,
-    relay_heartbeat_in_flight: &mut bool,
-    relay_heartbeat_dirty: &mut bool,
-    last_config_reload_error: &mut Option<String>,
-    last_warned_mounts: &mut Option<ConfigMountsReloadStatus>,
-) {
-    let cfg_path = config_path.to_path_buf();
-    let prev_hash = *last_seen_config_hash;
-    let current_relay = tunnel.current_llm_relay();
-    let active_mounts_owned = active_mounts.to_vec();
-    let outcome = tokio::task::spawn_blocking(move || {
-        evaluate_config_llm_reload(
-            &cfg_path,
-            prev_hash,
-            current_relay.as_deref(),
-            Some(&active_mounts_owned),
-        )
-    })
-    .await;
-
-    let mut relay_changed = false;
-    let (config_valid_for_adaptation, config_changed) = match outcome {
-        Ok(eval) => {
-            let changed = eval.next_hash != *last_seen_config_hash;
-            let valid = !matches!(eval.llm_outcome, ConfigLlmReloadOutcome::Error(_));
-            match eval.mounts_status {
-                ConfigMountsReloadStatus::Changed(new_mounts) => {
-                    let status = ConfigMountsReloadStatus::Changed(new_mounts);
-                    if last_warned_mounts.as_ref() != Some(&status) {
-                        if let ConfigMountsReloadStatus::Changed(ref mounts_ref) = status {
-                            warn!(
-                                config = %config_path.display(),
-                                active_mounts = %format_mounts_summary(active_mounts),
-                                configured_mounts = %format_mounts_summary(mounts_ref),
-                                "vault mounts changed in config.json; restart `kb-rag-agent` (or background service) to apply mount changes"
-                            );
-                        }
-                        *last_warned_mounts = Some(status);
-                    }
-                }
-                ConfigMountsReloadStatus::Invalid(msg) => {
-                    let status = ConfigMountsReloadStatus::Invalid(msg);
-                    if last_warned_mounts.as_ref() != Some(&status) {
-                        if let ConfigMountsReloadStatus::Invalid(ref err_msg) = status {
-                            warn!(
-                                config = %config_path.display(),
-                                error = %err_msg,
-                                "invalid vault mounts detected in config.json; fix mounts before restarting `kb-rag-agent`"
-                            );
-                        }
-                        *last_warned_mounts = Some(status);
-                    }
-                }
-                ConfigMountsReloadStatus::Unchanged => {
-                    if eval.next_hash != *last_seen_config_hash {
-                        *last_warned_mounts = None;
-                    }
-                }
-            }
-
-            match eval.llm_outcome {
-                ConfigLlmReloadOutcome::Unchanged => {
-                    if eval.next_hash != *last_seen_config_hash {
-                        *last_seen_config_hash = eval.next_hash;
-                        *last_config_reload_error = None;
-                    }
-                }
-                ConfigLlmReloadOutcome::Updated(new_relay) => {
-                    *last_seen_config_hash = eval.next_hash;
-                    *last_config_reload_error = None;
-                    let meta = new_relay.metadata();
-                    tunnel.set_llm_relay(Some(new_relay));
-                    info!(
-                        config = %config_path.display(),
-                        llm_provider = meta.provider_label.as_deref().unwrap_or("none"),
-                        llm_model = meta.model.as_deref().unwrap_or("none"),
-                        llm_reasoning_effort = meta.reasoning_effort.as_deref().unwrap_or("none"),
-                        "hot-reloaded local Agent LLM Relay configuration onto live tunnel"
-                    );
-                    relay_changed = true;
-                }
-                ConfigLlmReloadOutcome::Cleared => {
-                    *last_seen_config_hash = eval.next_hash;
-                    *last_config_reload_error = None;
-                    tunnel.set_llm_relay(None);
-                    info!(
-                        config = %config_path.display(),
-                        "cleared local Agent LLM Relay configuration on live tunnel"
-                    );
-                    relay_changed = true;
-                }
-                ConfigLlmReloadOutcome::Error(msg) => {
-                    *last_seen_config_hash = eval.next_hash;
-                    if last_config_reload_error.as_deref() != Some(msg.as_str()) {
-                        warn!(
-                            config = %config_path.display(),
-                            error = %msg,
-                            "ignoring invalid config.json while hot-reloading LLM configuration; keeping current relay"
-                        );
-                        *last_config_reload_error = Some(msg);
-                    }
-                }
-            }
-            (valid, changed)
-        }
-        Err(err) => {
-            error!(error = %err, "config hot-reload task panicked");
-            (false, false)
-        }
-    };
-
-    // Hot-reload local adaptation when config.json changed cleanly OR when the per-vault
-    // adaptation JSON file changed on disk; preserve prior state if config.json failed to parse.
-    if config_valid_for_adaptation {
-        let cfg_path_adapt = config_path.to_path_buf();
-        let mounts_adapt = active_mounts.to_vec();
-        let prev_adapt_hash = *last_seen_adaptation_hash;
-        if let Ok(Some((next_adapt_hash, next_adaptation))) = tokio::task::spawn_blocking(move || {
-            let cfg_opt = if cfg_path_adapt.exists() {
-                match load_config(&cfg_path_adapt) {
-                    Ok(c) => Some(c),
-                    Err(_) => return None,
-                }
-            } else {
-                None
-            };
-            let next_hash = read_runtime_adaptation_file_hash(&mounts_adapt, cfg_opt.as_ref());
-            if config_changed || next_hash != prev_adapt_hash {
-                let state = load_runtime_adaptation(&mounts_adapt, cfg_opt.as_ref());
-                Some((next_hash, state))
-            } else {
-                None
-            }
-        })
-        .await
-        {
-            *last_seen_adaptation_hash = next_adapt_hash;
-            index.set_adaptation(next_adaptation);
-        }
-    }
-
-    if relay_changed {
-        if *relay_heartbeat_in_flight {
-            *relay_heartbeat_dirty = true;
-        } else {
-            *relay_heartbeat_in_flight = true;
-            spawn_immediate_relay_heartbeat(http_client, index, tunnel, relay_hb_tx);
-        }
-    }
-}
-
-fn start_vault_watcher(
-    vault_paths: &[PathBuf],
-    fs_tx: mpsc::Sender<()>,
-) -> Result<
-    notify_debouncer_full::Debouncer<
-        notify_debouncer_full::notify::RecommendedWatcher,
-        notify_debouncer_full::RecommendedCache,
-    >,
-> {
-    start_vault_watcher_with_debounce(vault_paths, fs_tx, Duration::from_millis(500))
-}
-
-fn start_vault_watcher_with_debounce(
-    vault_paths: &[PathBuf],
-    fs_tx: mpsc::Sender<()>,
-    debounce: Duration,
-) -> Result<
-    notify_debouncer_full::Debouncer<
-        notify_debouncer_full::notify::RecommendedWatcher,
-        notify_debouncer_full::RecommendedCache,
-    >,
-> {
-    if vault_paths.is_empty() {
-        bail!("cannot start filesystem watcher with zero vault paths");
-    }
-
-    let mut debouncer = new_debouncer(
-        debounce,
-        None,
-        move |result: notify_debouncer_full::DebounceEventResult| match result {
-            Ok(events) if !events.is_empty() => {
-                let _ = fs_tx.try_send(());
-            }
-            Ok(_) => {}
-            Err(errors) => {
-                for err in errors {
-                    warn!(error = %err, "filesystem watcher error");
-                }
-            }
-        },
-    )
-    .with_context(|| format!("failed to initialize {}ms filesystem debouncer", debounce.as_millis()))?;
-
-    for vault_path in vault_paths {
-        debouncer
-            .watch(vault_path, RecursiveMode::Recursive)
-            .with_context(|| format!("failed to watch '{}'", vault_path.display()))?;
-    }
-
-    Ok(debouncer)
-}
-
 fn normalize_server_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -3497,66 +2828,6 @@ fn build_heartbeat_request(
         staged_note_count: Some(staged_note_count),
         recent_index_updates,
     }
-}
-
-fn build_optional_llm_relay(
-    llm: Option<&AgentLlmConfig>,
-    config_path: Option<&std::path::Path>,
-) -> Result<Option<Arc<AgentLlmRelay>>> {
-    match llm {
-        Some(cfg) => {
-            let mut relay = AgentLlmRelay::new(cfg).context("invalid local LLM configuration in agent config")?;
-            if let Some(path) = config_path
-                && path.exists()
-            {
-                relay = relay.with_config_path(path.to_path_buf());
-            }
-            Ok(Some(Arc::new(relay)))
-        }
-        None => Ok(None),
-    }
-}
-
-fn resolve_models_cache_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("KB_RAG_AGENT_MODELS_CACHE_DIR").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(dir));
-    }
-    default_models_cache_dir()
-}
-
-fn build_optional_embeddings_runtime(cfg: Option<&AgentEmbeddingsConfig>) -> Result<Option<EmbeddingRuntime>> {
-    let Some(emb_cfg) = cfg else {
-        return Ok(None);
-    };
-    let valid = emb_cfg
-        .normalized_and_validated()
-        .context("invalid local embeddings configuration in agent config")?;
-    let provider: Arc<dyn EmbeddingProvider> = if is_local_embed_provider(&valid.provider) {
-        #[cfg(feature = "local-embed")]
-        {
-            let models_dir = resolve_models_cache_dir()?;
-            let hf_endpoint = std::env::var("KB_RAG_AGENT_HF_ENDPOINT")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            Arc::new(LocalCandleEmbeddingProvider::from_config(
-                &valid,
-                models_dir,
-                hf_endpoint,
-            )?)
-        }
-        #[cfg(not(feature = "local-embed"))]
-        {
-            return Err(local_embed_unavailable_error());
-        }
-    } else {
-        Arc::new(HttpEmbeddingProvider::new(&valid)?)
-    };
-    let cache_dir = std::env::var_os("KB_RAG_AGENT_VECTOR_CACHE_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| default_vector_cache_dir().ok());
-    Ok(Some(EmbeddingRuntime::new(provider, cache_dir, valid.min_cosine)))
 }
 
 fn format_embeddings_privacy_notice(provider: &str, base_url: &str, is_loopback: bool) -> String {
@@ -4225,129 +3496,10 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
-fn resolve_llm_from_env(persisted: Option<AgentLlmConfig>) -> Option<AgentLlmConfig> {
-    let env_provider = std::env::var("KB_RAG_AGENT_LLM_PROVIDER")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let env_base_url = std::env::var("KB_RAG_AGENT_LLM_BASE_URL")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let env_model = std::env::var("KB_RAG_AGENT_LLM_MODEL")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let env_reasoning_effort = std::env::var("KB_RAG_AGENT_LLM_REASONING_EFFORT")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let env_api_key = std::env::var("KB_RAG_AGENT_LLM_API_KEY")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-
-    if env_provider.is_none()
-        && env_base_url.is_none()
-        && env_model.is_none()
-        && env_reasoning_effort.is_none()
-        && env_api_key.is_none()
-    {
-        return persisted;
-    }
-
-    let provider = env_provider
-        .as_deref()
-        .map(canonical_llm_provider_id)
-        .or_else(|| persisted.as_ref().map(|c| canonical_llm_provider_id(&c.provider)))
-        .unwrap_or_else(|| "custom".to_owned());
-    let same_provider = persisted
-        .as_ref()
-        .is_some_and(|c| canonical_llm_provider_id(&c.provider) == provider);
-    let preset = find_llm_provider_preset(&provider);
-    let base_url = env_base_url
-        .or_else(|| {
-            if same_provider {
-                persisted.as_ref().map(|c| c.base_url.clone())
-            } else {
-                None
-            }
-        })
-        .or_else(|| preset.map(|p| p.default_base_url.to_owned()).filter(|s| !s.is_empty()))
-        .unwrap_or_default();
-    let model = env_model
-        .or_else(|| {
-            if same_provider {
-                persisted.as_ref().map(|c| c.model.clone())
-            } else {
-                None
-            }
-        })
-        .or_else(|| preset.map(|p| p.default_model.to_owned()).filter(|s| !s.is_empty()))
-        .unwrap_or_default();
-    let same_endpoint = same_provider
-        && persisted.as_ref().is_some_and(|c| {
-            c.base_url
-                .trim()
-                .trim_end_matches('/')
-                .eq_ignore_ascii_case(base_url.trim().trim_end_matches('/'))
-        });
-    let api_key = env_api_key
-        .or_else(|| {
-            if same_endpoint {
-                persisted.as_ref().map(|c| c.api_key.clone())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default();
-    let reasoning_effort = if is_openai_codex_provider(&provider) {
-        env_reasoning_effort
-            .or_else(|| {
-                if same_provider {
-                    persisted.as_ref().and_then(|c| c.reasoning_effort.clone())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| Some(OPENAI_CODEX_DEFAULT_REASONING_EFFORT.to_owned()))
-    } else {
-        None
-    };
-    let oauth = if same_endpoint && is_openai_codex_provider(&provider) {
-        persisted.and_then(|c| c.oauth)
-    } else {
-        None
-    };
-
-    Some(AgentLlmConfig {
-        provider,
-        base_url,
-        model,
-        reasoning_effort,
-        api_key,
-        oauth,
-    })
-}
-
 fn env_vault_path() -> Option<PathBuf> {
     std::env::var_os("KB_RAG_VAULT_PATH")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-}
-
-fn format_mounts_summary(mounts: &[VaultMount]) -> String {
-    mounts
-        .iter()
-        .map(|m| {
-            if m.name.is_empty() {
-                m.path.display().to_string()
-            } else {
-                format!("{}={}", m.name, m.path.display())
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn resolve_mounts_with_config_fallback(

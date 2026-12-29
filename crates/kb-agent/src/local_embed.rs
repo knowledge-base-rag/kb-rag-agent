@@ -351,6 +351,7 @@ pub async fn ensure_model_files(
 
     let base_url = validate_hf_base_url(hf_base_url, allow_insecure_loopback)?;
     let allow_http_redirect = allow_insecure_loopback && is_loopback_endpoint_url(&base_url);
+    crate::ensure_rustls_crypto_provider();
     let http = Client::builder()
         .connect_timeout(MODEL_DOWNLOAD_CONNECT_TIMEOUT)
         .read_timeout(MODEL_DOWNLOAD_READ_TIMEOUT)
