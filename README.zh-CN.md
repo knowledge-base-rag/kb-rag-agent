@@ -27,7 +27,12 @@
 curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh | bash -s -- --no-setup
 ```
 
-- **Windows（无需管理员）：** 从 [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases) 下载 `kb-rag-agent-windows-x86_64.zip`，解压后双击运行 `Start-KB-RAG-Agent.cmd`。
+```powershell
+# Windows（无需管理员、免手动解压、内置 SHA-256 校验 — 兼容 Windows PowerShell 5.1 与 7）
+iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
+```
+
+- **Windows（ZIP 压缩包，无需管理员）：** 从 [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases) 下载 `kb-rag-agent-windows-x86_64.zip`，右键选择 **全部解压缩...**，打开解压目录后双击运行 `Start-KB-RAG-Agent.cmd`。
 - **Docker / NAS（`linux/amd64`、`linux/arm64`）：** `docker pull ghcr.io/knowledge-base-rag/kb-rag-agent:latest`（参见 [docker-compose.agent.yml](packaging/docker/docker-compose.agent.yml)）。
 - **从源码构建（Rust 1.99+）：** `cargo build --release --locked -p kb-agent --bin kb-rag-agent`
 

@@ -9,10 +9,19 @@ FIRST-RUN SMARTSCREEN TIP / 首次运行 Windows SmartScreen 提示:
   中文: 若弹出「Windows 已保护你的电脑 / Windows 已保護您的電腦」，
         请点击「更多信息 -> 仍要运行」（繁體：「其他資訊 -> 仍要執行」）。
 
-[ENGLISH] 3-Step Setup (No Admin / No Developer Tools Required)
+[ENGLISH] 1-Line PowerShell Install (No Unzip) OR 3-Step ZIP Setup (No Admin)
 ----------------------------------------------------------------------
-1. Unzip this folder anywhere on your PC (e.g. Downloads\kb-rag-agent).
-2. Double-click:  Start-KB-RAG-Agent.cmd
+Option A (Fastest — Zero Manual Unzip, SHA-256 Verified, PowerShell 5.1 & 7):
+  Open PowerShell and run (downloads kb-rag-agent-windows-x86_64.zip, verifies
+  SHA256SUMS.txt, clears Mark-of-the-Web, and launches install-windows.ps1):
+    iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
+  (Pass -Token 'kbr_live_...' or -Server 'https://...' to pre-fill values.)
+
+Option B (ZIP Bundle — No Developer Tools Required):
+1. Right-click kb-rag-agent-windows-x86_64.zip -> click "Extract All..." to
+   unzip the full folder (e.g. Downloads\kb-rag-agent). Do NOT double-click
+   Start-KB-RAG-Agent.cmd directly inside the Explorer ZIP preview.
+2. Open the extracted folder and double-click:  Start-KB-RAG-Agent.cmd
    - First-run SmartScreen tip: Click "More info" -> "Run anyway".
    - Connects automatically to https://kb-rag.syzroy.com (no Server URL
      prompt). For a self-hosted server, run `Start-KB-RAG-Agent.cmd -AskServer`
@@ -84,11 +93,17 @@ Logs, Updates & Uninstall:
 
 
 ======================================================================
-[简体中文 / 繁體中文] 3 步快速连接（无需管理员权限 / 无需开发工具）
+[简体中文 / 繁體中文] PowerShell 一键安装（免解压）或 3 步 ZIP 快速连接（无需管理员）
 ----------------------------------------------------------------------
-1. 将此压缩包解压到任意文件夹（例如 下载\kb-rag-agent）。
-   將此壓縮檔解壓縮至任意資料夾（例如 下載\kb-rag-agent）。
-2. 双击运行：Start-KB-RAG-Agent.cmd
+方式 A（最快 — 免手动解压、内置 SHA-256 校验，兼容 Windows PowerShell 5.1 与 7）：
+  打开 PowerShell 并运行（自动下载压缩包、校验 SHA256SUMS.txt、清除网络来源标记并启动向导）：
+    iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
+  （可附加 -Token 'kbr_live_...' 或 -Server 'https://...' 预填令牌与自建地址。）
+
+方式 B（ZIP 压缩包 — 无需开发工具）：
+1. 右键点击 kb-rag-agent-windows-x86_64.zip -> 选择「全部解压缩...」解压至任意文件夹
+   （例如 下载\kb-rag-agent）。請勿在壓縮檔預覽視窗中直接雙擊執行。
+2. 打开解压后的文件夹，双击运行：Start-KB-RAG-Agent.cmd
    - 首次运行 SmartScreen 提示：点击「更多信息 -> 仍要运行」
      （繁體：「其他資訊 -> 仍要執行」）。
    - 默认自动连接 https://kb-rag.syzroy.com（无需手动填写服务器地址）。

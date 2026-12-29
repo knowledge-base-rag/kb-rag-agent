@@ -215,19 +215,14 @@ jobs:
             - name: Test workspace
               run: cargo test --workspace
 
-            - name: Validate Windows installer syntax
+            - name: Test Windows packaging scripts (PowerShell 7 & Windows PowerShell 5.1)
               shell: pwsh
               run: |
                   $ErrorActionPreference = 'Stop'
-                  foreach ($script in @('packaging/windows/install-windows.ps1', 'packaging/windows/uninstall-windows.ps1')) {
-                      $tokens = $null
-                      $errors = $null
-                      [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errors)
-                      if ($errors -and $errors.Count -gt 0) {
-                          $errors | ForEach-Object { Write-Error "$script`: $_" }
-                          exit 1
-                      }
-                      Write-Host "PowerShell syntax OK: $script"
+                  & ./packaging/windows/test-windows-packaging.ps1
+                  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./packaging/windows/test-windows-packaging.ps1
+                  if ($LASTEXITCODE -ne 0) {
+                      throw "Windows PowerShell 5.1 packaging test suite failed with exit code $LASTEXITCODE"
                   }
 
             - name: Slim unused dependency C-ABI libraries before cache save

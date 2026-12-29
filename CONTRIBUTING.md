@@ -55,12 +55,8 @@ bash -n packaging/unix/install.sh
 ```
 
 ```powershell
-# Windows installers (PowerShell 7+)
-foreach ($s in @('packaging/windows/install-windows.ps1', 'packaging/windows/uninstall-windows.ps1')) {
-  $t = $null; $e = $null
-  [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $s).Path, [ref]$t, [ref]$e)
-  if ($e.Count -gt 0) { throw $e }
-}
+# Windows installers (PowerShell 7+ and Windows PowerShell 5.1)
+./packaging/windows/test-windows-packaging.ps1
 ```
 
 ## Security & Privacy Invariants
