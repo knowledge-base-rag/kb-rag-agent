@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/mai
 iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
 ```
 
-- **Prefer a native Desktop App (no terminal)?** Download [**KB-RAG Desktop**](https://github.com/knowledge-base-rag/kb-rag/releases) (macOS `.dmg` & Windows `.msi`/`.zip`) — it bundles `kb-rag-agent` as its local MCP/tunnel sidecar, shares the same `0600` / NTFS-ACL `config.json`, adds 1-click SHA-256-verified on-device semantic search, and runs 100% local-first by default with zero account.
+- **Prefer a native Desktop App (no terminal)?** Download [**KB-RAG Desktop**](https://github.com/knowledge-base-rag/kb-rag-desktop/releases) (macOS `.dmg` & Windows `.msi`/`.zip`, verified via `SHA256SUMS.txt`; issues at [`kb-rag-desktop/issues`](https://github.com/knowledge-base-rag/kb-rag-desktop/issues)) — it bundles `kb-rag-agent` as its local MCP/tunnel sidecar, shares the same `0600` / NTFS-ACL `config.json`, adds 1-click SHA-256-verified on-device semantic search, and runs 100% local-first by default with zero account.
 - **Windows (.zip bundle, no admin):** Download `kb-rag-agent-windows-x86_64.zip` from [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases), right-click → **Extract All...**, and double-click `Start-KB-RAG-Agent.cmd`.
 - **Docker / NAS (`linux/amd64`, `linux/arm64`):** `docker pull ghcr.io/knowledge-base-rag/kb-rag-agent:latest` (see [docker-compose.agent.yml](packaging/docker/docker-compose.agent.yml)).
 - **From source (Rust 1.99+):** `cargo build --release --locked -p kb-agent --bin kb-rag-agent`
