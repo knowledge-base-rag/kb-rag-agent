@@ -72,6 +72,15 @@ impl std::fmt::Display for UpdateLlmSettingsError {
 
 impl std::error::Error for UpdateLlmSettingsError {}
 
+/// Callback invoked after every successful ChatGPT (Codex) OAuth token refresh
+/// (both proactive expiry refresh and reactive HTTP 401 refresh).
+///
+/// Embedders that store secrets in an OS credential store (e.g. macOS Keychain or Windows
+/// Credential Manager) rather than plaintext `config.json` can leave `config_path` unset and
+/// register this hook via [`AgentLlmRelay::with_on_oauth_refreshed`] so rotated single-use
+/// `refresh_token`s are persisted durably across restarts.
+pub type OAuthRefreshCallback = Arc<dyn Fn(&AgentLlmOAuthConfig) -> Result<()> + Send + Sync>;
+
 /// Local zero-knowledge LLM executor running strictly on `kb-rag-agent` (user's PC / NAS).
 ///
 /// Supports:
@@ -91,6 +100,7 @@ pub struct AgentLlmRelay {
     settings_update_lock: Arc<std::sync::Mutex<()>>,
     auth: RelayAuth,
     config_path: Option<PathBuf>,
+    on_oauth_refreshed: Option<OAuthRefreshCallback>,
     oauth_token_url: String,
     oauth_client_id: String,
     request_timeout: Duration,
@@ -111,7 +121,9 @@ impl std::fmt::Debug for AgentLlmRelay {
                     .field("has_api_key", &(!key.expose_secret().is_empty()));
             }
             RelayAuth::CodexOAuth(_) => {
-                s.field("auth_mode", &"openai_codex_oauth").field("has_oauth", &true);
+                s.field("auth_mode", &"openai_codex_oauth")
+                    .field("has_oauth", &true)
+                    .field("has_oauth_refresh_callback", &self.on_oauth_refreshed.is_some());
             }
         }
         s.finish()
@@ -153,6 +165,7 @@ impl AgentLlmRelay {
             settings_update_lock: Arc::new(std::sync::Mutex::new(())),
             auth,
             config_path: None,
+            on_oauth_refreshed: None,
             oauth_token_url: DEFAULT_CODEX_TOKEN_URL.to_owned(),
             oauth_client_id: resolved_client_id(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -177,6 +190,18 @@ impl AgentLlmRelay {
     #[must_use]
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
         self.config_path = Some(path);
+        self
+    }
+
+    /// Register a callback invoked on every successful ChatGPT (Codex) OAuth token refresh.
+    ///
+    /// Runs inside the detached refresh task (surviving caller RPC cancellation) while holding
+    /// the single-flight OAuth mutex so concurrent refreshes persist strictly in rotation order.
+    /// Errors returned by the callback are logged with OAuth secrets redacted without failing the
+    /// active LLM completion.
+    #[must_use]
+    pub fn with_on_oauth_refreshed(mut self, callback: OAuthRefreshCallback) -> Self {
+        self.on_oauth_refreshed = Some(callback);
         self
     }
 
@@ -477,6 +502,7 @@ impl AgentLlmRelay {
         let token_url = self.oauth_token_url.clone();
         let client_id = self.oauth_client_id.clone();
         let config_path = self.config_path.clone();
+        let on_oauth_refreshed = self.on_oauth_refreshed.clone();
 
         tokio::spawn(async move {
             let mut guard = mutex.lock().await;
@@ -488,7 +514,7 @@ impl AgentLlmRelay {
                 .await
                 .map_err(|e| e.to_string())?;
             *guard = refreshed.clone();
-            persist_oauth_to_path_best_effort(config_path.as_deref(), &refreshed);
+            persist_refreshed_oauth_best_effort(config_path, on_oauth_refreshed, refreshed.clone()).await;
             Ok(refreshed)
         })
         .await
@@ -508,6 +534,7 @@ impl AgentLlmRelay {
         let token_url = self.oauth_token_url.clone();
         let client_id = self.oauth_client_id.clone();
         let config_path = self.config_path.clone();
+        let on_oauth_refreshed = self.on_oauth_refreshed.clone();
 
         tokio::spawn(async move {
             let mut guard = mutex.lock().await;
@@ -520,7 +547,7 @@ impl AgentLlmRelay {
                 .await
                 .map_err(|e| e.to_string())?;
             *guard = refreshed.clone();
-            persist_oauth_to_path_best_effort(config_path.as_deref(), &refreshed);
+            persist_refreshed_oauth_best_effort(config_path, on_oauth_refreshed, refreshed.clone()).await;
             Ok(refreshed)
         })
         .await
@@ -710,6 +737,50 @@ impl AgentLlmRelay {
         TunnelPayload::Error(last_err.unwrap_or_else(|| {
             TunnelErrorPayload::new("llm_transport", "Agent Codex Responses API relay request failed")
         }))
+    }
+}
+
+async fn persist_refreshed_oauth_best_effort(
+    config_path: Option<PathBuf>,
+    on_oauth_refreshed: Option<OAuthRefreshCallback>,
+    refreshed: AgentLlmOAuthConfig,
+) {
+    if config_path.is_none() && on_oauth_refreshed.is_none() {
+        return;
+    }
+    let secrets_for_join = [
+        refreshed.access_token.clone(),
+        refreshed.refresh_token.clone(),
+        refreshed.account_id.clone(),
+    ];
+    let handle = tokio::task::spawn_blocking(move || {
+        persist_oauth_to_path_best_effort(config_path.as_deref(), &refreshed);
+        if let Some(callback) = on_oauth_refreshed
+            && let Err(err) = callback(&refreshed)
+        {
+            let secrets = [
+                refreshed.access_token.as_str(),
+                refreshed.refresh_token.as_str(),
+                refreshed.account_id.as_str(),
+            ];
+            let safe = sanitize_relay_error_with_secrets(&err.to_string(), &secrets, None);
+            warn!(
+                error = %safe,
+                "failed to persist refreshed ChatGPT (Codex) OAuth tokens via on_oauth_refreshed callback"
+            );
+        }
+    });
+    if let Err(err) = handle.await {
+        let secrets = [
+            secrets_for_join[0].as_str(),
+            secrets_for_join[1].as_str(),
+            secrets_for_join[2].as_str(),
+        ];
+        let safe = sanitize_relay_error_with_secrets(&err.to_string(), &secrets, None);
+        warn!(
+            error = %safe,
+            "ChatGPT (Codex) OAuth refresh persistence task failed"
+        );
     }
 }
 
@@ -3813,5 +3884,353 @@ mod tests {
             "output_tokens": 50
         }));
         assert_eq!(fallback_usage.reasoning_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn codex_oauth_proactive_refresh_invokes_callback_without_writing_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb_agent_codex_cb_proactive_{}_{}",
+            std::process::id(),
+            Timestamp::now().as_nanosecond()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+
+        let initial_jwt = make_test_jwt("acct_cb_initial");
+        let refreshed_jwt = make_test_jwt("acct_cb_refreshed");
+
+        let refresh_count = Arc::new(AtomicUsize::new(0));
+        let refresh_count_srv = Arc::clone(&refresh_count);
+        let refreshed_jwt_srv = refreshed_jwt.clone();
+        let oauth_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind oauth mock");
+        let oauth_addr = oauth_listener.local_addr().expect("oauth addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = oauth_listener.accept().await {
+                let count = refresh_count_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request(&mut stream).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let body = json!({
+                    "access_token": refreshed_jwt_srv,
+                    "refresh_token": format!("rt_cb_rotated_{count}"),
+                    "expires_in": 3600
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let codex_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind codex mock");
+        let codex_addr = codex_listener.local_addr().expect("codex addr");
+        let expected_jwt = refreshed_jwt.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = codex_listener.accept().await {
+                let (_, headers, _) = read_http_request(&mut stream).await.expect("codex request");
+                assert_eq!(
+                    headers.get("authorization").map(String::as_str),
+                    Some(format!("Bearer {expected_jwt}").as_str()),
+                    "expected rotated bearer token in Codex request"
+                );
+                let sse = concat!(
+                    "event: response.output_text.delta\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Callback persisted.\"}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":10},\"output\":[]}}\n\n",
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let llm_cfg = AgentLlmConfig {
+            provider: "openai-codex".to_owned(),
+            base_url: format!("http://{codex_addr}/backend-api/codex"),
+            model: "gpt-6.3-astra".to_owned(),
+            reasoning_effort: Some("medium".to_owned()),
+            api_key: String::new(),
+            oauth: Some(AgentLlmOAuthConfig {
+                access_token: initial_jwt,
+                refresh_token: "rt_cb_initial".to_owned(),
+                expires_at_unix: Timestamp::now().as_second() - 120,
+                account_id: "acct_cb_initial".to_owned(),
+            }),
+        };
+
+        // Write a secret-free config.json to disk (mimicking Desktop's stripped config) and do NOT
+        // attach config_path to the relay; verify it remains completely free of secrets.
+        let mut secret_free_llm = llm_cfg.clone();
+        secret_free_llm.oauth = None;
+        save_config(
+            &cfg_path,
+            &AgentConfig {
+                server: String::new(),
+                token: String::new(),
+                vault_path: dir.clone(),
+                mounts: Vec::new(),
+                previously_synced: false,
+                llm: Some(secret_free_llm),
+                embeddings: None,
+                auto_update: None,
+                ingest_mode: None,
+                as_of_no_mtime_fallback: None,
+                adaptation: None,
+            },
+        )
+        .expect("save secret-free config");
+
+        let captured: Arc<std::sync::Mutex<Vec<AgentLlmOAuthConfig>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_cb = Arc::clone(&captured);
+        let callback: OAuthRefreshCallback = Arc::new(move |refreshed| {
+            captured_cb.lock().expect("capture mutex").push(refreshed.clone());
+            Ok(())
+        });
+
+        let relay = Arc::new(
+            AgentLlmRelay::new(&llm_cfg)
+                .expect("build codex relay")
+                .with_on_oauth_refreshed(callback)
+                .with_oauth_token_endpoint(format!("http://{oauth_addr}/oauth/token"), "app_test_client")
+                .with_retry_base_backoff(Duration::ZERO),
+        );
+        assert!(format!("{relay:?}").contains("has_oauth_refresh_callback: true"));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let r = Arc::clone(&relay);
+            handles.push(tokio::spawn(async move {
+                r.complete(TunnelLlmCompleteRequest {
+                    messages: vec![json!({"role": "user", "content": "Hello"})],
+                    tools: Vec::new(),
+                    tool_choice: None,
+                    temperature: None,
+                    max_tokens: None,
+                    model: None,
+                    prompt_cache_key: None,
+                })
+                .await
+            }));
+        }
+        for h in handles {
+            match h.await.expect("join rpc") {
+                TunnelPayload::LlmComplete(res) => assert_eq!(res.content.as_deref(), Some("Callback persisted.")),
+                other => panic!("expected LlmComplete, got {other:?}"),
+            }
+        }
+
+        assert_eq!(refresh_count.load(Ordering::SeqCst), 1, "single-flight refresh once");
+        let saved = captured.lock().expect("captured lock");
+        assert_eq!(saved.len(), 1, "callback must fire exactly once per refresh");
+        assert_eq!(saved[0].access_token, refreshed_jwt);
+        assert_eq!(saved[0].refresh_token, "rt_cb_rotated_0");
+        assert_eq!(saved[0].account_id, "acct_cb_refreshed");
+        assert!(saved[0].expires_at_unix > Timestamp::now().as_second() + 3000);
+
+        let disk_raw = std::fs::read_to_string(&cfg_path).expect("read config.json");
+        assert!(
+            !disk_raw.contains("rt_cb_rotated_0"),
+            "config.json must stay secret-free"
+        );
+        assert!(!disk_raw.contains(&refreshed_jwt), "config.json must stay secret-free");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_oauth_401_refresh_invokes_callback_and_tolerates_callback_error() {
+        let stale_jwt = make_test_jwt("acct_401_cb");
+        let rotated_jwt = make_test_jwt("acct_401_cb");
+
+        let oauth_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind oauth mock");
+        let oauth_addr = oauth_listener.local_addr().expect("oauth addr");
+        let rotated_jwt_oauth = rotated_jwt.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = oauth_listener.accept().await {
+                let _ = read_http_request(&mut stream).await;
+                let body = json!({
+                    "access_token": rotated_jwt_oauth,
+                    "refresh_token": "rt_after_401_cb",
+                    "expires_in": 3600
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let codex_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind codex mock");
+        let codex_addr = codex_listener.local_addr().expect("codex addr");
+        let rotated_jwt_codex = rotated_jwt.clone();
+        tokio::spawn(async move {
+            let mut seen = 0usize;
+            while let Ok((mut stream, _)) = codex_listener.accept().await {
+                seen += 1;
+                let (_, headers, _) = read_http_request(&mut stream).await.expect("codex request");
+                let resp = if seen == 1 {
+                    let body = r#"{"error":{"message":"invalid token"}}"#;
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    assert_eq!(
+                        headers.get("authorization").map(String::as_str),
+                        Some(format!("Bearer {rotated_jwt_codex}").as_str()),
+                        "expected rotated bearer token on retry"
+                    );
+                    let sse = concat!(
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Recovered after 401.\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"output\":[]}}\n\n",
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let captured: Arc<std::sync::Mutex<Vec<AgentLlmOAuthConfig>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_cb = Arc::clone(&captured);
+        let callback: OAuthRefreshCallback = Arc::new(move |refreshed| {
+            captured_cb.lock().expect("capture mutex").push(refreshed.clone());
+            // Return an error to verify persistence failures are logged best-effort and never break completion.
+            anyhow::bail!("simulated keychain locked for {}", refreshed.refresh_token);
+        });
+
+        let relay = AgentLlmRelay::new(&AgentLlmConfig {
+            provider: "openai-codex".to_owned(),
+            base_url: format!("http://{codex_addr}/backend-api/codex"),
+            model: "gpt-6.3-astra".to_owned(),
+            reasoning_effort: Some("medium".to_owned()),
+            api_key: String::new(),
+            oauth: Some(AgentLlmOAuthConfig {
+                access_token: stale_jwt,
+                refresh_token: "rt_before_401_cb".to_owned(),
+                // Not expired yet so completion hits Codex first and triggers 401 refresh.
+                expires_at_unix: Timestamp::now().as_second() + 3600,
+                account_id: "acct_401_cb".to_owned(),
+            }),
+        })
+        .expect("build codex relay")
+        .with_on_oauth_refreshed(callback)
+        .with_oauth_token_endpoint(format!("http://{oauth_addr}/oauth/token"), "app_test_client")
+        .with_retry_base_backoff(Duration::ZERO);
+
+        match relay
+            .complete(TunnelLlmCompleteRequest {
+                messages: vec![json!({"role": "user", "content": "Retry on 401"})],
+                tools: Vec::new(),
+                tool_choice: None,
+                temperature: None,
+                max_tokens: None,
+                model: None,
+                prompt_cache_key: None,
+            })
+            .await
+        {
+            TunnelPayload::LlmComplete(res) => {
+                assert_eq!(res.content.as_deref(), Some("Recovered after 401."));
+            }
+            other => panic!("expected LlmComplete after 401 refresh, got {other:?}"),
+        }
+
+        let saved = captured.lock().expect("captured lock");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].access_token, rotated_jwt);
+        assert_eq!(saved[0].refresh_token, "rt_after_401_cb");
+    }
+
+    #[tokio::test]
+    async fn codex_oauth_refresh_callback_runs_even_when_caller_rpc_is_cancelled() {
+        let old_jwt = make_test_jwt("acct_cb_cancel");
+        let rotated_jwt = make_test_jwt("acct_cb_cancel");
+        let rotated_jwt_srv = rotated_jwt.clone();
+
+        let oauth_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind oauth mock");
+        let oauth_addr = oauth_listener.local_addr().expect("oauth addr");
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = oauth_listener.accept().await {
+                let _ = read_http_request(&mut stream).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let body = json!({
+                    "access_token": rotated_jwt_srv,
+                    "refresh_token": "rt_cb_survives_cancel",
+                    "expires_in": 3600
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let captured: Arc<std::sync::Mutex<Option<AgentLlmOAuthConfig>>> = Arc::new(std::sync::Mutex::new(None));
+        let captured_cb = Arc::clone(&captured);
+        let callback: OAuthRefreshCallback = Arc::new(move |refreshed| {
+            *captured_cb.lock().expect("capture mutex") = Some(refreshed.clone());
+            Ok(())
+        });
+
+        let relay = AgentLlmRelay::new(&AgentLlmConfig {
+            provider: "openai-codex".to_owned(),
+            base_url: "http://127.0.0.1:9/backend-api/codex".to_owned(),
+            model: "gpt-6.3-astra".to_owned(),
+            reasoning_effort: Some("medium".to_owned()),
+            api_key: String::new(),
+            oauth: Some(AgentLlmOAuthConfig {
+                access_token: old_jwt,
+                refresh_token: "rt_cb_before_cancel".to_owned(),
+                expires_at_unix: Timestamp::now().as_second() - 60,
+                account_id: "acct_cb_cancel".to_owned(),
+            }),
+        })
+        .expect("build relay")
+        .with_on_oauth_refreshed(callback)
+        .with_oauth_token_endpoint(format!("http://{oauth_addr}/oauth/token"), "app_test_client")
+        .with_retry_base_backoff(Duration::ZERO);
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            relay.complete(TunnelLlmCompleteRequest {
+                messages: vec![json!({"role": "user", "content": "Cancel me"})],
+                tools: Vec::new(),
+                tool_choice: None,
+                temperature: None,
+                max_tokens: None,
+                model: None,
+                prompt_cache_key: None,
+            }),
+        )
+        .await;
+        assert!(cancelled.is_err(), "outer RPC future should time out / be cancelled");
+
+        for _ in 0..30 {
+            if let Some(refreshed) = captured.lock().expect("capture lock").clone() {
+                assert_eq!(refreshed.access_token, rotated_jwt);
+                assert_eq!(refreshed.refresh_token, "rt_cb_survives_cancel");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("detached OAuth refresh did not invoke on_oauth_refreshed callback after RPC cancellation");
     }
 }

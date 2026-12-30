@@ -34,6 +34,7 @@ use crate::config::{
     is_local_embed_provider, is_openai_codex_provider, load_config,
 };
 use crate::embeddings::{EmbeddingProvider, HttpEmbeddingProvider};
+pub use crate::llm_relay::OAuthRefreshCallback;
 use crate::llm_relay::{AgentLlmRelay, sanitize_relay_error};
 #[cfg(feature = "local-embed")]
 use crate::local_embed::LocalCandleEmbeddingProvider;
@@ -248,9 +249,18 @@ pub fn build_embeddings_runtime(cfg: Option<&AgentEmbeddingsConfig>) -> Result<O
     Ok(Some(EmbeddingRuntime::new(provider, cache_dir, valid.min_cosine)))
 }
 
-/// Build an optional [`AgentLlmRelay`] from [`AgentLlmConfig`], wiring `config_path` when it
-/// exists on disk so OAuth token refreshes and live model updates persist atomically.
-pub fn build_llm_relay(llm: Option<&AgentLlmConfig>, config_path: Option<&Path>) -> Result<Option<Arc<AgentLlmRelay>>> {
+/// Build an optional [`AgentLlmRelay`] from [`AgentLlmConfig`], wiring `config_path` (when it
+/// exists on disk) and an optional [`OAuthRefreshCallback`] invoked on every successful Codex
+/// OAuth token refresh.
+///
+/// Embedders that keep secrets in an OS credential store rather than `config.json` should pass
+/// `config_path = None` and supply `on_oauth_refreshed` so mid-session token rotations persist
+/// without writing plaintext secrets to disk.
+pub fn build_llm_relay_with_oauth_callback(
+    llm: Option<&AgentLlmConfig>,
+    config_path: Option<&Path>,
+    on_oauth_refreshed: Option<OAuthRefreshCallback>,
+) -> Result<Option<Arc<AgentLlmRelay>>> {
     match llm {
         Some(cfg) => {
             let mut relay = AgentLlmRelay::new(cfg).context("invalid local LLM configuration in agent config")?;
@@ -259,10 +269,19 @@ pub fn build_llm_relay(llm: Option<&AgentLlmConfig>, config_path: Option<&Path>)
             {
                 relay = relay.with_config_path(path.to_path_buf());
             }
+            if let Some(callback) = on_oauth_refreshed {
+                relay = relay.with_on_oauth_refreshed(callback);
+            }
             Ok(Some(Arc::new(relay)))
         }
         None => Ok(None),
     }
+}
+
+/// Build an optional [`AgentLlmRelay`] from [`AgentLlmConfig`], wiring `config_path` when it
+/// exists on disk so OAuth token refreshes and live model updates persist atomically.
+pub fn build_llm_relay(llm: Option<&AgentLlmConfig>, config_path: Option<&Path>) -> Result<Option<Arc<AgentLlmRelay>>> {
+    build_llm_relay_with_oauth_callback(llm, config_path, None)
 }
 
 /// Outcome of evaluating a `config.json` change for LLM relay hot-reload.
@@ -2118,5 +2137,39 @@ mod tests {
         drop(post_shutdown_lock);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_llm_relay_with_oauth_callback_handles_none_and_wires_callback() {
+        let cb: OAuthRefreshCallback = Arc::new(|_| Ok(()));
+        assert!(
+            build_llm_relay_with_oauth_callback(None, None, Some(Arc::clone(&cb)))
+                .expect("none llm")
+                .is_none()
+        );
+
+        let cfg = AgentLlmConfig {
+            provider: "openai-codex".to_owned(),
+            base_url: "https://chatgpt.com/backend-api/codex".to_owned(),
+            model: "gpt-6.3-astra".to_owned(),
+            reasoning_effort: Some("medium".to_owned()),
+            api_key: String::new(),
+            oauth: Some(crate::config::AgentLlmOAuthConfig {
+                access_token: "eyJhbGciOiJub25lIn0.e30.sig".to_owned(),
+                refresh_token: "rt_runtime_test".to_owned(),
+                expires_at_unix: 4_102_444_800,
+                account_id: "acct_runtime_test".to_owned(),
+            }),
+        };
+
+        let without_cb = build_llm_relay(Some(&cfg), None)
+            .expect("build relay without callback")
+            .expect("some relay");
+        assert!(format!("{without_cb:?}").contains("has_oauth_refresh_callback: false"));
+
+        let with_cb = build_llm_relay_with_oauth_callback(Some(&cfg), None, Some(cb))
+            .expect("build relay with callback")
+            .expect("some relay");
+        assert!(format!("{with_cb:?}").contains("has_oauth_refresh_callback: true"));
     }
 }
