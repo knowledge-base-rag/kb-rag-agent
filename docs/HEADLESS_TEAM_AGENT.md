@@ -20,7 +20,7 @@ Pin a release tag on team servers instead of tracking `latest` blindly:
 
 ```bash
 # Option A: Official zero-quarantine installer (verifies SHA256SUMS.txt automatically)
-curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh \
+curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/unix/install.sh \
   | sudo bash -s -- --version v0.12.6 --install-dir /usr/local/bin --no-setup
 
 # Verify installed version
@@ -102,7 +102,7 @@ Use the hardened reference unit shipped in [`packaging/unix/kb-rag-agent.service
 
 ```bash
 sudo curl -fsSL \
-  https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/kb-rag-agent.service \
+  https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/unix/kb-rag-agent.service \
   -o /etc/systemd/system/kb-rag-agent.service
 
 sudo systemd-analyze verify /etc/systemd/system/kb-rag-agent.service
@@ -144,7 +144,7 @@ In `kb-rag-agent v0.12.2+`, **idle background auto-update is OFF by default** (`
 
 ```bash
 # Replace v0.12.6 with the new release tag, verify checksum/provenance, and restart
-curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh \
+curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/unix/install.sh \
   | sudo bash -s -- --version v0.12.6 --install-dir /usr/local/bin --no-setup
 sudo systemctl restart kb-rag-agent.service
 ```
