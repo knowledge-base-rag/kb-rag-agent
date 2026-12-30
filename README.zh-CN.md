@@ -24,7 +24,7 @@
 
 ```bash
 # macOS / Linux（免 sudo，内置 SHA-256 校验，安装至 ~/.local/bin）
-curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh | bash -s -- --no-setup
+curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/unix/install.sh | bash -s -- --no-setup
 ```
 
 ```powershell

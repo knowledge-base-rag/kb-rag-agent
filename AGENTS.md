@@ -52,6 +52,14 @@ This is a public open-source repository. Never commit any of the following in co
 - Private hostnames, internal domains, Tailscale or CGNAT addresses, or private infrastructure identifiers.
 - Personal user home-directory paths or machine-specific local filesystem paths.
 - Real private vault notes, `.env` files, private keys, API keys, OAuth tokens, or live tunnel tokens.
-- Unpinned third-party GitHub Actions (pin every `uses:` entry to a full 40-character commit SHA with a version comment) or mutable branch refs in release installer snippets (pin release notes to the release tag).
+- Unpinned third-party GitHub Actions (pin every `uses:` entry to a full 40-character commit SHA with a version comment) or mutable branch refs in release installer snippets (pin release notes and README installer URLs to the release tag).
+
+## Release Checklist
+
+When preparing a new release tag `vX.Y.Z`, bump all versioned references together before tagging:
+
+- Workspace crate versions in `Cargo.toml`, `crates/kb-agent/Cargo.toml`, and `Cargo.lock` (enforced by `.github/workflows/release.yml`).
+- Default `workflow_dispatch` tag in `.github/workflows/release.yml` and release entry/compare links in `CHANGELOG.md`.
+- Both pinned installer URLs together in `README.md` and `README.zh-CN.md` (Unix `packaging/unix/install.sh` and Windows `packaging/windows/bootstrap.ps1`), plus pinned release tag references in `docs/` and `packaging/windows/` (`README-Windows.txt`, `bootstrap.ps1`).
 
 Report security vulnerabilities privately via [SECURITY.md](SECURITY.md) rather than public issues or PRs.
