@@ -20,7 +20,7 @@
 
 ```bash
 # 方式 A：官方安装脚本（自动核验 SHA256SUMS.txt 并仅安装二进制，不启动交互引导）
-curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh \
+curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/unix/install.sh \
   | sudo bash -s -- --version v0.12.6 --install-dir /usr/local/bin --no-setup
 
 # 确认已安装版本
@@ -102,7 +102,7 @@ sudo chmod 0600 /etc/kb-rag-agent/agent.env
 
 ```bash
 sudo curl -fsSL \
-  https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/kb-rag-agent.service \
+  https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/unix/kb-rag-agent.service \
   -o /etc/systemd/system/kb-rag-agent.service
 
 sudo systemd-analyze verify /etc/systemd/system/kb-rag-agent.service
@@ -144,7 +144,7 @@ sudo -u kb-rag-agent /usr/local/bin/kb-rag-agent status --vault /srv/vault --jso
 
 ```bash
 # 将 v0.12.6 替换为新版本号，校验哈希/溯源证明后平滑重启
-curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/main/packaging/unix/install.sh \
+curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/unix/install.sh \
   | sudo bash -s -- --version v0.12.6 --install-dir /usr/local/bin --no-setup
 sudo systemctl restart kb-rag-agent.service
 ```
