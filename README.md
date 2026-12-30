@@ -9,7 +9,7 @@
 
 **Let AI search your private notes, PDFs, and Word docs—without ever uploading your files to a cloud database.**
 
-`kb-rag-agent` is a single pure-Rust binary that indexes local Markdown folders, Obsidian vaults, PDFs, and `.docx` files on your own disk in seconds. Use it 100% offline over local MCP or the CLI, or connect it over an outbound tunnel to a [KB-RAG](https://kb-rag.syzroy.com) web workspace while keeping **0 bytes** of note bodies, attachments, or API keys persisted on the server.
+`kb-rag-agent` is a single pure-Rust binary that indexes local Markdown folders, Obsidian vaults, PDFs, and `.docx` files on your own disk in seconds. Use it 100% offline over local MCP or the CLI, bundle it inside the native [**KB-RAG Desktop App**](https://github.com/knowledge-base-rag/kb-rag#native-desktop-app-macos--windows) (macOS & Windows, zero terminal, zero account, 0 bytes to KB-RAG servers), or connect it over an outbound tunnel to a [KB-RAG](https://kb-rag.syzroy.com) web workspace while keeping **0 bytes** of note bodies, attachments, or API keys persisted on the server.
 
 - **Local-first & always fresh:** Watches folders live and returns exact file paths, line/page numbers, verbatim excerpts, and checksums straight from disk.
 - **Safe around private folders:** Hardcoded secret-file blocking (`.env*`, `*.key`, `*.pem`, SSH keys, credentials, `*.db`), `.kb-rag-ignore`, `--exclude-glob`, and symlink containment.
@@ -32,6 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/mai
 iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
 ```
 
+- **Prefer a native Desktop App (no terminal)?** Download [**KB-RAG Desktop**](https://github.com/knowledge-base-rag/kb-rag/releases) (macOS `.dmg` & Windows `.msi`/`.zip`) — it bundles `kb-rag-agent` as its local MCP/tunnel sidecar, shares the same `0600` / NTFS-ACL `config.json`, adds 1-click SHA-256-verified on-device semantic search, and runs 100% local-first by default with zero account.
 - **Windows (.zip bundle, no admin):** Download `kb-rag-agent-windows-x86_64.zip` from [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases), right-click → **Extract All...**, and double-click `Start-KB-RAG-Agent.cmd`.
 - **Docker / NAS (`linux/amd64`, `linux/arm64`):** `docker pull ghcr.io/knowledge-base-rag/kb-rag-agent:latest` (see [docker-compose.agent.yml](packaging/docker/docker-compose.agent.yml)).
 - **From source (Rust 1.99+):** `cargo build --release --locked -p kb-agent --bin kb-rag-agent`
