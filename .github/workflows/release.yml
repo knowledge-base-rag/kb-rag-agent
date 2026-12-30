@@ -618,7 +618,7 @@ jobs:
                   ### macOS (Apple Silicon & Intel) & Linux (Zero Sudo)
                   Recommended zero-quarantine one-line installer (downloads via \`curl\`, verifies \`SHA256SUMS.txt\`, installs to \`~/.local/bin\`, and launches \`kb-rag-agent setup\`):
                   \`\`\`bash
-                  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/packaging/unix/install.sh | bash
+                  curl -fsSL https://raw.githubusercontent.com/${REPO}/${TAG}/packaging/unix/install.sh | bash
                   \`\`\`
                   Or download \`kb-rag-agent-macos-aarch64.tar.gz\`, \`kb-rag-agent-macos-x86_64.tar.gz\`, \`kb-rag-agent-linux-x86_64.tar.gz\`, or \`kb-rag-agent-linux-aarch64.tar.gz\` below, extract, and run:
                   \`\`\`bash
