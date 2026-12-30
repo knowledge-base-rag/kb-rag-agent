@@ -9,7 +9,7 @@
 
 **让 AI 精准检索你的私人笔记、PDF 与 Word 文档——全程无需将文件上传到云端数据库。**
 
-`kb-rag-agent` 是一个纯 Rust 单二进制文件，数秒内即可在你的本机硬盘上为 Markdown 文件夹、Obsidian 知识库、PDF 与 `.docx` 文档建立索引。你可以完全离线通过本地 MCP 或命令行使用，也可以通过纯出站隧道接入 [KB-RAG](https://kb-rag.syzroy.com) 网页工作台——服务端对笔记正文、附件和 API Key 仍保持 **0 字节** 持久化存储。
+`kb-rag-agent` 是一个纯 Rust 单二进制文件，数秒内即可在你的本机硬盘上为 Markdown 文件夹、Obsidian 知识库、PDF 与 `.docx` 文档建立索引。你可以完全离线通过本地 MCP 或命令行使用，也可以直接使用内置它的 [**KB-RAG 原生桌面端**](https://github.com/knowledge-base-rag/kb-rag/blob/main/README.zh-CN.md#原生桌面端macos--windows)（macOS 与 Windows，零命令行、零账号、向 KB-RAG 服务器发送 0 字节），或通过纯出站隧道接入 [KB-RAG](https://kb-rag.syzroy.com) 网页工作台——服务端对笔记正文、附件和 API Key 仍保持 **0 字节** 持久化存储。
 
 - **本机优先、实时同步：** 实时监听目录变动，每次直接从磁盘返回精确路径、行号/页码、逐字原文与校验和。
 - **默认安全防护：** 硬编码敏感文件屏蔽（`.env*`、`*.key`、`*.pem`、SSH 私钥、凭据文件、`*.db`）、`.kb-rag-ignore`、`--exclude-glob` 与符号链接越界防护。
@@ -32,6 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/mai
 iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
 ```
 
+- **想要免命令行原生桌面端？** 前往公开桌面发行仓库 [**KB-RAG Desktop Releases**](https://github.com/knowledge-base-rag/kb-rag-desktop/releases) 下载原生桌面应用（macOS `.dmg` 与 Windows `.msi`/`.zip`，附 `SHA256SUMS.txt` 校验和；桌面端问题提交至 [`kb-rag-desktop/issues`](https://github.com/knowledge-base-rag/kb-rag-desktop/issues)）——内置 `kb-rag-agent` 作为本机 MCP 与隧道伴随进程、共享同一份 `0600` / NTFS-ACL `config.json`、支持一键 SHA-256 校验端侧语义检索，默认零账号 100% 本地优先运行。
 - **Windows（ZIP 压缩包，无需管理员）：** 从 [GitHub Releases](https://github.com/knowledge-base-rag/kb-rag-agent/releases) 下载 `kb-rag-agent-windows-x86_64.zip`，右键选择 **全部解压缩...**，打开解压目录后双击运行 `Start-KB-RAG-Agent.cmd`。
 - **Docker / NAS（`linux/amd64`、`linux/arm64`）：** `docker pull ghcr.io/knowledge-base-rag/kb-rag-agent:latest`（参见 [docker-compose.agent.yml](packaging/docker/docker-compose.agent.yml)）。
 - **从源码构建（Rust 1.99+）：** `cargo build --release --locked -p kb-agent --bin kb-rag-agent`
