@@ -24,12 +24,12 @@
 
 ```bash
 # macOS / Linux (zero sudo, SHA-256 verified, installs to ~/.local/bin)
-curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/unix/install.sh | bash -s -- --no-setup
+curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.7/packaging/unix/install.sh | bash -s -- --no-setup
 ```
 
 ```powershell
 # Windows (no admin, zero unzip, SHA-256 verified — PowerShell 5.1 & 7)
-iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
+iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.7/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
 ```
 
 - **Prefer a native Desktop App (no terminal)?** Download [**KB-RAG Desktop**](https://github.com/knowledge-base-rag/kb-rag-desktop/releases) (macOS `.dmg` & Windows `.msi`/`.zip`, verified via `SHA256SUMS.txt`; issues at [`kb-rag-desktop/issues`](https://github.com/knowledge-base-rag/kb-rag-desktop/issues)) — it bundles `kb-rag-agent` as its local MCP/tunnel sidecar, shares the same `0600` / NTFS-ACL `config.json`, adds 1-click SHA-256-verified on-device semantic search, and runs 100% local-first by default with zero account.

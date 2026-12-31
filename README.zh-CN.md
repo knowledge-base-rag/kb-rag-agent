@@ -24,12 +24,12 @@
 
 ```bash
 # macOS / Linux（免 sudo，内置 SHA-256 校验，安装至 ~/.local/bin）
-curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/unix/install.sh | bash -s -- --no-setup
+curl -fsSL https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.7/packaging/unix/install.sh | bash -s -- --no-setup
 ```
 
 ```powershell
 # Windows（无需管理员、免手动解压、内置 SHA-256 校验 — 兼容 Windows PowerShell 5.1 与 7）
-iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
+iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.7/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
 ```
 
 - **想要免命令行原生桌面端？** 前往公开桌面发行仓库 [**KB-RAG Desktop Releases**](https://github.com/knowledge-base-rag/kb-rag-desktop/releases) 下载原生桌面应用（macOS `.dmg` 与 Windows `.msi`/`.zip`，附 `SHA256SUMS.txt` 校验和；桌面端问题提交至 [`kb-rag-desktop/issues`](https://github.com/knowledge-base-rag/kb-rag-desktop/issues)）——内置 `kb-rag-agent` 作为本机 MCP 与隧道伴随进程、共享同一份 `0600` / NTFS-ACL `config.json`、支持一键 SHA-256 校验端侧语义检索，默认零账号 100% 本地优先运行。

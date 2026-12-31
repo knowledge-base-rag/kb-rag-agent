@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.7] - 2026-12-31
+
+### Added
+
+- **Reusable in-process `kb_agent::runtime` & per-token advisory tunnel lockfile (`#67`):**
+  - Extracted reusable runtime orchestration (`VaultWatcherHandle`, `ConfigWatcherHandle`, `ManagedVaultRuntime`, typed non-secret `RuntimeEvent`s, and config/adaptation hot-reload helpers) from `main.rs` into `kb_agent::runtime` so standalone CLI and embedded callers (including KB-RAG Desktop) share one lifecycle implementation.
+  - Added per-token advisory tunnel lockfiles (`<cache>/locks/tunnel-<blake3_prefix>.lock`, `0600` on Unix with an unlocked companion metadata file on Windows) returning typed `TunnelLockConflict` plus CLI service detection (`detect_cli_service_status` / `is_cli_service_running`) to prevent CLI-vs-Desktop tunnel collisions.
+  - Added backward-compatible `reasoning_tokens` reporting to `kb_sync::tunnel::TunnelLlmUsage` and extracted it in `kb_agent::llm_relay` from OpenAI/DeepSeek chat completions and Codex `/responses` SSE payloads.
+- **Apple Metal/Accelerate local-embed features, HF mirror presets & download progress (`#69`):**
+  - Added opt-in `local-embed-metal` and `local-embed-accelerate` features alongside download progress/cancellation hooks, Hugging Face mirror presets, and cache helpers in `kb_agent::local_embed`.
+- **External secret-store OAuth refresh callback (`#75`):**
+  - Added an `on_oauth_refreshed` callback hook on `AgentLlmRelay` so embedded callers using external secret stores can persist rotated Codex OAuth tokens cleanly.
+
+### Fixed
+
+- **Windows installer owner-only NTFS ACL hardening & live E2E tests (`#70`):**
+  - Replaced `Get-Acl`/`Set-Acl` in `packaging/windows/install-windows.ps1` with a SID-based `Set-OwnerOnlyAcl` helper (`icacls.exe` with DACL-only fallback) and tightened `tighten_windows_file_acl_best_effort` in `crates/kb-agent/src/config.rs`, verified by live end-to-end Windows installer, `.exe`, loopback tunnel, and uninstall tests in `packaging/windows/test-windows-packaging.ps1`.
+
+### Changed
+
+- **Dependencies, release-tag URL pinning, CI & documentation (`#67`, `#71`, `#72`, `#73`, `#74`):**
+  - Upgraded `reqwest` from `0.12` to `0.13` across workspace crates (`rustls-no-provider` with explicit `rustls` ring `CryptoProvider` initialization).
+  - Pinned release notes, README Unix/Windows installer URLs, and headless `systemd` unit/installer URLs to immutable release tags, added `AGENTS.md`, enabled macOS PR CI, and synced KB-RAG Desktop overview and download links across `README.md` and `README.zh-CN.md`.
+
 ## [0.12.6] - 2026-12-29
 
 ### Added
@@ -181,7 +205,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Defense-in-depth filesystem security:** Non-overridable hardcoded credential file blocking, `.kb-rag-ignore` support, TOCTOU-resistant canonical symlink containment, per-mount isolation, and confined `_staging/` drafts.
 - **Cross-platform packaging & verified updates:** Zero-sudo background services (`launchd`, `systemd --user`, Windows Task Scheduler), Unix/Windows installers, multi-arch Docker image (`linux/amd64`, `linux/arm64`), and SHA-256 verified self-updater with rollback.
 
-[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.6...HEAD
+[Unreleased]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.7...HEAD
+[0.12.7]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.6...v0.12.7
 [0.12.6]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.5...v0.12.6
 [0.12.5]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.4...v0.12.5
 [0.12.4]: https://github.com/knowledge-base-rag/kb-rag-agent/compare/v0.12.3...v0.12.4
