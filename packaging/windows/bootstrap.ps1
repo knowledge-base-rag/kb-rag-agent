@@ -11,7 +11,7 @@
 
     Supports both Windows PowerShell 5.1 and PowerShell 7+.
 .EXAMPLE
-    iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -Token 'kbr_live_...' -InstallAutoStart -RunNow"
+    iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.7/packaging/windows/bootstrap.ps1') } -Token 'kbr_live_...' -InstallAutoStart -RunNow"
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\bootstrap.ps1 -Token 'kbr_live_...' -InstallAutoStart -RunNow
 #>
@@ -185,7 +185,7 @@ if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
 
 $Version = if ([string]::IsNullOrWhiteSpace($Version)) { 'latest' } else { $Version.Trim() }
 if (($Version -ne 'latest') -and ($Version -notmatch '^(agent-)?v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$')) {
-    throw "Invalid -Version '$Version'. Expected 'latest' or a release tag like 'v0.12.6'."
+    throw "Invalid -Version '$Version'. Expected 'latest' or a release tag like 'v0.12.7'."
 }
 
 if (-not (Test-ValidServerUrl $Server)) {

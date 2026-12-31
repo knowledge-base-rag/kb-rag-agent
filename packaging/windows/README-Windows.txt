@@ -14,7 +14,7 @@ FIRST-RUN SMARTSCREEN TIP / 首次运行 Windows SmartScreen 提示:
 Option A (Fastest — Zero Manual Unzip, SHA-256 Verified, PowerShell 5.1 & 7):
   Open PowerShell and run (downloads kb-rag-agent-windows-x86_64.zip, verifies
   SHA256SUMS.txt, clears Mark-of-the-Web, and launches install-windows.ps1):
-    iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
+    iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.7/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
   (Pass -Token 'kbr_live_...' or -Server 'https://...' to pre-fill values.)
 
 Option B (ZIP Bundle — No Developer Tools Required):
@@ -97,7 +97,7 @@ Logs, Updates & Uninstall:
 ----------------------------------------------------------------------
 方式 A（最快 — 免手动解压、内置 SHA-256 校验，兼容 Windows PowerShell 5.1 与 7）：
   打开 PowerShell 并运行（自动下载压缩包、校验 SHA256SUMS.txt、清除网络来源标记并启动向导）：
-    iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.6/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
+    iex "& { $(irm 'https://raw.githubusercontent.com/knowledge-base-rag/kb-rag-agent/v0.12.7/packaging/windows/bootstrap.ps1') } -InstallAutoStart -RunNow"
   （可附加 -Token 'kbr_live_...' 或 -Server 'https://...' 预填令牌与自建地址。）
 
 方式 B（ZIP 压缩包 — 无需开发工具）：
